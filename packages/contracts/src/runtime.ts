@@ -1,0 +1,50 @@
+import { z } from 'zod';
+
+export const RuntimeKindSchema = z.enum(['pi', 'claude-code', 'codex', 'acp', 'cua-external']);
+export type RuntimeKind = z.infer<typeof RuntimeKindSchema>;
+
+export const ManagedRuntimeManifestSchema = z.object({
+  runtime: z.literal('pi'),
+  package: z.string().min(1),
+  version: z.string().regex(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/, 'Must be valid SemVer'),
+  previousVersion: z.string().nullable(),
+  channel: z.enum(['stable', 'beta', 'canary']),
+  license: z.string().min(1),
+  cliEntry: z.string().min(1),
+  minNodeVersion: z.string().min(1),
+  bridgeProtocolVersion: z.number().int().positive(),
+  verifiedAt: z.string().min(1),
+  dist: z.object({
+    tarball: z.string().url(),
+    integrity: z.string().regex(/^sha512-[A-Za-z0-9+/]+=*$/, 'Must be SRI sha512 integrity'),
+  }),
+});
+export type ManagedRuntimeManifest = z.infer<typeof ManagedRuntimeManifestSchema>;
+
+export const RuntimeSelectionModeSchema = z.enum(['bundled', 'managed', 'custom']);
+export type RuntimeSelectionMode = z.infer<typeof RuntimeSelectionModeSchema>;
+
+export const RuntimeCurrentPointerSchema = z.object({
+  runtime: z.literal('pi'),
+  mode: RuntimeSelectionModeSchema,
+  activeVersion: z.string().nullable(),
+  previousVersion: z.string().nullable(),
+  customCliPath: z.string().nullable(),
+  updatedAt: z.string().min(1),
+});
+export type RuntimeCurrentPointer = z.infer<typeof RuntimeCurrentPointerSchema>;
+
+export interface ResolvedPiRuntime {
+  runtime: 'pi';
+  version: string;
+  source: 'session_pin' | 'managed' | 'custom' | 'bundled';
+  cliPath: string;
+  installRoot: string;
+}
+
+export interface NodeHarnessCapability {
+  kind: RuntimeKind;
+  version: string;
+  source: 'bundled' | 'managed' | 'custom';
+  healthy: boolean;
+}

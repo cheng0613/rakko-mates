@@ -1,0 +1,17 @@
+# <type>(<scope>): <subject (<= 72 chars, no trailing period)>
+#
+# Types:   feat | fix | docs | refactor | test | chore | perf | ci | revert
+# Scopes:  contracts | service-kit | state-machines | design-system | ui-host-sdk | app-sdk
+#          identity-team | model-gateway | knowledge-memory | workspace-node | cua-sandbox
+#          session-runtime | orca-coordinator | workflow-orchestrator | app-hosting
+#          ui-session | ui-orca | ui-workflow | ui-cua | ui-app-hosting | ui-knowledge | ui-settings-team
+#          solo-daemon | api-gateway | node-agent | web | standalone-shell
+#          runtime-pi | runtimes | arch | deps | docs | adr | repo
+#
+# Body (optional): explain WHY this change is made and key trade-offs.
+#
+# Trailers (recommended for feature/PR commits):
+# Task: M0-03
+# Tests: SVC-01, RT-01
+# ADR: 0001
+# BREAKING CHANGE: <migration note if incompatible>

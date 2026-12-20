@@ -1,0 +1,13 @@
+{
+  "name": "@rakko/solo-daemon",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@rakko/contracts": "workspace:*",
+    "@rakko/service-kit": "workspace:*",
+    "@rakko/service-session-runtime": "workspace:*"
+  }
+}

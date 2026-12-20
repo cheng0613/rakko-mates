@@ -1,0 +1,12 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/contracts" },
+    { "path": "./packages/service-kit" },
+    { "path": "./packages/state-machines" },
+    { "path": "./packages/design-system" },
+    { "path": "./packages/ui-host-sdk" },
+    { "path": "./services/session-runtime" },
+    { "path": "./apps/solo-daemon" }
+  ]
+}

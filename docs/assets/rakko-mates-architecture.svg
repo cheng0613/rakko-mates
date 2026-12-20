@@ -1,0 +1,342 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1180" width="1600" height="1180">
+  <defs>
+    <style>
+      .font { font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif; }
+      .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+      .title { font-size: 26px; font-weight: 700; fill: #F8FAFC; letter-spacing: 0.3px; }
+      .subtitle { font-size: 13px; font-weight: 500; fill: #94A3B8; }
+      .band-label { font-size: 12px; font-weight: 700; fill: #94A3B8; letter-spacing: 1px; }
+      .card-title { font-size: 15px; font-weight: 700; fill: #F1F5F9; }
+      .card-sub { font-size: 12px; font-weight: 600; fill: #7DD3FC; }
+      .body { font-size: 12px; fill: #CBD5E1; }
+      .body-dim { font-size: 11.5px; fill: #94A3B8; }
+      .pill-text { font-size: 11px; font-weight: 600; fill: #E2E8F0; }
+      .badge-text { font-size: 10.5px; font-weight: 700; }
+      .footer { font-size: 11.5px; fill: #64748B; }
+    </style>
+
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A" />
+      <stop offset="50%" stop-color="#0D1426" />
+      <stop offset="100%" stop-color="#0A1120" />
+    </linearGradient>
+
+    <linearGradient id="headerBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.95" />
+    </linearGradient>
+
+    <linearGradient id="gwGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0F2942" />
+      <stop offset="50%" stop-color="#172554" />
+      <stop offset="100%" stop-color="#1E1B4B" />
+    </linearGradient>
+
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#1E293B" opacity="0.6" />
+    </pattern>
+
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8" />
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#A78BFA" />
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399" />
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#FBBF24" />
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#FB7185" />
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1600" height="1180" fill="url(#bgGrad)" />
+  <rect width="1600" height="1180" fill="url(#dotGrid)" />
+
+  <!-- ==================== HEADER ==================== -->
+  <rect x="40" y="18" width="1520" height="72" rx="12" fill="url(#headerBar)" stroke="#334155" stroke-width="1.2" />
+  <rect x="56" y="34" width="6" height="40" rx="3" fill="#38BDF8" />
+  <text x="76" y="52" class="font title">rakko-mates · 系统架构全景图（RFC v3 Final）</text>
+  <text x="76" y="74" class="font subtitle">全栈可拆解模块化单体（9 自治服务 + 7 自治 UI） · Solo 单机合体（SQLite WAL） ↔ Team 独立微服务（PostgreSQL + NATS）</text>
+
+  <!-- Legend Pills -->
+  <g transform="translate(1035, 36)">
+    <rect x="0" y="0" width="96" height="24" rx="12" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1" />
+    <text x="48" y="16" text-anchor="middle" class="font badge-text" fill="#BAE6FD">接入 / 客户端</text>
+
+    <rect x="106" y="0" width="96" height="24" rx="12" fill="#3B0764" stroke="#A78BFA" stroke-width="1" />
+    <text x="154" y="16" text-anchor="middle" class="font badge-text" fill="#DDD6FE">L3 编排与托管</text>
+
+    <rect x="212" y="0" width="96" height="24" rx="12" fill="#083344" stroke="#22D3EE" stroke-width="1" />
+    <text x="260" y="16" text-anchor="middle" class="font badge-text" fill="#A5F3FC">L2 会话与执行</text>
+
+    <rect x="318" y="0" width="96" height="24" rx="12" fill="#451A03" stroke="#FBBF24" stroke-width="1" />
+    <text x="366" y="16" text-anchor="middle" class="font badge-text" fill="#FDE68A">L1 基础支撑</text>
+
+    <rect x="424" y="0" width="84" height="24" rx="12" fill="#064E3B" stroke="#34D399" stroke-width="1" />
+    <text x="466" y="16" text-anchor="middle" class="font badge-text" fill="#A7F3D0">节点 / 外部</text>
+  </g>
+  <text x="1543" y="79" text-anchor="end" class="font footer">v0.1 MVP 切线 = M0 + M1 + M2（Pi + Orca + Dify 优先接入）</text>
+
+  <!-- ==================== LAYER 4: CLIENTS ==================== -->
+  <g>
+    <!-- Card 1: apps/web -->
+    <rect x="40" y="108" width="730" height="104" rx="10" fill="#111C33" stroke="#38BDF8" stroke-width="1.3" />
+    <rect x="40" y="108" width="730" height="28" rx="10" fill="#0C4A6E" opacity="0.55" />
+    <text x="56" y="127" class="font card-title">apps/web（Cindy 风格总壳）+ apps/standalone-shell（单模块独立应用壳）</text>
+    <text x="56" y="154" class="font body">• 任务导向极简左侧栏（项目/任务树 + 已钉选应用，绝非 Harness 列表）· 输入胶囊选引擎/模型/同网段或成员共享节点</text>
+    <text x="56" y="175" class="font body">• 7 个自治 UI 模块包（packages/ui-* · 经 HostShellBridge 动态挂载，任一「服务 + UI」可独立打包成单品应用）</text>
+    <text x="56" y="196" class="font body-dim">• 扁平双主题语义 Token · Attention Inbox 5 级待办 · WS 断线自动按 afterSeq 游标无感补发</text>
+
+    <!-- Card 2: Hosted Apps Surface -->
+    <rect x="790" y="108" width="420" height="104" rx="10" fill="#111C33" stroke="#38BDF8" stroke-width="1.3" />
+    <rect x="790" y="108" width="420" height="28" rx="10" fill="#0C4A6E" opacity="0.55" />
+    <text x="806" y="127" class="font card-title">托管应用运行面 &amp; 独立分享 URL</text>
+    <text x="806" y="154" class="font body">• 零信任隔离 Origin（单机独立端口 / 团队子域名）</text>
+    <text x="806" y="175" class="font body">• 动态严格 CSP + 双层 Sandbox Iframe（对齐 MCP Apps）</text>
+    <text x="806" y="196" class="font body-dim">• 公开 / 团队登录 / 口令分享 · 配额限流 · 可选访客 BYOK</text>
+
+    <!-- Card 3: Future Shells & IM -->
+    <rect x="1230" y="108" width="330" height="104" rx="10" fill="#111C33" stroke="#475569" stroke-width="1.2" stroke-dasharray="5 3" />
+    <rect x="1230" y="108" width="330" height="28" rx="10" fill="#1E293B" opacity="0.8" />
+    <text x="1246" y="127" class="font card-title">外部触达 &amp; 扩展端（M5+ 预留槽）</text>
+    <text x="1246" y="154" class="font body">• IM 渠道（飞书 / 钉钉 / Slack / 微信）</text>
+    <text x="1246" y="175" class="font body">  经 ChannelAdapter 统一接入，访客权限隔离</text>
+    <text x="1246" y="196" class="font body-dim">• 未来薄桌面壳（Electron / Tauri）与移动控制端</text>
+  </g>
+
+  <!-- Vertical connectors L4 -> Gateway -->
+  <line x1="405" y1="212" x2="405" y2="233" stroke="#38BDF8" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+  <line x1="1000" y1="212" x2="1000" y2="233" stroke="#38BDF8" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+  <line x1="1395" y1="212" x2="1395" y2="233" stroke="#64748B" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowBlue)" />
+
+  <!-- ==================== GATEWAY / ASSEMBLY BAR ==================== -->
+  <rect x="40" y="236" width="1520" height="68" rx="10" fill="url(#gwGrad)" stroke="#60A5FA" stroke-width="1.4" />
+  <text x="58" y="259" class="font card-title" fill="#E0F2FE">apps/solo-daemon（单机全合一进程）</text>
+  <text x="58" y="281" class="font body">• InProcessTransport + 内存 EventBus + SQLite WAL · 127.0.0.1 + Access Token + Host/Origin 防劫持</text>
+  <text x="58" y="297" class="font body-dim">• 零配置一键启动，无 Docker/Redis 门槛（M0–M4 默认开发与运行形态）</text>
+
+  <line x1="785" y1="246" x2="785" y2="294" stroke="#60A5FA" stroke-width="1.2" stroke-dasharray="4 3" />
+  <rect x="752" y="258" width="66" height="24" rx="12" fill="#1E3A8A" stroke="#60A5FA" stroke-width="1" />
+  <text x="785" y="274" text-anchor="middle" class="font badge-text" fill="#BFDBFE">双形态切换</text>
+
+  <text x="836" y="259" class="font card-title" fill="#E0F2FE">apps/api-gateway（团队分布式网关 · M5）</text>
+  <text x="836" y="281" class="font body">• 统一认证鉴权（Better Auth）· 单条 WS 多路复用（JSON-RPC + seq 事件流 + PTY + noVNC）· HTTP REST 路由转发</text>
+  <text x="836" y="297" class="font body-dim">• 接收 apps/node-agent 主动 Outbound WSS 外连注册 · Data Plane 旁路直通对象存储与流式推理</text>
+
+  <!-- Connectors Gateway -> Control Plane -->
+  <line x1="300" y1="304" x2="300" y2="324" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)" />
+  <line x1="800" y1="304" x2="800" y2="324" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)" />
+  <line x1="1300" y1="304" x2="1300" y2="324" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)" />
+
+  <!-- ==================== CONTROL PLANE: 9 AUTONOMOUS SERVICES ==================== -->
+  <rect x="40" y="326" width="1520" height="524" rx="14" fill="#0F172A" fill-opacity="0.88" stroke="#475569" stroke-width="1.4" />
+  <rect x="40" y="326" width="1520" height="32" rx="14" fill="#1E293B" />
+  <text x="58" y="347" class="font band-label" fill="#E2E8F0">CONTROL PLANE · services/*（9 个自治业务服务 · 均含 index.ts 进程内入口 + server.ts 独立微服务入口 + 独占 Schema）</text>
+  <text x="1542" y="347" text-anchor="end" class="font badge-text" fill="#94A3B8">仅经 @rakko/contracts 通信 · 严禁跨服务代码导入与跨库 JOIN</text>
+
+  <!-- ===== ROW L3: ORCHESTRATION & PRODUCT ===== -->
+  <!-- Service 1: orca-coordinator -->
+  <rect x="58" y="370" width="474" height="142" rx="10" fill="#17142B" stroke="#A78BFA" stroke-width="1.4" />
+  <rect x="58" y="370" width="474" height="28" rx="10" fill="#3B0764" opacity="0.65" />
+  <text x="72" y="389" class="font card-title">services/orca-coordinator</text>
+  <rect x="438" y="375" width="84" height="18" rx="9" fill="#5B21B6" />
+  <text x="480" y="388" text-anchor="middle" class="font badge-text" fill="#EDE9FE">v0.1 · M2</text>
+  <text x="72" y="416" class="font body">• Lead-Worker 星型协同 + 共享 Task Board（Kahn 环检测 + 自动解锁）</text>
+  <text x="72" y="436" class="font body">• 双侧 MCP 30 个工具（Lead 23 + Worker 7）· Token 宿主强鉴权</text>
+  <text x="72" y="456" class="font body">• Dispatch Epoch 代次隔离 · 回报送达 ≠ 终态 · 遗忘汇报宿主兜底</text>
+  <text x="72" y="476" class="font body">• 双向队列原子编辑/合并 · Steer 降级回执 · 合批窗口 + wait_for_batch</text>
+  <text x="72" y="497" class="font body-dim">• 人类随时介入同步 + Control Lease · create_workers 跨服务 Saga 补偿</text>
+
+  <!-- Decoupled Bridge Arrow between Orca and Workflow (horizontal seam + clean pill below in channel) -->
+  <line x1="534" y1="436" x2="562" y2="436" stroke="#FB7185" stroke-width="2" stroke-dasharray="3 2" marker-start="url(#arrowRose)" marker-end="url(#arrowRose)" />
+
+  <!-- Service 2: workflow-orchestrator -->
+  <rect x="564" y="370" width="474" height="142" rx="10" fill="#17142B" stroke="#A78BFA" stroke-width="1.4" />
+  <rect x="564" y="370" width="474" height="28" rx="10" fill="#3B0764" opacity="0.65" />
+  <text x="578" y="389" class="font card-title">services/workflow-orchestrator（双驱动）</text>
+  <rect x="912" y="375" width="116" height="18" rx="9" fill="#5B21B6" />
+  <text x="970" y="388" text-anchor="middle" class="font badge-text" fill="#EDE9FE">M2 Dify / M3 自有</text>
+  <text x="578" y="416" class="font body">• Driver A（M2 优先）：DifyWorkflowAdapter 直连现成 Dify + SSE/用量回流</text>
+  <text x="578" y="436" class="font body">• Driver B（M3 迁移）：自有图引擎（7 类节点含 orca_team &amp; dify_app）</text>
+  <text x="578" y="456" class="font body">• Checkpoint 断点续跑 + Replay-from-Node（上游 $0 复用分支重跑）</text>
+  <text x="578" y="476" class="font body">• 吸收 LoopForge：HumanGate 打回返工 · 单分支恢复 · 借用运行工作区</text>
+  <text x="578" y="497" class="font body-dim">• 同 workflow_slug 版本路由 + Shadow Run 影子比对一键切流/回滚</text>
+
+  <!-- Service 3: app-hosting -->
+  <rect x="1070" y="370" width="472" height="142" rx="10" fill="#17142B" stroke="#A78BFA" stroke-width="1.4" />
+  <rect x="1070" y="370" width="472" height="28" rx="10" fill="#3B0764" opacity="0.65" />
+  <text x="1084" y="389" class="font card-title">services/app-hosting（应用插件托管与市场）</text>
+  <rect x="1474" y="375" width="58" height="18" rx="9" fill="#5B21B6" />
+  <text x="1503" y="388" text-anchor="middle" class="font badge-text" fill="#EDE9FE">M4</text>
+  <text x="1084" y="416" class="font body">• 对齐 MCP Apps (2026-01-26) · rakko.app.json + .rakko 安全校验打包</text>
+  <text x="1084" y="436" class="font body">• 不可变 SemVer + draft/beta/stable 通道回滚 · 8 维权限增量复审</text>
+  <text x="1084" y="456" class="font body">• 四层数据存储（kv / records 含 append-only / files / run-refs）+ 专属 KB</text>
+  <text x="1084" y="476" class="font body">• Agent 受控打草稿（禁直推 stable）+ Web 市场审批上架与紧急下架</text>
+  <text x="1084" y="497" class="font body-dim">• 独立分享 URL（公开/团队/口令 + quota_usd 防刷 + 可选访客 BYOK）</text>
+
+  <!-- Row L3 -> L2 connectors & OrchestrationBridgePort pill -->
+  <line x1="250" y1="512" x2="250" y2="532" stroke="#22D3EE" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+  <line x1="850" y1="512" x2="850" y2="532" stroke="#22D3EE" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+  <line x1="1306" y1="512" x2="1306" y2="532" stroke="#22D3EE" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+  <rect x="353" y="513" width="390" height="19" rx="9.5" fill="#4C0519" stroke="#FB7185" stroke-width="1" />
+  <text x="548" y="526" text-anchor="middle" class="font badge-text" fill="#FFE4E6">OrchestrationBridgePort：Orca ↔ Workflow 双向解耦 · 深度≤3 · 预算熔断</text>
+
+  <!-- ===== ROW L2: RUNTIME & EXECUTION ===== -->
+  <!-- Service 4: session-runtime -->
+  <rect x="58" y="534" width="474" height="140" rx="10" fill="#0E1F2E" stroke="#22D3EE" stroke-width="1.4" />
+  <rect x="58" y="534" width="474" height="28" rx="10" fill="#083344" opacity="0.8" />
+  <text x="72" y="553" class="font card-title">services/session-runtime（多 Harness 运行时）</text>
+  <rect x="438" y="539" width="84" height="18" rx="9" fill="#0E7490" />
+  <text x="480" y="552" text-anchor="middle" class="font badge-text" fill="#CFFAFE">v0.1 · M1</text>
+  <text x="72" y="580" class="font body">• 默认基座：@earendil-works/pi-coding-agent (--mode rpc · 自写 LF 分帧)</text>
+  <text x="72" y="600" class="font body">• rakko-pi-bridge：自建 tool_call 权限门禁 + 沙箱外分层审批 / 帮我批准</text>
+  <text x="72" y="620" class="font body">• 以 agent_settled 为终态 · 规范事件流 (单调 seq) + 死循环守卫</text>
+  <text x="72" y="640" class="font body">• 扩展接入 Claude Code / Codex / ACP / cua-external + 双层 Handover</text>
+  <text x="72" y="661" class="font body-dim">• 同步审批与非阻塞异步提问 (ask_user_question_async) 分离</text>
+
+  <!-- Service 5: workspace-node -->
+  <rect x="564" y="534" width="474" height="140" rx="10" fill="#0E1F2E" stroke="#22D3EE" stroke-width="1.4" />
+  <rect x="564" y="534" width="474" height="28" rx="10" fill="#083344" opacity="0.8" />
+  <text x="578" y="553" class="font card-title">services/workspace-node（节点与工作区）</text>
+  <rect x="944" y="539" width="84" height="18" rx="9" fill="#0E7490" />
+  <text x="986" y="552" text-anchor="middle" class="font badge-text" fill="#CFFAFE">v0.1 · M1</text>
+  <text x="578" y="580" class="font body">• 四类连通：local / lan_direct (mDNS局域网TLS直连) / ssh / remote_node (WSS)</text>
+  <text x="578" y="600" class="font body">• 三档所有权：personal / member_shared (成员共享Harness+客座隔离) / 团队池</text>
+  <text x="578" y="620" class="font body">• 角色化 Git Worktree 幂等创建/Diff/合流 + GIT_ASKPASS 无令牌防钓鱼</text>
+  <text x="578" y="640" class="font body">• node-pty 终端（256KB 环形缓冲 + 背压）· 跨平台 Windows 11 一等支持</text>
+  <text x="578" y="661" class="font body-dim">• Win32 Job Object / POSIX PGID 杀进程树零孤儿 · 长路径与句柄退避清理</text>
+
+  <!-- Service 6: cua-sandbox -->
+  <rect x="1070" y="534" width="472" height="140" rx="10" fill="#0E1F2E" stroke="#22D3EE" stroke-width="1.4" />
+  <rect x="1070" y="534" width="472" height="28" rx="10" fill="#083344" opacity="0.8" />
+  <text x="1084" y="553" class="font card-title">services/cua-sandbox（CUA 统一能力与沙箱）</text>
+  <rect x="1474" y="539" width="58" height="18" rx="9" fill="#0E7490" />
+  <text x="1503" y="552" text-anchor="middle" class="font badge-text" fill="#CFFAFE">M4</text>
+  <text x="1084" y="580" class="font body">• 4 种目标：browser_cdp / host_desktop 互斥锁 / sandbox_docker / cua SDK</text>
+  <text x="1084" y="600" class="font body">• 复用 MIT 版 cua-driver MCP + Playwright（严禁 AGPL cua-perception）</text>
+  <text x="1084" y="620" class="font body">• Docker 阅后即焚真并行 + 持久化 Profile 卷（读写锁 / cow_clone 克隆）</text>
+  <text x="1084" y="640" class="font body">• 默认轻量截图 Timeline · 遇验证码/登录强制按需拉起 noVNC 人工接管</text>
+  <text x="1084" y="661" class="font body-dim">• 坐标归一化 · snapshot_id 防过时 · dHash 卡死检测 · 孤儿容器自动 GC</text>
+
+  <!-- Row L2 -> L1 connectors -->
+  <line x1="295" y1="674" x2="295" y2="694" stroke="#FBBF24" stroke-width="1.5" marker-end="url(#arrowAmber)" />
+  <line x1="801" y1="674" x2="801" y2="694" stroke="#FBBF24" stroke-width="1.5" marker-end="url(#arrowAmber)" />
+  <line x1="1306" y1="674" x2="1306" y2="694" stroke="#FBBF24" stroke-width="1.5" marker-end="url(#arrowAmber)" />
+
+  <!-- ===== ROW L1: FOUNDATION ===== -->
+  <!-- Service 7: identity-team -->
+  <rect x="58" y="696" width="474" height="136" rx="10" fill="#1F1A12" stroke="#FBBF24" stroke-width="1.4" />
+  <rect x="58" y="696" width="474" height="28" rx="10" fill="#451A03" opacity="0.8" />
+  <text x="72" y="715" class="font card-title">services/identity-team（双层团队化与治理）</text>
+  <rect x="406" y="701" width="116" height="18" rx="9" fill="#92400E" />
+  <text x="464" y="714" text-anchor="middle" class="font badge-text" fill="#FEF3C7">M1 Solo / M5 Team</text>
+  <text x="72" y="742" class="font body">• Solo 固定本地租户；Team 接 Better Auth（Org→org · Workspace→team）</text>
+  <text x="72" y="762" class="font body">• 5 级 RBAC（owner / admin / builder / operator / viewer）+ 3 层可见性</text>
+  <text x="72" y="782" class="font body">• AI 数字同事（Teammates &amp; TeamBlueprints）版本化资产库</text>
+  <text x="72" y="802" class="font body-dim">• Control Lease 操作租约互斥 · 预算策略定义 · 不可变 audit_logs</text>
+
+  <!-- Service 8: model-gateway -->
+  <rect x="564" y="696" width="474" height="136" rx="10" fill="#1F1A12" stroke="#FBBF24" stroke-width="1.4" />
+  <rect x="564" y="696" width="474" height="28" rx="10" fill="#451A03" opacity="0.8" />
+  <text x="578" y="715" class="font card-title">services/model-gateway（模型代理与账本真源）</text>
+  <rect x="944" y="701" width="84" height="18" rx="9" fill="#92400E" />
+  <text x="986" y="714" text-anchor="middle" class="font badge-text" fill="#FEF3C7">v0.1 · M1</text>
+  <text x="578" y="742" class="font body">• 短期 sessionToken 密钥隔离 + 成员间模型推理共享（mg_provider_shares 限额）</text>
+  <text x="578" y="762" class="font body">• 三大协议全桥接（Anthropic ↔ OpenAI Chat/Resp ↔ Gemini）+ 降级链</text>
+  <text x="578" y="782" class="font body">• 唯一账本与预算计数真源：本地事务 4 级原子预留（cost_micros 整数）</text>
+  <text x="578" y="802" class="font body-dim">• 单机内置轻量 TS 代理 ↔ 团队可选独立单实例 Bifrost（Apache-2.0）</text>
+
+  <!-- Service 9: knowledge-memory -->
+  <rect x="1070" y="696" width="472" height="136" rx="10" fill="#1F1A12" stroke="#FBBF24" stroke-width="1.4" />
+  <rect x="1070" y="696" width="472" height="28" rx="10" fill="#451A03" opacity="0.8" />
+  <text x="1084" y="715" class="font card-title">services/knowledge-memory（记忆、知识库与调度）</text>
+  <rect x="1474" y="701" width="58" height="18" rx="9" fill="#92400E" />
+  <text x="1503" y="714" text-anchor="middle" class="font badge-text" fill="#FEF3C7">M4</text>
+  <text x="1084" y="742" class="font body">• 跨引擎 Memory（主仓归并 · 12KB 硬上限 · Orca Worker 强制只读）</text>
+  <text x="1084" y="762" class="font body">• 平台统一 Knowledge Base（切片 + FTS5/pgvector + trusted=false 防注入）</text>
+  <text x="1084" y="782" class="font body">• Skills 渐进披露（项目信任门禁）· External MCP 工具指纹防投毒</text>
+  <text x="1084" y="802" class="font body-dim">• Scheduler（Cron/Webhook HMAC/Event · 幂等 fire_key）+ IM 预留槽</text>
+
+  <!-- ==================== LAYER 0: PACKAGES & DATA LAYER ==================== -->
+  <line x1="480" y1="850" x2="480" y2="868" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrowAmber)" />
+  <line x1="1250" y1="850" x2="1250" y2="868" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrowAmber)" />
+
+  <!-- Left: packages/* -->
+  <rect x="40" y="870" width="880" height="106" rx="10" fill="#131B2E" stroke="#64748B" stroke-width="1.3" />
+  <text x="58" y="893" class="font card-title" fill="#E2E8F0">Layer 0 · packages/* 共享契约、纯状态机、通信底座与 UI 基座（design-system / ui-host-sdk）</text>
+  <g transform="translate(58, 904)">
+    <rect x="0" y="0" width="190" height="58" rx="7" fill="#1E293B" stroke="#475569" />
+    <text x="10" y="20" class="mono" font-size="12" font-weight="700" fill="#7DD3FC">@rakko/contracts</text>
+    <text x="10" y="38" class="font body-dim">9+1 Port · Zod DTO · 21 错误码</text>
+    <text x="10" y="52" class="font body-dim">18 领域事件 · 唯一跨服务依赖</text>
+
+    <rect x="200" y="0" width="252" height="58" rx="7" fill="#1E293B" stroke="#475569" />
+    <text x="210" y="20" class="mono" font-size="12" font-weight="700" fill="#A78BFA">@rakko/service-kit</text>
+    <text x="210" y="38" class="font body-dim">InProcess / HTTP-RPC + 幂等键</text>
+    <text x="210" y="52" class="font body-dim">Outbox + 内存/NATS JetStream + OTel</text>
+
+    <rect x="462" y="0" width="204" height="58" rx="7" fill="#1E293B" stroke="#475569" />
+    <text x="472" y="20" class="mono" font-size="12" font-weight="700" fill="#34D399">@rakko/state-machines</text>
+    <text x="472" y="38" class="font body-dim">零 IO 纯函数：Orca / DAG / 队列</text>
+    <text x="472" y="52" class="font body-dim">嵌套护栏 / 8 维权限 Diff</text>
+
+    <rect x="676" y="0" width="168" height="58" rx="7" fill="#1E293B" stroke="#475569" />
+    <text x="686" y="20" class="mono" font-size="12" font-weight="700" fill="#FBBF24">@rakko/app-sdk</text>
+    <text x="686" y="38" class="font body-dim">托管微应用宿主能力桥</text>
+    <text x="686" y="52" class="font body-dim">kv / records / files / kb / ai</text>
+  </g>
+
+  <!-- Right: Storage & Ops -->
+  <rect x="940" y="870" width="620" height="106" rx="10" fill="#131B2E" stroke="#64748B" stroke-width="1.3" />
+  <text x="958" y="893" class="font card-title" fill="#E2E8F0">持久化隔离（Schema-per-Service）· 安全加密 · 6 步启动对账</text>
+  <text x="958" y="917" class="font body">• Solo：SQLite WAL（node:sqlite + FTS5）↔ Team：PostgreSQL 独立 Schema + pgvector</text>
+  <text x="958" y="938" class="font body">• 对象存储（Local 内容寻址 / S3·MinIO）承载大文件、CUA 截图（14天 GC）与不可变 .rakko 包</text>
+  <text x="958" y="959" class="font body-dim">• 凭据 AES-256-GCM 信封加密（DPAPI/Keychain/KMS）· 重启 6 步自动对账 · CI 阻断 AGPL/GPL 许可证</text>
+
+  <!-- ==================== EXECUTION NODES & EXTERNAL ECOSYSTEM ==================== -->
+  <line x1="222" y1="976" x2="222" y2="1002" stroke="#34D399" stroke-width="1.6" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)" />
+  <line x1="607" y1="976" x2="607" y2="1002" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowGreen)" />
+  <line x1="992" y1="976" x2="992" y2="1002" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowGreen)" />
+  <line x1="1377" y1="976" x2="1377" y2="1002" stroke="#FB7185" stroke-width="1.6" marker-start="url(#arrowRose)" marker-end="url(#arrowRose)" />
+
+  <!-- Bottom Card 1: node-agent -->
+  <rect x="40" y="1004" width="365" height="136" rx="10" fill="#0B221D" stroke="#34D399" stroke-width="1.4" />
+  <text x="56" y="1028" class="font card-title" fill="#D1FAE5">apps/node-agent（本机 / LAN / 共享 / 沙箱）</text>
+  <text x="56" y="1051" class="font body">• LAN 直连 (mDNS+TLS) &amp; Outbound WSS 加密外连</text>
+  <text x="56" y="1071" class="font body">• 托管 Pi / Claude / Codex + Worktree + 客座沙箱隔离</text>
+  <text x="56" y="1091" class="font body">• 拉起 Docker+Xvfb+noVNC 并行 CUA 沙箱</text>
+  <text x="56" y="1111" class="font body-dim">• 断网不杀活，30s 重连宽限对账 · 3 级执行隔离</text>
+
+  <!-- Bottom Card 2: SSH -->
+  <rect x="425" y="1004" width="365" height="136" rx="10" fill="#0B221D" stroke="#34D399" stroke-width="1.3" />
+  <text x="441" y="1028" class="font card-title" fill="#D1FAE5">SSH 远端开发机（免装完整节点）</text>
+  <text x="441" y="1051" class="font body">• 复用 ssh-agent / 加密凭据 + ControlMaster</text>
+  <text x="441" y="1071" class="font body">• 远端轻量 rakko-pi-manager（Unix Socket）</text>
+  <text x="441" y="1091" class="font body">• 支持闪断 detach/reattach 与远端 Worktree</text>
+  <text x="441" y="1111" class="font body-dim">• 归档前只读核验停机，不可达拒绝静默归档</text>
+
+  <!-- Bottom Card 3: LLM Providers -->
+  <rect x="810" y="1004" width="365" height="136" rx="10" fill="#0B221D" stroke="#34D399" stroke-width="1.3" />
+  <text x="826" y="1028" class="font card-title" fill="#D1FAE5">上游模型供应商 &amp; 可选 Bifrost 网关</text>
+  <text x="826" y="1051" class="font body">• Anthropic / OpenAI / Gemini / Ollama·vLLM</text>
+  <text x="826" y="1071" class="font body">• 语义模型组（fast/standard/expert/vision）</text>
+  <text x="826" y="1091" class="font body">• 429/5xx 自动降级链 · 外部 CLI 订阅合规透传</text>
+  <text x="826" y="1111" class="font body-dim">• 团队可选独立单实例 Bifrost 承载高并发转发</text>
+
+  <!-- Bottom Card 4: Existing Dify -->
+  <rect x="1195" y="1004" width="365" height="136" rx="10" fill="#2A1220" stroke="#FB7185" stroke-width="1.4" />
+  <text x="1211" y="1028" class="font card-title" fill="#FFE4E6">现有外部 Dify 实例（优先接入 · 平滑迁移）</text>
+  <text x="1211" y="1051" class="font body">• M2 即接入现成 Dify Workflow / Chatflow / Agent</text>
+  <text x="1211" y="1071" class="font body">• SSE 节点进度转规范流 + file_id 上传桥接</text>
+  <text x="1211" y="1091" class="font body">• 用量与耗时自动汇入统一成本分析看板</text>
+  <text x="1211" y="1111" class="font body-dim">• M3 经 dify_app 混合节点 &amp; Shadow Run 逐步迁移</text>
+
+  <!-- Footer -->
+  <text x="40" y="1166" class="font footer">rakko-mates Architecture Blueprint · Apache-2.0（推荐） · 1 份 L1 总览 + 1 份依赖核实报告（S1–S8）+ 12 份 L2 详细方案 + TODO.md + 90 项自动化验收标准</text>
+  <text x="1560" y="1166" text-anchor="end" class="font footer">docs/assets/rakko-mates-architecture.svg</text>
+</svg>

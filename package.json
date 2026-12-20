@@ -1,0 +1,30 @@
+{
+  "name": "rakko-mates",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "description": "Local-first, extractable multi-agent orchestration and app hosting platform",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=22.19.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "check:arch": "node scripts/check-arch.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "check:commit": "node scripts/check-commit-msg.mjs",
+    "hooks:install": "node scripts/setup-git-hooks.mjs",
+    "runtimes:ensure": "node tools/runtimes/pi/ensure.mjs",
+    "runtimes:update:pi": "node tools/runtimes/pi/update.mjs",
+    "runtimes:gate:pi": "node tools/runtimes/pi/gate.mjs",
+    "verify:m0": "pnpm check:arch && pnpm check:licenses && pnpm typecheck && pnpm test && pnpm runtimes:gate:pi"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

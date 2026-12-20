@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+/**
+ * Mechanical Architecture Boundary Guard (M0-02 · SVC-01 / SVC-08 / UI / Pi Redlines)
+ * Enforces AGENTS.md hard invariants before any code can merge.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.css']);
+const IGNORE_DIRS = new Set(['node_modules', 'dist', 'build', '.runtime-cache', '.rakko-data', '.git', 'opendesign-projects']);
+
+const violations = [];
+
+function walk(dir, files = []) {
+  if (!fs.existsSync(dir)) return files;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (IGNORE_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walk(full, files);
+    } else if (SOURCE_EXTS.has(path.extname(entry.name)) || entry.name === 'package.json') {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+function extractImports(content) {
+  const specs = [];
+  const re = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  let m;
+  while ((m = re.exec(content)) !== null) {
+    specs.push(m[1] || m[2]);
+  }
+  return specs;
+}
+
+function rel(p) {
+  return path.relative(REPO_ROOT, p).replaceAll('\\', '/');
+}
+
+const allFiles = [
+  ...walk(path.join(REPO_ROOT, 'packages')),
+  ...walk(path.join(REPO_ROOT, 'services')),
+  ...walk(path.join(REPO_ROOT, 'apps')),
+  ...walk(path.join(REPO_ROOT, 'tools')),
+  ...walk(path.join(REPO_ROOT, 'scripts')),
+];
+
+// 1. No UTF-8 BOM in repo source/config files
+for (const file of allFiles) {
+  const buf = fs.readFileSync(file);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    violations.push(`[NO-BOM] ${rel(file)}: UTF-8 BOM detected (must be UTF-8 without BOM).`);
+  }
+}
+
+// 2. SVC-01: Zero cross-service imports under services/*
+for (const file of walk(path.join(REPO_ROOT, 'services'))) {
+  const r = rel(file);
+  const parts = r.split('/');
+  const ownService = parts[1];
+  const content = fs.readFileSync(file, 'utf8');
+
+  if (file.endsWith('package.json')) {
+    const pkg = JSON.parse(content);
+    const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies };
+    for (const depName of Object.keys(deps)) {
+      if (
+        depName.startsWith('@rakko/service-') &&
+        depName !== '@rakko/service-kit' &&
+        depName !== `@rakko/service-${ownService}`
+      ) {
+        violations.push(`[SVC-01] ${r}: Forbidden cross-service dependency "${depName}". Use @rakko/contracts ServicePort.`);
+      }
+      if (depName === '@earendil-works/pi-coding-agent') {
+        violations.push(`[PI-MANAGED] ${r}: Do not install @earendil-works/pi-coding-agent as a direct dependency; use tools/runtimes/pi managed runtime.`);
+      }
+    }
+    continue;
+  }
+
+  for (const spec of extractImports(content)) {
+    if (
+      spec.startsWith('@rakko/service-') &&
+      spec !== '@rakko/service-kit' &&
+      !spec.startsWith('@rakko/service-kit/') &&
+      !spec.startsWith(`@rakko/service-${ownService}`)
+    ) {
+      violations.push(`[SVC-01] ${r}: Forbidden cross-service import "${spec}".`);
+    }
+    if (spec.startsWith('.')) {
+      const target = path.resolve(path.dirname(file), spec);
+      const targetRel = rel(target);
+      if (targetRel.startsWith('services/')) {
+        const targetService = targetRel.split('/')[1];
+        if (targetService && targetService !== ownService) {
+          violations.push(`[SVC-01] ${r}: Forbidden relative cross-service import "${spec}" -> ${targetRel}.`);
+        }
+      }
+    }
+    // Ban Node readline in Pi adapter (must use strict LF framing)
+    if (r.includes('adapters/pi/') && (spec === 'readline' || spec === 'node:readline' || spec === 'node:readline/promises')) {
+      violations.push(`[PI-LF-FRAMING] ${r}: Forbidden readline import "${spec}" in Pi RPC adapter.`);
+    }
+  }
+}
+
+// 3. SVC-08 / UX-08: Zero cross packages/ui-* imports + UI token anti-hardcode
+for (const file of walk(path.join(REPO_ROOT, 'packages'))) {
+  const r = rel(file);
+  const pkgDir = r.split('/')[1];
+  if (!pkgDir || !pkgDir.startsWith('ui-') || pkgDir === 'ui-host-sdk') continue;
+
+  const content = fs.readFileSync(file, 'utf8');
+  if (file.endsWith('package.json')) {
+    const pkg = JSON.parse(content);
+    const deps = { ...pkg.dependencies, ...pkg.peerDependencies };
+    for (const depName of Object.keys(deps)) {
+      if (depName.startsWith('@rakko/ui-') && depName !== '@rakko/ui-host-sdk' && depName !== `@rakko/${pkgDir}`) {
+        violations.push(`[SVC-08] ${r}: Forbidden cross-UI dependency "${depName}". Use @rakko/ui-host-sdk HostShellBridge.`);
+      }
+    }
+    continue;
+  }
+
+  for (const spec of extractImports(content)) {
+    if (spec.startsWith('@rakko/ui-') && spec !== '@rakko/ui-host-sdk' && !spec.startsWith(`@rakko/${pkgDir}`)) {
+      violations.push(`[SVC-08] ${r}: Forbidden cross-UI import "${spec}".`);
+    }
+  }
+
+  // Ban hardcoded hex / rgb / raw Tailwind color scales inside packages/ui-*
+  if (/#[0-9a-fA-F]{3,8}\b/.test(content) || /\brgba?\s*\(/.test(content)) {
+    violations.push(`[UI-TOKEN] ${r}: Hardcoded hex/rgb color detected; use @rakko/design-system semantic CSS tokens.`);
+  }
+  if (/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|red|blue|green|amber|yellow)-\d{2,3}\b/.test(content)) {
+    violations.push(`[UI-TOKEN] ${r}: Raw Tailwind color scale detected; use semantic design-system tokens.`);
+  }
+}
+
+// 4. Root package.json check: never directly depend on @earendil-works/pi-coding-agent or cua-perception
+const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+for (const dep of Object.keys({ ...rootPkg.dependencies, ...rootPkg.devDependencies })) {
+  if (dep === '@earendil-works/pi-coding-agent') {
+    violations.push(`[PI-MANAGED] package.json: Pi must be managed via tools/runtimes/pi/manifest.json, not root dependencies.`);
+  }
+  if (dep.includes('cua-perception')) {
+    violations.push(`[SEC-07] package.json: Forbidden AGPL package "${dep}".`);
+  }
+}
+
+if (violations.length > 0) {
+  console.error(`\n[check:arch] FAILED with ${violations.length} violation(s):\n`);
+  for (const v of violations) console.error(`  - ${v}`);
+  process.exit(1);
+}
+
+console.log(`[check:arch] OK — scanned ${allFiles.length} files, 0 architecture/boundary violations.`);
