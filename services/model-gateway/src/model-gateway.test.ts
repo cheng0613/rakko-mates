@@ -7,10 +7,12 @@ import {
   ModelGatewayRepository,
   createModelGatewayService,
   createOpenAiHttpExecutor,
+  createOpenAiHttpStreamExecutor,
   decodeSseChunk,
   encodeClientResponse,
   encodeUpstreamRequest,
   type CanonicalLlmRequest,
+  type CanonicalStreamChunk,
   type ProviderRouteSpec,
   type SemanticModelGroup,
 } from './index.js';
@@ -323,6 +325,63 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
     } finally {
       repo.close();
       await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
+    }
+  });
+
+  it('streams OpenAI-compatible SSE deltas incrementally and settles exact usage ledger', async () => {
+    const mockSse = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'think' } }] })}\n\n`,
+      );
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hel' } }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'lo' }, finish_reason: 'stop' }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 500, prompt_tokens_details: { cached_tokens: 0 } } })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockSse.listen(0, '127.0.0.1', resolve));
+    const { port } = mockSse.address() as AddressInfo;
+
+    const repo = new ModelGatewayRepository(':memory:');
+    try {
+      const route: ProviderRouteSpec = {
+        providerId: 'mock-sse',
+        protocol: 'openai-chat',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-sse-mock',
+        modelId: 'mock-sse-model',
+        inputMicrosPer1k: 1000,
+        outputMicrosPer1k: 2000,
+      };
+      const svc = createModelGatewayService({
+        repository: repo,
+        routes: { fast: [route], standard: [route], expert: [route], 'vision-cua': [route] },
+        upstreamStreamExecutor: createOpenAiHttpStreamExecutor(),
+      });
+      const chunks: CanonicalStreamChunk[] = [];
+      const ctx = makeCtx();
+      const res = await svc.stream(
+        ctx,
+        {
+          modelGroup: 'fast',
+          sessionId: 'ses_sse_1',
+          request: { model: 'mock-sse-model', messages: [{ role: 'user', content: 'hi' }] },
+        },
+        (c) => chunks.push(c),
+      );
+      expect(res.thinking).toBe('think');
+      expect(res.text).toBe('Hello');
+      expect(res.costMicros).toBe(2000);
+      expect(chunks.filter((c) => c.kind === 'text_delta').map((c) => c.text)).toEqual(['Hel', 'lo']);
+      expect((await svc.queryUsageLedger(ctx)).length).toBe(1);
+    } finally {
+      repo.close();
+      await new Promise<void>((resolve) => mockSse.close(() => resolve()));
     }
   });
 });

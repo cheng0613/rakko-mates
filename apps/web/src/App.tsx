@@ -57,6 +57,8 @@ export function App() {
   const [wsToken, setWsToken] = useState('');
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
   const [events, setEvents] = useState<StreamEventMessage[]>([]);
+  const [streamingText, setStreamingText] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
   const clientRef = useRef<RakkoWsClient | null>(null);
 
   useEffect(() => {
@@ -73,6 +75,14 @@ export function App() {
     });
     clientRef.current = client;
     client.subscribeSession('ses_m0_demo', 0, (ev) => {
+      if (ev.topic === 'session.delta') {
+        const chunk = ev.data as { kind?: string; text?: string };
+        if (chunk.kind === 'text_delta' && chunk.text) {
+          setStreamingText((prev) => prev + chunk.text);
+        }
+        return;
+      }
+      setStreamingText('');
       setEvents((prev) => [...prev, ev]);
     });
     client
@@ -117,24 +127,13 @@ export function App() {
         topic: 'session.event.appended',
         data: { role: 'user', text, modelGroup, orcaEnabled },
       });
+      setIsStreaming(true);
+      setStreamingText('');
       try {
-        const res = await clientRef.current.rpc<{
-          response: { text: string; model: string };
-          costMicros: number;
-        }>('model-gateway.complete', {
+        await clientRef.current.rpc('model-gateway.streamToSession', {
+          sessionId: 'ses_m0_demo',
           modelGroup,
-          sessionId: 'ses_m0_demo',
-          request: { model: modelGroup, messages: [{ role: 'user', content: text }] },
-        });
-        await clientRef.current.rpc('session-runtime.appendEvent', {
-          sessionId: 'ses_m0_demo',
-          topic: 'session.event.appended',
-          data: {
-            role: 'assistant',
-            model: res.response.model,
-            text: res.response.text,
-            costUsd: microsToUsd(res.costMicros),
-          },
+          messages: [{ role: 'user', content: text }],
         });
         const updatedLedger = await clientRef.current.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', {
           limit: 20,
@@ -146,6 +145,9 @@ export function App() {
           topic: 'session.event.appended',
           data: { role: 'system', error: err instanceof Error ? err.message : String(err) },
         });
+      } finally {
+        setIsStreaming(false);
+        setStreamingText('');
       }
     } else {
       setEvents((prev) => [
@@ -300,7 +302,7 @@ export function App() {
                   </button>
                 </div>
 
-                {events.length > 0 && (
+                {(events.length > 0 || isStreaming) && (
                   <ul className="rk-stream-list">
                     {events.map((ev, idx) => (
                       <li key={`${ev.subscriptionId}-${ev.seq ?? idx}`} className="rk-stream-row">
@@ -309,6 +311,13 @@ export function App() {
                         <span>{JSON.stringify(ev.data)}</span>
                       </li>
                     ))}
+                    {isStreaming && (
+                      <li className="rk-stream-row">
+                        <span className="tabular-nums font-mono">···</span>
+                        <span className="font-mono">session.delta</span>
+                        <span>{streamingText || '正在思考...'}</span>
+                      </li>
+                    )}
                   </ul>
                 )}
               </div>

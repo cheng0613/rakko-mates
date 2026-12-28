@@ -31,11 +31,13 @@ import {
   ModelGatewayRepository,
   createModelGatewayService,
   createOpenAiHttpExecutor,
+  createOpenAiHttpStreamExecutor,
   registerModelGatewayEndpoints,
   type ModelGatewayService,
   type ProviderRouteSpec,
   type SemanticModelGroup,
   type UpstreamExecutor,
+  type UpstreamStreamExecutor,
 } from '@rakko/service-model-gateway';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
 
@@ -48,6 +50,7 @@ export interface SoloDaemonOptions {
   logger?: StructuredLogger;
   modelRoutes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
   upstreamExecutor?: UpstreamExecutor;
+  upstreamStreamExecutor?: UpstreamStreamExecutor;
 }
 
 export interface SoloDaemonHandle {
@@ -142,6 +145,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     eventBus,
     ...(opts.modelRoutes ? { routes: opts.modelRoutes } : {}),
     upstreamExecutor: opts.upstreamExecutor ?? createOpenAiHttpExecutor(),
+    upstreamStreamExecutor: opts.upstreamStreamExecutor ?? createOpenAiHttpStreamExecutor(),
   });
   registerModelGatewayEndpoints(registry, modelGateway);
 
@@ -163,13 +167,28 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     }
   };
 
+  const emitEphemeralSessionDelta = (sessionId: string, data: unknown) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'session' && channel.sessionId === sessionId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic: 'session.delta',
+            data,
+          });
+        }
+      }
+    }
+  };
+
   const appendSessionEvent = (sessionId: string, topic: string, data: unknown): StoredSessionEvent => {
     const stored = db.appendSessionEvent(sessionId, topic, data);
     emitSessionEventToSubscribers(stored);
     return stored;
   };
 
-  // Built-in M0 core RPC handlers so M0-07 web shell can verify RPC + seq replay end-to-end.
+  // Built-in M0/M1 core RPC handlers so web shell can verify RPC + live SSE streaming + seq replay end-to-end.
   registry.register('session-runtime', 'listEvents', async (_ctx, input: { sessionId: string; afterSeq?: number }) => {
     return db.listSessionEventsAfter(input.sessionId, input.afterSeq ?? 0);
   });
@@ -179,6 +198,41 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     'appendEvent',
     async (_ctx, input: { sessionId: string; topic: string; data: unknown }) => {
       return appendSessionEvent(input.sessionId, input.topic, input.data);
+    },
+  );
+
+  registry.register(
+    'model-gateway',
+    'streamToSession',
+    async (
+      ctx,
+      input: {
+        sessionId: string;
+        modelGroup: SemanticModelGroup;
+        messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+      },
+    ) => {
+      const res = await modelGateway.stream(
+        ctx,
+        {
+          sessionId: input.sessionId,
+          modelGroup: input.modelGroup,
+          request: { model: input.modelGroup, messages: input.messages, stream: true },
+        },
+        (chunk) => {
+          if (chunk.kind === 'text_delta' || chunk.kind === 'thinking_delta') {
+            emitEphemeralSessionDelta(input.sessionId, chunk);
+          }
+        },
+      );
+      const stored = appendSessionEvent(input.sessionId, 'session.event.appended', {
+        role: 'assistant',
+        model: res.model,
+        text: res.text,
+        ...(res.thinking ? { thinking: res.thinking } : {}),
+        costMicros: res.costMicros,
+      });
+      return { seq: stored.seq, text: res.text, model: res.model, costMicros: res.costMicros };
     },
   );
 

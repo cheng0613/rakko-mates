@@ -16,9 +16,11 @@ import {
   type UsageLedgerEntry,
 } from '../db/repository.js';
 import {
+  decodeSseChunk,
   encodeUpstreamRequest,
   type CanonicalLlmRequest,
   type CanonicalLlmResponse,
+  type CanonicalStreamChunk,
   type CanonicalUsage,
   type ModelProtocol,
 } from '../protocol-bridge.js';
@@ -42,10 +44,17 @@ export type UpstreamExecutor = (
   req: CanonicalLlmRequest,
 ) => Promise<{ status: number; response?: CanonicalLlmResponse; errorMessage?: string }>;
 
+export type UpstreamStreamExecutor = (
+  route: ProviderRouteSpec,
+  req: CanonicalLlmRequest,
+  onChunk: (chunk: CanonicalStreamChunk) => void,
+) => Promise<{ status: number; errorMessage?: string }>;
+
 export interface ModelGatewayServiceDeps {
   repository: ModelGatewayRepository;
   routes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
   upstreamExecutor?: UpstreamExecutor;
+  upstreamStreamExecutor?: UpstreamStreamExecutor;
   eventBus?: EventBus;
 }
 
@@ -90,6 +99,19 @@ export interface ModelGatewayService {
     ctx: RequestContext,
     input: CompleteInput,
   ): Promise<{ response: CanonicalLlmResponse; providerId: string; costMicros: number; fallbackUsed: boolean }>;
+  stream(
+    ctx: RequestContext,
+    input: CompleteInput,
+    onChunk: (chunk: CanonicalStreamChunk) => void,
+  ): Promise<{
+    text: string;
+    thinking: string;
+    model: string;
+    providerId: string;
+    usage: CanonicalUsage;
+    costMicros: number;
+    fallbackUsed: boolean;
+  }>;
   recordPassthroughUsage(
     ctx: RequestContext,
     input: {
@@ -201,6 +223,67 @@ export function createOpenAiHttpExecutor(timeoutMs = 60_000): UpstreamExecutor {
   };
 }
 
+export function createOpenAiHttpStreamExecutor(timeoutMs = 120_000): UpstreamStreamExecutor {
+  return async (route, req, onChunk) => {
+    if (!route.baseUrl) {
+      return { status: 503, errorMessage: `Provider "${route.providerId}" has no baseUrl configured` };
+    }
+    const url = `${route.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const body = encodeUpstreamRequest('openai-chat', { ...req, model: route.modelId, stream: true });
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+    };
+    if (route.apiKey) headers.authorization = `Bearer ${route.apiKey}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const text = await resp.text().catch(() => '');
+        return { status: resp.status || 503, errorMessage: text || `Upstream HTTP ${resp.status}` };
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx: number;
+        while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
+          buffer = buffer.slice(nlIdx + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(payload) as Record<string, unknown>;
+            for (const chunk of decodeSseChunk('openai-chat', parsed)) {
+              onChunk(chunk);
+            }
+          } catch {
+            // Skip malformed SSE keepalive frames
+          }
+        }
+      }
+      return { status: resp.status };
+    } catch (err) {
+      return { status: 503, errorMessage: err instanceof Error ? err.message : 'Upstream stream failed' };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelGatewayService {
   const { repository, eventBus } = deps;
   const routes = deps.routes ?? DEFAULT_ROUTES;
@@ -209,6 +292,12 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
     (async () => ({
       status: 503,
       errorMessage: 'No upstream provider executor configured',
+    }));
+  const streamExecutor: UpstreamStreamExecutor =
+    deps.upstreamStreamExecutor ??
+    (async () => ({
+      status: 503,
+      errorMessage: 'No upstream stream executor configured',
     }));
 
   const buildBudgetScopes = (ctx: RequestContext, rootRunId?: string): BudgetScopeRef[] => {
@@ -376,6 +465,99 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
       throw new RakkoError(
         lastStatus === 429 ? 'RATE_LIMITED' : 'NODE_OFFLINE',
         `All providers failed for group "${input.modelGroup}": ${lastReason}`,
+        { traceId: ctx.traceId },
+      );
+    },
+
+    async stream(ctx, input, onChunk) {
+      let effectiveSessionId = input.sessionId;
+      let effectiveRootRunId = input.rootRunId ?? ctx.callContext?.rootRunId;
+
+      if (input.sessionToken) {
+        const tokenRec = validateSessionToken(input.sessionToken, input.modelGroup);
+        effectiveSessionId = tokenRec.sessionId;
+        effectiveRootRunId = tokenRec.rootRunId ?? effectiveRootRunId;
+      }
+
+      const candidates = routes[input.modelGroup] ?? [];
+      if (candidates.length === 0) {
+        throw new RakkoError('NOT_FOUND', `No provider routes configured for group "${input.modelGroup}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      const estMicros = input.estimatedMicros ?? 10_000;
+      const scopes = buildBudgetScopes(ctx, effectiveRootRunId);
+      const reservedScopes = repository.reserveBudgetAtomic(scopes, estMicros);
+
+      let lastStatus = 503;
+      let lastReason = 'Upstream unavailable';
+      let fallbackUsed = false;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const route = candidates[i]!;
+        if (i > 0) fallbackUsed = true;
+        let text = '';
+        let thinking = '';
+        let emittedAny = false;
+        let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+        const result = await streamExecutor(route, { ...input.request, model: route.modelId, stream: true }, (chunk) => {
+          emittedAny = true;
+          if (chunk.kind === 'text_delta') text += chunk.text;
+          else if (chunk.kind === 'thinking_delta') thinking += chunk.text;
+          else if (chunk.kind === 'usage') usage = chunk.usage;
+          onChunk(chunk);
+        });
+
+        if (result.status >= 200 && result.status < 300) {
+          const costMicros = calculateCostMicros(route, usage);
+          repository.settleBudgetAndLedger(reservedScopes, estMicros, costMicros, {
+            orgId: ctx.orgId,
+            workspaceId: ctx.workspaceId,
+            actorUserId: ctx.actorUserId,
+            ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            ...(effectiveRootRunId ? { rootRunId: effectiveRootRunId } : {}),
+            providerId: route.providerId,
+            modelId: route.modelId,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            cacheReadTokens: usage.cacheReadTokens,
+            cacheWriteTokens: usage.cacheWriteTokens,
+            costMicros,
+          });
+          if (eventBus) {
+            await eventBus.publish({
+              eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+              topic: 'model.usage.incurred',
+              aggregateId: effectiveRootRunId ?? effectiveSessionId ?? ctx.workspaceId,
+              aggregateVersion: Date.now(),
+              orgId: ctx.orgId,
+              workspaceId: ctx.workspaceId,
+              traceId: ctx.traceId,
+              occurredAt: Date.now(),
+              payload: {
+                ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+                ...(effectiveRootRunId ? { rootRunId: effectiveRootRunId } : {}),
+                costMicros,
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+              },
+            });
+          }
+          return { text, thinking, model: route.modelId, providerId: route.providerId, usage, costMicros, fallbackUsed };
+        }
+
+        lastStatus = result.status;
+        const rawErr = result.errorMessage ?? `Upstream status ${result.status}`;
+        lastReason = route.apiKey ? rawErr.split(route.apiKey).join('[REDACTED]') : rawErr;
+        if (emittedAny || (result.status !== 429 && result.status < 500)) break;
+      }
+
+      repository.settleBudgetAndLedger(reservedScopes, estMicros, 0);
+      throw new RakkoError(
+        lastStatus === 429 ? 'RATE_LIMITED' : 'NODE_OFFLINE',
+        `All stream providers failed for group "${input.modelGroup}": ${lastReason}`,
         { traceId: ctx.traceId },
       );
     },
