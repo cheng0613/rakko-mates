@@ -1,7 +1,8 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
 > **对齐基线**：[architecture.md](./architecture.md) + `specs/01..12` + [依赖核实报告](./verification/dependency-audit-2026-12-20.md)  
-> **UI 介入策略（三步法）**：`节点 1`（编码前低保真原型 + M0 素颜连线壳）→ `节点 2`（M1/M2 垂直切片同步可用 UI，先实用不抠像素）→ `节点 3`（M2 末 v0.1 发版前集中视觉精修与 Design System 沉淀，M3–M5 复用组件库）。
+> **UI 介入策略（三步法）**：`节点 1`（编码前低保真原型 + M0 素颜连线壳）→ `节点 2`（垂直切片同步可用 UI，先实用不抠像素）→ `节点 3`（v0.1 发版前集中视觉精修与 Design System 沉淀，后续复用组件库）。  
+> **2026-12-28 聚焦执行顺序**：`M0` + `M1-01~03`（已完成）→ ① `module/session/main`（`M1-04` + `M1-05` + `M3-03` 多 Harness/Handover + `M1-06`）→ ② `module/app-hosting/main`（`M4-03` + `ui-app-hosting`，KB/Workflow/MCP 留 Port 插槽）→ ③ `module/orca/main`（`M2-01` + `M2-03` + `M2-05` 含 `standalone-shell` 真拆验收）→ 下一波补齐 Dify/Workflow、知识记忆与 CUA。
 
 ---
 

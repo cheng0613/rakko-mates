@@ -8,10 +8,10 @@
 
 - **产品定位**：开源、本地优先、可平滑演进至团队协同的多 Agent 编排与应用托管平台（`Pi` 默认基座 + `Orca` 星型并行协同 + `Workflow` 双驱动先接 Dify 再迁自有引擎 + `CUA` 并行沙箱 + 应用插件托管市场）。
 - **架构形态**：**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**——合起来是单机零配置全功能平台（`apps/solo-daemon` + `apps/web`），拆开来每个核心域既是可独立部署的微服务（9 个 `services/*`），也能配极薄壳（`apps/standalone-shell`）独立打包成单品应用（7 个 `packages/ui-*`）。
-- **发布切线（防范围蔓延）**：
-  - **v0.1（MVP）= M0 + M1 + M2**（Pi 单会话 + Orca 并行协同 + 现成 Dify Workflow/Agent 优先接入 + Cindy 风格总壳与首次单模块独立打包验证）。
-  - **v0.2 = M3 + M4**（自有 Workflow 迁移与 Shadow Run + 多 Harness/Handover + CUA 沙箱 + 应用插件托管 + 知识库/记忆/调度）。
-  - **v0.3 = M5**（团队多用户 Better Auth + PostgreSQL + NATS + `lan_direct` / `member_shared` 同网段与成员互享 + SSH/WSS 节点 + IM 槽）。
+- **发布切线（防范围蔓延 · 2026-12-28 聚焦调整）**：
+  - **v0.1（当前聚焦切线）= M0 底座 + 核心基础设施（`identity-team` / `model-gateway`）+ 执行基座（Pi + 多 Harness/Handover + `workspace-node` + `ui-session`）+ 应用托管管理（`app-hosting` + `app-sdk` + `ui-app-hosting`）+ Orca 多 Agent 编排（`orca-coordinator` + `ui-orca` + `standalone-shell` 单品验真）**。
+  - **v0.2 = Workflow 双驱动（Dify 接入 + 自有画布与 Shadow Run 迁移）+ 知识库/记忆/调度（`knowledge-memory`）+ CUA 并行沙箱（`cua-sandbox`）**。
+  - **v0.3 = M5（团队多用户 Better Auth + PostgreSQL + NATS + `lan_direct` / `member_shared` 同网段与成员互享 + SSH/WSS 节点 + IM 槽）**。
   - 详见 [docs/TODO.md](docs/TODO.md) 与 [docs/specs/12-mvp-cutline-and-testing.md](docs/specs/12-mvp-cutline-and-testing.md)。
 
 ---
@@ -55,8 +55,8 @@
 | 波次 | 对应里程碑 | 核心目标与严格推进顺序 | 强制准出验收（不过不进下一波） |
 | --- | --- | --- | --- |
 | **Wave 1 · 底座定规矩** *(当前阶段)* | **M0** | 严格按序落地：`M0-03 (contracts)` → `M0-04 (service-kit)` → `M0-05 (state-machines)` → `M0-06 (solo-daemon)` → `M0-07 (design-system / ui-host-sdk / apps/web 素颜壳)` | `pnpm verify:m0` 全绿；`SVC-01 ~ SVC-04` 与 `UX-01`（WS `afterSeq` 补发）通过 |
-| **Wave 2 · 核心闭环 + 首次真拆验真** | **M1 + M2** *(v0.1 MVP)* | ① M1 垂直切片跑通 L1/L2 基座（`identity-team(Solo)`、`model-gateway`、`workspace-node`、`session-runtime`、`ui-session`）；<br>② M2 落地 `orca-coordinator + ui-orca` 与 `workflow-orchestrator` 首期 `DifyWorkflowAdapter`；<br>③ **M2 末必须用 `apps/standalone-shell` 真实独立打包运行 `orca + ui-orca`**，以第一次真拆验证并固化单品模板 | `RT-01 ~ RT-09`（Pi）、`CT-01 ~ CT-10`、`WT-10`（Dify）、`SVC-05 ~ SVC-07`、**`SVC-08 / UX-08`（单品独立打包）**、`UX-02`（4 Worker ≥ 55 FPS）全绿 |
-| **Wave 3 · 横向复制独立产品域** | **M3 + M4** *(v0.2 全能单机)* | 照 Wave 2 固化的独立模块模板依次交付：`workflow` 自有引擎与画布 + 多 Harness/Handover（M3）→ `knowledge-memory` → `cua-sandbox` → `app-hosting + app-sdk`（M4） | 每新增一个 `services/*` 必须接入 `SVC-05` 独立启停探测；每个可独立发行产品域必须通过 `SVC-08 / UX-08` 单品打包验收；对应 `WT / KM / CUA / APP` 契约测试全绿 |
+| **Wave 2 · 核心闭环 + 首次真拆验真** *(当前阶段)* | **v0.1 聚焦线** | ① `module/core-infra/main`（已完成）：`identity-team(Solo)`、`SEC-01`、`model-gateway`（真流式 SSE + 价格表）；<br>② `module/session/main`：`workspace-node`（Worktree/Diff/PTY）+ `session-runtime`（Pi + 多 Harness/Handover + 权限门禁）+ `ui-session`；<br>③ `module/app-hosting/main`：`app-hosting` + `app-sdk` + `ui-app-hosting`（`.rakko`/版本通道/8维权限复审/隔离Origin/KV·Records·Files/分享URL，KB·Workflow·MCP 留 Port 插槽）；<br>④ `module/orca/main`：`orca-coordinator + ui-orca` + **`apps/standalone-shell` 首次真拆单品打包验真** | `RT-01 ~ RT-09`、`WN-03 ~ WN-07`、`APP-01 ~ APP-10`（非 KB/WF 项）、`CT-01 ~ CT-10`、`SVC-05 ~ SVC-08`、**`UX-08`（单品独立打包）**、`UX-02`（4 Worker ≥ 55 FPS）全绿 |
+| **Wave 3 · 横向补齐编排、知识与 CUA** | **v0.2 全能单机** | 照 Wave 2 固化的独立模块模板横向补齐：`workflow-orchestrator`（Dify 接入 + 自有引擎画布 + Shadow Run）+ `Teammate/TeamBlueprint` → `knowledge-memory`（同步注入 `app-hosting` KB/MCP 与 `orca` Worker 只读插槽）→ `cua-sandbox` | 每新增一个 `services/*` 必须接入 `SVC-05` 独立启停探测；每个可独立发行产品域必须通过 `SVC-08 / UX-08` 单品打包验收；对应 `WT / KM / CUA` 契约测试全绿 |
 | **Wave 4 · 零业务改写切分布式** | **M5** *(v0.3 团队版)* | 仅替换基础设施与装配壳：`SQLite → PG Schema-per-Service`、`InProcess → HttpRpc`、`InMemory → NATS JetStream`、`solo-daemon → api-gateway + 独立服务 + node-agent`、Better Auth 5 级 RBAC、同网段与成员互享、首个 IM 渠道 | 零业务域代码重写完成独立微服务部署；`WN-01 ~ WN-09`、`SEC-01 ~ SEC-09` 与双库集成测试全绿 |
 
 ### 4.2 每个任务与模块开发的 5 条执行铁律（Definition of Done）
