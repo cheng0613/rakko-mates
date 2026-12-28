@@ -346,7 +346,7 @@
 }
 
 .rk-drawer {
-  width: 360px;
+  width: 400px;
   flex-shrink: 0;
   background: var(--surface-subtle);
   border-left: 1px solid var(--border-default);
@@ -361,4 +361,173 @@
   gap: 8px;
   font-size: 13px;
   color: var(--text-description);
+}
+
+.rk-drawer-scroll {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.rk-session-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rk-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rk-dir-input {
+  width: 150px;
+  cursor: text;
+}
+
+.rk-field {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.rk-capsule-danger {
+  color: var(--status-danger);
+  border-color: var(--status-danger);
+}
+
+.rk-approval-panel {
+  border-color: var(--status-warning);
+}
+
+.rk-approval-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.rk-approval-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.rk-approval-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rk-badge-ok {
+  color: var(--status-success);
+}
+
+.rk-badge-warn {
+  color: var(--status-warning);
+}
+
+.rk-badge-danger {
+  color: var(--status-danger);
+}
+
+.rk-tool-row {
+  background: var(--surface-subtle);
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.rk-tool-tag {
+  color: var(--accent);
+}
+
+.rk-code-inline {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.rk-details {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.rk-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.rk-thinking-text {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--border-default);
+  color: var(--text-tertiary);
+  white-space: pre-wrap;
+}
+
+.rk-pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  overflow-x: auto;
+  max-height: 200px;
+}
+
+.rk-diff-summary {
+  cursor: pointer;
+  list-style: none;
+  gap: 8px;
+}
+
+.rk-diff-pre {
+  margin: 0;
+  padding: 8px;
+  background: var(--surface);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 260px;
+}
+
+.rk-diff-add {
+  color: var(--status-success);
+}
+
+.rk-diff-del {
+  color: var(--status-danger);
+}
+
+.rk-term-out {
+  margin: 0;
+  padding: 10px;
+  min-height: 260px;
+  max-height: 420px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }

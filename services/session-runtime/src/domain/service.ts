@@ -7,6 +7,7 @@ import {
   type RuntimeKind,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
+import { isBinaryOnPath } from '../adapters/multi-harness.js';
 import type {
   AdapterCapabilities,
   AdapterSessionHandle,
@@ -24,9 +25,16 @@ import {
 import { buildHandoverSnapshot, type HandoverLayer2Summary } from '../handover.js';
 import { ToolLoopGuard, evaluateToolPermission } from '../policy/guards.js';
 
+export interface RuntimeSessionBindings {
+  proxyAuth?: { baseUrl: string; sessionToken: string };
+  policyEndpointUrl?: string;
+}
+
 export interface SessionRuntimeServiceDeps {
   repository: SessionRuntimeRepository;
   adapters: Partial<Record<RuntimeKind, AgentAdapter>>;
+  managedPiInstalled?: boolean;
+  resolveRuntimeBindings?: (ctx: RequestContext, session: SessionRecord) => Promise<RuntimeSessionBindings>;
   eventBus?: EventBus;
   onLiveDelta?: (sessionId: string, event: CanonicalAgentEvent) => void;
   onPersistedEvent?: (event: SessionEventRecord) => void;
@@ -44,9 +52,16 @@ export interface CreateSessionInput {
   permissionMode?: PermissionMode;
 }
 
+export interface HarnessAvailability {
+  kind: RuntimeKind;
+  installed: boolean;
+  source: 'managed' | 'path' | 'unavailable';
+  capabilities: AdapterCapabilities;
+}
+
 export interface SessionRuntimeService {
   readonly repository: SessionRuntimeRepository;
-  listAvailableHarnesses(): Array<{ kind: RuntimeKind; capabilities: AdapterCapabilities }>;
+  listAvailableHarnesses(): HarnessAvailability[];
   createSession(ctx: RequestContext, input: CreateSessionInput): Promise<SessionRecord>;
   getSession(ctx: RequestContext, input: { sessionId: string }): Promise<SessionRecord>;
   listSessions(ctx: RequestContext, input?: { limit?: number }): Promise<SessionRecord[]>;
@@ -73,6 +88,10 @@ export interface SessionRuntimeService {
     ctx: RequestContext,
     input: { sessionId: string; toolName: string; toolInput: unknown },
   ): Promise<{ allow: boolean; approval?: ApprovalRecord; reason?: string }>;
+  waitForApprovalDecision(
+    approvalId: string,
+    timeoutMs?: number,
+  ): Promise<{ allow: boolean; reason?: string }>;
   resolveApproval(
     ctx: RequestContext,
     input: { approvalId: string; decision: 'approved' | 'denied'; reason?: string },
@@ -92,10 +111,23 @@ export interface SessionRuntimeService {
 }
 
 export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): SessionRuntimeService {
-  const { repository, adapters, eventBus, onLiveDelta, onPersistedEvent, summarizeHandoverLayer2 } = deps;
+  const {
+    repository,
+    adapters,
+    managedPiInstalled,
+    resolveRuntimeBindings,
+    eventBus,
+    onLiveDelta,
+    onPersistedEvent,
+    summarizeHandoverLayer2,
+  } = deps;
   const activeHandles = new Map<string, AdapterSessionHandle>();
   const pendingHandoverPrompts = new Map<string, string>();
   const loopGuards = new Map<string, ToolLoopGuard>();
+  const approvalWaiters = new Map<
+    string,
+    { resolve: (verdict: { allow: boolean; reason?: string }) => void; timer: ReturnType<typeof setTimeout> }
+  >();
 
   const persistEvent = async (
     ctx: RequestContext,
@@ -123,6 +155,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
   };
 
   const ensureHandle = async (
+    ctx: RequestContext,
     session: SessionRecord,
     proxyAuth?: { baseUrl: string; sessionToken: string },
   ): Promise<AdapterSessionHandle> => {
@@ -136,13 +169,16 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     if (!adapter) {
       throw new RakkoError('NOT_FOUND', `Harness adapter "${session.harness}" is not registered`);
     }
+    const bindings = resolveRuntimeBindings ? await resolveRuntimeBindings(ctx, session) : {};
+    const effectiveProxy = proxyAuth ?? bindings.proxyAuth;
     const handle = await adapter.startSession({
       sessionId: session.id,
       workingDir: session.workingDir,
       modelRef: { providerId: 'rakko-proxy', modelId: session.modelGroup },
       permissionMode: session.permissionMode,
       ...(session.nativeSessionId ? { resumeNativeSessionId: session.nativeSessionId } : {}),
-      ...(proxyAuth ? { proxyAuth } : {}),
+      ...(effectiveProxy ? { proxyAuth: effectiveProxy } : {}),
+      ...(bindings.policyEndpointUrl ? { policyEndpointUrl: bindings.policyEndpointUrl } : {}),
     });
     activeHandles.set(session.id, handle);
     if (handle.nativeSessionId && handle.nativeSessionId !== session.nativeSessionId) {
@@ -155,10 +191,30 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     repository,
 
     listAvailableHarnesses() {
-      return (Object.values(adapters).filter(Boolean) as AgentAdapter[]).map((a) => ({
-        kind: a.kind,
-        capabilities: a.capabilities,
-      }));
+      const cliBin: Partial<Record<RuntimeKind, string>> = {
+        'claude-code': 'claude',
+        codex: 'codex',
+        acp: 'acp-agent',
+      };
+      return (Object.values(adapters).filter(Boolean) as AgentAdapter[]).map((a) => {
+        if (a.kind === 'pi') {
+          const ready = managedPiInstalled ?? true;
+          return {
+            kind: a.kind,
+            installed: ready,
+            source: ready ? ('managed' as const) : ('unavailable' as const),
+            capabilities: a.capabilities,
+          };
+        }
+        const bin = cliBin[a.kind];
+        const onPath = bin ? isBinaryOnPath(bin) : false;
+        return {
+          kind: a.kind,
+          installed: onPath,
+          source: onPath ? ('path' as const) : ('unavailable' as const),
+          capabilities: a.capabilities,
+        };
+      });
     },
 
     async createSession(ctx, input) {
@@ -203,7 +259,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       await persistEvent(ctx, session.id, 'session.event.appended', { role: 'user', text: input.prompt, turnId }, 'user');
 
       repository.updateSession(session.id, { status: 'running' });
-      const handle = await ensureHandle(session, input.proxyAuth);
+      const handle = await ensureHandle(ctx, session, input.proxyAuth);
 
       // Prepend pending cross-harness handover snapshot on the first turn after switch (RT-08)
       const handoverPreface = pendingHandoverPrompts.get(session.id);
@@ -217,6 +273,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       }
 
       let finalText = '';
+      let finalThinking = '';
       const turnState: { outcome: 'ok' | 'aborted' | 'failed'; loopTripped: boolean } = {
         outcome: 'ok',
         loopTripped: false,
@@ -229,7 +286,11 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           (ev) => {
             onLiveDelta?.(session.id, ev);
             if (ev.type === 'assistant.text.delta') finalText += ev.text;
-            else if (ev.type === 'tool.call.completed') {
+            else if (ev.type === 'assistant.thinking.delta') finalThinking += ev.text;
+            else if (ev.type === 'tool.call.started') {
+              void persistEvent(ctx, session.id, 'tool.call.started', ev, 'tool');
+            } else if (ev.type === 'tool.call.completed') {
+              void persistEvent(ctx, session.id, 'tool.call.completed', ev, 'tool');
               const check = guard!.record(ev.toolName, ev.output ?? null, ev.ok, ev.errorCode);
               if (check.tripped) {
                 turnState.loopTripped = true;
@@ -270,6 +331,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           text: turnState.loopTripped
             ? `${finalText}\n[Tool Loop Guard interrupted repeated failing tool calls]`
             : finalText,
+          ...(finalThinking ? { thinking: finalThinking } : {}),
           turnId,
           outcome: turnState.outcome,
         },
@@ -445,12 +507,32 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       return { allow: false, approval, reason: verdict.reason };
     },
 
+    async waitForApprovalDecision(approvalId, timeoutMs = 120_000) {
+      return new Promise<{ allow: boolean; reason?: string }>((resolve) => {
+        const timer = setTimeout(() => {
+          approvalWaiters.delete(approvalId);
+          repository.resolveApproval(approvalId, 'denied', 'Approval timed out');
+          resolve({ allow: false, reason: 'Human approval timed out (fail-closed)' });
+        }, timeoutMs);
+        approvalWaiters.set(approvalId, { resolve, timer });
+      });
+    },
+
     async resolveApproval(ctx, input) {
       const rec = repository.resolveApproval(input.approvalId, input.decision, input.reason);
       if (!rec) {
         throw new RakkoError('NOT_FOUND', `Approval "${input.approvalId}" not found`, { traceId: ctx.traceId });
       }
       await persistEvent(ctx, rec.sessionId, 'approval.resolved', rec, 'system');
+      const waiter = approvalWaiters.get(input.approvalId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        approvalWaiters.delete(input.approvalId);
+        waiter.resolve({
+          allow: input.decision === 'approved',
+          ...(input.reason ? { reason: input.reason } : {}),
+        });
+      }
       return rec;
     },
 
@@ -488,6 +570,11 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     },
 
     async close() {
+      for (const [, w] of approvalWaiters) {
+        clearTimeout(w.timer);
+        w.resolve({ allow: false, reason: 'Session runtime shutting down' });
+      }
+      approvalWaiters.clear();
       await Promise.all([...activeHandles.values()].map((h) => h.close()));
       activeHandles.clear();
       repository.close();

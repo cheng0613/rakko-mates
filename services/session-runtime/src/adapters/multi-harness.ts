@@ -1,5 +1,41 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ID_PREFIXES, createPrefixedId, type RuntimeKind } from '@rakko/contracts';
+
+/** Cross-platform PATH probe for external CLI binaries (zero shell execution). */
+export function isBinaryOnPath(binary: string): boolean {
+  const pathEnv = process.env.PATH ?? '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts =
+    process.platform === 'win32'
+      ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+      : [''];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, binary.toLowerCase().endsWith(ext.toLowerCase()) ? binary : `${binary}${ext}`);
+      if (fs.existsSync(candidate)) return true;
+    }
+  }
+  return false;
+}
+
+function killCliPidTree(pid: number | undefined): void {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      // Already exited
+    }
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // Already exited
+  }
+}
 import {
   AgentStartupStoppedError,
   type AdapterCapabilities,
@@ -169,7 +205,24 @@ function createCliJsonlAdapter(config: {
                 try {
                   const rec = JSON.parse(line) as Record<string, unknown>;
                   if (typeof rec.session_id === 'string') nativeSessionId = rec.session_id;
-                  if (typeof rec.result === 'string') {
+                  if (rec.type === 'tool_use' && typeof rec.name === 'string') {
+                    onEvent({
+                      type: 'tool.call.started',
+                      turnId,
+                      toolCallId: String(rec.id ?? `tc_${Date.now()}`),
+                      toolName: rec.name,
+                      input: rec.input,
+                    });
+                  } else if (rec.type === 'tool_result') {
+                    onEvent({
+                      type: 'tool.call.completed',
+                      turnId,
+                      toolCallId: String(rec.tool_use_id ?? ''),
+                      toolName: String(rec.name ?? 'tool'),
+                      ok: !rec.is_error,
+                      output: rec.content,
+                    });
+                  } else if (typeof rec.result === 'string') {
                     text += rec.result;
                     onEvent({ type: 'assistant.text.delta', turnId, text: rec.result });
                   } else if (typeof rec.text === 'string') {
@@ -219,11 +272,11 @@ function createCliJsonlAdapter(config: {
         },
 
         async interrupt() {
-          activeChild?.kill('SIGTERM');
+          killCliPidTree(activeChild?.pid);
         },
 
         async close() {
-          activeChild?.kill('SIGTERM');
+          killCliPidTree(activeChild?.pid);
           activeChild = null;
         },
       };

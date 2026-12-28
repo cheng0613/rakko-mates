@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,7 +13,13 @@ import {
   type StartAdapterSessionInput,
 } from '../types.js';
 
-const STRIP_API_KEY_ENVS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'RAKKO_LLM_API_KEY'];
+const STRIP_API_KEY_ENVS = [
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'RAKKO_LLM_API_KEY',
+  'RAKKO_MASTER_KEY',
+];
 
 /** Generates the rakko-pi-bridge extension loaded by `pi --mode rpc` (RT-02 / RT-03 / RT-06). */
 export function buildPiBridgeExtensionSource(modelId: string): string {
@@ -46,17 +52,27 @@ export default function (pi: ExtensionAPI) {
 
   if (policyUrl) {
     pi.on("tool_call", async (event) => {
-      const resp = await fetch(policyUrl, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-rakko-session-token": sessionToken,
-        },
-        body: JSON.stringify({ toolName: event.toolName, input: event.input }),
-      });
-      const verdict = (await resp.json()) as { allow: boolean; reason?: string };
-      if (!verdict.allow) {
-        return { block: true, reason: verdict.reason ?? "Blocked by Rakko host policy" };
+      try {
+        const resp = await fetch(policyUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-rakko-session-token": sessionToken,
+          },
+          body: JSON.stringify({ toolName: event.toolName, input: event.input }),
+        });
+        if (!resp.ok) {
+          return { block: true, reason: "Host policy endpoint rejected request (HTTP " + resp.status + ")" };
+        }
+        const verdict = (await resp.json()) as { allow: boolean; reason?: string };
+        if (!verdict.allow) {
+          return { block: true, reason: verdict.reason ?? "Blocked by Rakko host policy" };
+        }
+      } catch (err) {
+        return {
+          block: true,
+          reason: "Host policy check failed (fail-closed): " + (err instanceof Error ? err.message : String(err)),
+        };
       }
     });
   }
@@ -68,6 +84,23 @@ export interface PiAdapterOptions {
   resolveCliPath: () => string;
   agentHomesRoot?: string;
   onStderr?: (redactedLine: string) => void;
+}
+
+function killPidTreeBestEffort(pid: number | undefined): void {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      // Process may already have exited
+    }
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // Already exited
+  }
 }
 
 export class PiAdapter implements AgentAdapter {
@@ -98,6 +131,10 @@ export class PiAdapter implements AgentAdapter {
     const agentDir = path.join(this.agentHomesRoot, input.sessionId);
     fs.mkdirSync(agentDir, { recursive: true });
     const bridgePath = path.join(agentDir, 'rakko-pi-bridge.ts');
+    const sessionFile =
+      input.resumeNativeSessionId && input.resumeNativeSessionId.endsWith('.jsonl')
+        ? input.resumeNativeSessionId
+        : path.join(agentDir, 'session.jsonl');
     fs.writeFileSync(bridgePath, buildPiBridgeExtensionSource(input.modelRef.modelId), 'utf8');
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -110,11 +147,13 @@ export class PiAdapter implements AgentAdapter {
       childEnv.RAKKO_POLICY_URL = input.policyEndpointUrl;
     }
 
+    // Persistent --session JSONL enables native multi-turn continuity across restarts & idle release.
     const args = [
       cliPath,
       '--mode',
       'rpc',
-      '--no-session',
+      '--session',
+      sessionFile,
       '--no-extensions',
       '-e',
       bridgePath,
@@ -159,7 +198,7 @@ export class PiAdapter implements AgentAdapter {
       new Promise<Record<string, unknown>>((resolve, reject) => {
         const onAbort = () => {
           cleanup();
-          child.kill();
+          killPidTreeBestEffort(child.pid);
           reject(new AgentStartupStoppedError());
         };
         const timer = setTimeout(() => {
@@ -186,17 +225,20 @@ export class PiAdapter implements AgentAdapter {
     sendCmd({ id: handshakeId, type: 'get_state' });
     const stateRes = await waitForRecord((r) => r.id === handshakeId);
     if (stateRes.success !== true) {
-      child.kill();
+      killPidTreeBestEffort(child.pid);
       throw new Error(`Pi get_state handshake failed: ${JSON.stringify(stateRes)}`);
     }
 
     let cmdSeq = 1;
+    let abortRequested = false;
+
     const handle: AdapterSessionHandle = {
       sessionId: input.sessionId,
       harness: 'pi',
-      nativeSessionId: agentDir,
+      nativeSessionId: sessionFile,
 
       async sendTurn(turnId, prompt, onEvent, opts) {
+        abortRequested = false;
         const promptId = `p_${cmdSeq++}`;
         onEvent({
           type: 'turn.started',
@@ -206,6 +248,18 @@ export class PiAdapter implements AgentAdapter {
 
         let accumulatedText = '';
         await new Promise<void>((resolve, reject) => {
+          const onExit = (code: number | null) => {
+            listeners.delete(onRec);
+            onEvent({
+              type: 'turn.failed',
+              turnId,
+              ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+              errorCode: 'INTERNAL_ERROR',
+              message: `Pi process exited unexpectedly (code=${code ?? -1})`,
+            });
+            reject(new Error(`Pi process exited unexpectedly (code=${code ?? -1})`));
+          };
+
           const onRec = (rec: Record<string, unknown>) => {
             const type = rec.type;
             if (type === 'host_frame_error') {
@@ -245,15 +299,26 @@ export class PiAdapter implements AgentAdapter {
               });
             } else if (type === 'agent_settled') {
               // Authoritative Pi turn terminal signal (RT-01)
+              child.off('exit', onExit);
               listeners.delete(onRec);
-              onEvent({
-                type: 'turn.completed',
-                turnId,
-                ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
-                text: accumulatedText,
-              });
+              if (abortRequested) {
+                onEvent({
+                  type: 'turn.interrupted',
+                  turnId,
+                  ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+                  reason: 'user_abort',
+                });
+              } else {
+                onEvent({
+                  type: 'turn.completed',
+                  turnId,
+                  ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+                  text: accumulatedText,
+                });
+              }
               resolve();
             } else if (rec.id === promptId && rec.success === false) {
+              child.off('exit', onExit);
               listeners.delete(onRec);
               const msg = String(rec.error ?? 'Pi prompt rejected');
               onEvent({
@@ -266,6 +331,8 @@ export class PiAdapter implements AgentAdapter {
               reject(new Error(msg));
             }
           };
+
+          child.once('exit', onExit);
           listeners.add(onRec);
           sendCmd({ id: promptId, type: 'prompt', message: prompt });
         });
@@ -280,8 +347,13 @@ export class PiAdapter implements AgentAdapter {
       },
 
       async interrupt() {
+        abortRequested = true;
         const id = `ab_${cmdSeq++}`;
-        sendCmd({ id, type: 'abort' });
+        try {
+          sendCmd({ id, type: 'abort' });
+        } catch {
+          killPidTreeBestEffort(child.pid);
+        }
       },
 
       async close() {
@@ -289,7 +361,7 @@ export class PiAdapter implements AgentAdapter {
         if (child.stdin?.writable) child.stdin.end();
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
-            if (!child.killed) child.kill();
+            killPidTreeBestEffort(child.pid);
             resolve();
           }, 1500);
           child.once('exit', () => {

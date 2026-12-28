@@ -14,6 +14,7 @@ import {
 } from '@rakko/ui-host-sdk';
 import {
   SessionWorkbench,
+  type HarnessOption,
   type PendingApprovalItem,
   type SessionSummary,
 } from '@rakko/ui-session';
@@ -21,6 +22,14 @@ import {
 interface RouteSummary {
   group: string;
   targets: Array<{ providerId: string; protocol: string; modelId: string }>;
+}
+
+interface ProviderSummary {
+  providerId: string;
+  protocol: string;
+  baseUrl: string;
+  modelId: string;
+  hasApiKey: boolean;
 }
 
 interface LedgerSummary {
@@ -36,7 +45,7 @@ interface DiffSummary {
   worktreePath: string;
   totalFiles: number;
   truncatedFiles: number;
-  files: Array<{ path: string; status: string; bytes: number; statOnly: boolean }>;
+  files: Array<{ path: string; status: string; bytes: number; binary?: boolean; statOnly: boolean; patch?: string }>;
 }
 
 const BUSINESS_NAV = [
@@ -62,7 +71,7 @@ const INITIAL_URL_TOKEN = (() => {
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [drawerTab, setDrawerTab] = useState<'inbox' | 'gateway' | 'diff' | null>(null);
+  const [drawerTab, setDrawerTab] = useState<'inbox' | 'gateway' | 'diff' | 'terminal' | null>(null);
   const [activeNav, setActiveNav] = useState<string>('tasks');
 
   const [wsUrl, setWsUrl] = useState('ws://127.0.0.1:3741/ws');
@@ -70,15 +79,33 @@ export function App() {
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string>('ses_m0_demo');
-  const [availableHarnesses, setAvailableHarnesses] = useState<RuntimeKind[]>(['pi', 'claude-code', 'codex', 'acp']);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [availableHarnesses, setAvailableHarnesses] = useState<HarnessOption[]>([
+    { kind: 'pi', installed: true, source: 'managed' },
+    { kind: 'claude-code', installed: false, source: 'unavailable' },
+    { kind: 'codex', installed: false, source: 'unavailable' },
+    { kind: 'acp', installed: false, source: 'unavailable' },
+  ]);
   const [routes, setRoutes] = useState<RouteSummary[]>([]);
+  const [providerSummary, setProviderSummary] = useState<ProviderSummary | null>(null);
+  const [providerBaseUrl, setProviderBaseUrl] = useState('');
+  const [providerModelId, setProviderModelId] = useState('');
+  const [providerApiKey, setProviderApiKey] = useState('');
+  const [providerNotice, setProviderNotice] = useState('');
+
   const [ledger, setLedger] = useState<LedgerSummary[]>([]);
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [diffSummary, setDiffSummary] = useState<DiffSummary | null>(null);
   const [events, setEvents] = useState<StreamEventMessage[]>([]);
   const [streamingText, setStreamingText] = useState('');
+  const [streamingThinking, setStreamingThinking] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+
+  // Interactive workspace PTY terminal state (WN-07)
+  const [ptyId, setPtyId] = useState<string | null>(null);
+  const [ptyOutput, setPtyOutput] = useState('');
+  const [ptyInput, setPtyInput] = useState('');
+  const ptyCloseRef = useRef<(() => void) | null>(null);
 
   const clientRef = useRef<RakkoWsClient | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
@@ -87,40 +114,68 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  const refreshApprovals = async (client: RakkoWsClient) => {
+    try {
+      const aprs = await client.rpc<PendingApprovalItem[]>('session-runtime.listPendingApprovals');
+      setApprovals(aprs);
+    } catch {
+      // Ignore transient errors
+    }
+  };
+
   const subscribeToSession = (client: RakkoWsClient, sessionId: string) => {
     unsubRef.current?.();
     setEvents([]);
     setStreamingText('');
+    setStreamingThinking('');
+    if (!sessionId) return;
     unsubRef.current = client.subscribeSession(sessionId, 0, (ev) => {
       if (ev.topic === 'session.delta') {
         const chunk = ev.data as { kind?: string; type?: string; text?: string };
         if ((chunk.kind === 'text_delta' || chunk.type === 'assistant.text.delta') && chunk.text) {
           setStreamingText((prev) => prev + chunk.text);
+        } else if ((chunk.kind === 'thinking_delta' || chunk.type === 'assistant.thinking.delta') && chunk.text) {
+          setStreamingThinking((prev) => prev + chunk.text);
         }
         return;
       }
-      setStreamingText('');
+      if (ev.topic === 'approval.requested' || ev.topic === 'approval.resolved') {
+        void refreshApprovals(client);
+      }
+      if (ev.topic === 'session.event.appended') {
+        setStreamingText('');
+        setStreamingThinking('');
+      }
       setEvents((prev) => [...prev, ev]);
     });
   };
 
   const refreshMetadata = async (client: RakkoWsClient) => {
-    const [r, l, h, s, aprs] = await Promise.all([
+    const [r, l, h, s, aprs, prov] = await Promise.all([
       client.rpc<RouteSummary[]>('model-gateway.listRoutes'),
       client.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', { limit: 20 }),
-      client.rpc<Array<{ kind: RuntimeKind }>>('session-runtime.listAvailableHarnesses'),
+      client.rpc<HarnessOption[]>('session-runtime.listAvailableHarnesses'),
       client.rpc<SessionSummary[]>('session-runtime.listSessions', { limit: 20 }),
       client.rpc<PendingApprovalItem[]>('session-runtime.listPendingApprovals'),
+      client.rpc<ProviderSummary | null>('model-gateway.getActiveProviderSummary'),
     ]);
     setRoutes(r);
     setLedger(l);
-    setAvailableHarnesses(h.map((x) => x.kind));
+    setAvailableHarnesses(h);
     setSessions(s);
     setApprovals(aprs);
+    setProviderSummary(prov);
+    if (prov) {
+      setProviderBaseUrl((prev) => prev || prov.baseUrl);
+      setProviderModelId((prev) => prev || prov.modelId);
+    }
   };
 
   const connectWith = (url: string, token: string) => {
     unsubRef.current?.();
+    ptyCloseRef.current?.();
+    ptyCloseRef.current = null;
+    setPtyId(null);
     clientRef.current?.close();
     if (!token.trim()) return;
     const client = new RakkoWsClient({
@@ -129,7 +184,9 @@ export function App() {
       onStateChange: setWsState,
     });
     clientRef.current = client;
-    subscribeToSession(client, activeSessionId);
+    if (activeSessionId) {
+      subscribeToSession(client, activeSessionId);
+    }
     client
       .connect()
       .then(() => refreshMetadata(client))
@@ -142,6 +199,7 @@ export function App() {
     }
     return () => {
       unsubRef.current?.();
+      ptyCloseRef.current?.();
       clientRef.current?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -163,9 +221,9 @@ export function App() {
         id: 'inbox_ready',
         priority: 'P4',
         kind: 'delivery_review',
-        title: '执行基座已就绪：支持 Pi / Claude Code / Codex / ACP 切换与实时 SSE 对话',
+        title: '通用 Agent 基座已就绪：支持受管 Pi 与多 Harness 自主任务闭环',
         sourceModule: 'session-runtime',
-        targetRoute: `/tasks/${activeSessionId}`,
+        targetRoute: `/tasks/${activeSessionId || 'new'}`,
         createdAtMs: Date.now(),
       },
     ];
@@ -176,7 +234,10 @@ export function App() {
       navigate: (p) => setActiveNav(p),
       getTheme: () => theme,
       setTheme: (next) => setTheme(next),
-      openRightSidebar: (tabId) => setDrawerTab(tabId === 'inbox' || tabId === 'gateway' ? tabId : 'diff'),
+      openRightSidebar: (tabId) =>
+        setDrawerTab(
+          tabId === 'inbox' || tabId === 'gateway' || tabId === 'terminal' ? tabId : 'diff',
+        ),
       closeRightSidebar: () => setDrawerTab(null),
       rpcCall: async <T,>(method: string, params?: unknown, idempotencyKey?: string) => {
         if (!clientRef.current) throw new Error('Daemon not connected');
@@ -195,17 +256,11 @@ export function App() {
 
   const handleCreateTask = async () => {
     setActiveNav('tasks');
-    if (!clientRef.current || wsState !== 'connected') return;
-    const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
-      title: `任务 #${sessions.length + 1}`,
-      harness: 'pi',
-      modelGroup: 'standard',
-      workingDir: '.',
-      permissionMode: 'workspace-write',
-    });
-    setSessions((prev) => [created, ...prev]);
-    setActiveSessionId(created.id);
-    subscribeToSession(clientRef.current, created.id);
+    setActiveSessionId('');
+    unsubRef.current?.();
+    setEvents([]);
+    setStreamingText('');
+    setStreamingThinking('');
   };
 
   const handleSelectSession = (sid: string) => {
@@ -220,6 +275,7 @@ export function App() {
     prompt: string;
     harness: RuntimeKind;
     modelGroup: string;
+    workingDir: string;
     permissionMode: PermissionMode;
     orcaEnabled: boolean;
   }) => {
@@ -236,13 +292,13 @@ export function App() {
       return;
     }
 
-    let targetSessionId = activeSessionId;
-    if (!activeSession) {
+    let targetSessionId = activeSession?.id ?? '';
+    if (!targetSessionId) {
       const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
-        title: opts.prompt.slice(0, 32),
+        title: opts.prompt.slice(0, 36),
         harness: opts.harness,
         modelGroup: opts.modelGroup,
-        workingDir: '.',
+        workingDir: opts.workingDir || '.',
         permissionMode: opts.permissionMode,
       });
       setSessions((prev) => [created, ...prev]);
@@ -251,19 +307,13 @@ export function App() {
       subscribeToSession(clientRef.current, created.id);
     }
 
-    await clientRef.current.rpc('session-runtime.appendEvent', {
-      sessionId: targetSessionId,
-      topic: 'session.event.appended',
-      data: { role: 'user', text: opts.prompt, harness: opts.harness, modelGroup: opts.modelGroup },
-    });
-
     setIsStreaming(true);
     setStreamingText('');
+    setStreamingThinking('');
     try {
-      await clientRef.current.rpc('model-gateway.streamToSession', {
+      await clientRef.current.rpc('session-runtime.sendTurn', {
         sessionId: targetSessionId,
-        modelGroup: opts.modelGroup,
-        messages: [{ role: 'user', content: opts.prompt }],
+        prompt: opts.prompt,
       });
       await refreshMetadata(clientRef.current);
     } catch (err) {
@@ -275,7 +325,23 @@ export function App() {
     } finally {
       setIsStreaming(false);
       setStreamingText('');
+      setStreamingThinking('');
     }
+  };
+
+  const handleSteerTurn = async (message: string) => {
+    if (!clientRef.current || wsState !== 'connected' || !activeSession) return;
+    await clientRef.current.rpc('session-runtime.steerTurn', {
+      sessionId: activeSession.id,
+      message,
+    });
+  };
+
+  const handleInterruptTurn = async () => {
+    if (!clientRef.current || wsState !== 'connected' || !activeSession) return;
+    await clientRef.current.rpc('session-runtime.interruptTurn', {
+      sessionId: activeSession.id,
+    });
   };
 
   const handleSwitchHarness = async (toHarness: RuntimeKind) => {
@@ -293,17 +359,77 @@ export function App() {
     await refreshMetadata(clientRef.current);
   };
 
+  const refreshDiff = async () => {
+    if (!clientRef.current || wsState !== 'connected') return;
+    try {
+      const diff = await clientRef.current.rpc<DiffSummary>('workspace-node.getWorktreeDiff', {
+        path: activeSession?.workingDir || '.',
+      });
+      setDiffSummary(diff);
+    } catch {
+      setDiffSummary(null);
+    }
+  };
+
   const handleOpenDiffDrawer = async () => {
     const next = drawerTab === 'diff' ? null : 'diff';
     setDrawerTab(next);
-    if (next === 'diff' && clientRef.current && wsState === 'connected') {
-      try {
-        const diff = await clientRef.current.rpc<DiffSummary>('workspace-node.getWorktreeDiff', { path: '.' });
-        setDiffSummary(diff);
-      } catch {
-        setDiffSummary(null);
-      }
+    if (next === 'diff') {
+      await refreshDiff();
     }
+  };
+
+  const handleSaveProvider = async () => {
+    if (!clientRef.current || wsState !== 'connected') return;
+    setProviderNotice('');
+    try {
+      await clientRef.current.rpc('model-gateway.saveProviderConfig', {
+        baseUrl: providerBaseUrl,
+        apiKey: providerApiKey,
+        modelId: providerModelId,
+      });
+      setProviderApiKey('');
+      setProviderNotice('已通过本机 DPAPI / AES-256-GCM 加密保存并生效');
+      await refreshMetadata(clientRef.current);
+    } catch (err) {
+      setProviderNotice(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleOpenPty = () => {
+    if (!clientRef.current || wsState !== 'connected') return;
+    ptyCloseRef.current?.();
+    const id = `pty_${Date.now()}`;
+    setPtyOutput('');
+    setPtyId(id);
+    ptyCloseRef.current = clientRef.current.openPty({
+      ptyId: id,
+      cwd: activeSession?.workingDir || '.',
+      onData: (chunk) => {
+        setPtyOutput((prev) => {
+          const combined = prev + chunk;
+          return combined.length > 32_768 ? combined.slice(-32_768) : combined;
+        });
+      },
+      onExit: (code) => {
+        setPtyOutput((prev) => `${prev}\n[终端已退出 code=${code}]\n`);
+        setPtyId(null);
+        ptyCloseRef.current = null;
+      },
+    });
+  };
+
+  const handleSendPtyCommand = () => {
+    if (!clientRef.current || !ptyId) return;
+    const cmd = ptyInput;
+    setPtyInput('');
+    clientRef.current.sendPtyData(ptyId, `${cmd}\r\n`);
+  };
+
+  const handleClosePty = () => {
+    ptyCloseRef.current?.();
+    ptyCloseRef.current = null;
+    setPtyId(null);
   };
 
   return (
@@ -341,16 +467,9 @@ export function App() {
           </nav>
 
           <div className="rk-tasks" aria-label="项目任务列表">
-            <div className="rk-section-label">rakko-mates</div>
+            <div className="rk-section-label">任务会话</div>
             {sessions.length === 0 ? (
-              <button
-                type="button"
-                className="rk-nav-item"
-                data-active={activeSessionId === 'ses_m0_demo'}
-                onClick={() => handleSelectSession('ses_m0_demo')}
-              >
-                <span>默认演示会话</span>
-              </button>
+              <div className="rk-section-label">尚无历史任务，直接输入目标开始</div>
             ) : (
               sessions.map((s) => (
                 <button
@@ -360,7 +479,7 @@ export function App() {
                   data-active={activeSessionId === s.id && activeNav === 'tasks'}
                   onClick={() => handleSelectSession(s.id)}
                 >
-                  <span>{s.title}</span>
+                  <span className="rk-truncate">{s.title}</span>
                   <span className="font-mono">{s.harness}</span>
                 </button>
               ))
@@ -369,8 +488,12 @@ export function App() {
 
           <div className="rk-sidebar-footer">
             <span className="tabular-nums">Solo · SQLite</span>
-            <button type="button" className="rk-btn-icon" onClick={() => setActiveNav('settings')}>
-              设置
+            <button
+              type="button"
+              className="rk-btn-icon"
+              onClick={() => setDrawerTab(drawerTab === 'gateway' ? null : 'gateway')}
+            >
+              模型设置
             </button>
           </div>
         </aside>
@@ -398,7 +521,7 @@ export function App() {
               data-active={drawerTab === 'inbox'}
               onClick={() => setDrawerTab(drawerTab === 'inbox' ? null : 'inbox')}
             >
-              待办 ({inboxItems.length})
+              待办 ({approvals.length > 0 ? approvals.length : inboxItems.length})
             </button>
             <button
               type="button"
@@ -414,7 +537,15 @@ export function App() {
               data-active={drawerTab === 'diff'}
               onClick={() => void handleOpenDiffDrawer()}
             >
-              Diff / 终端
+              Diff
+            </button>
+            <button
+              type="button"
+              className="rk-btn-icon"
+              data-active={drawerTab === 'terminal'}
+              onClick={() => setDrawerTab(drawerTab === 'terminal' ? null : 'terminal')}
+            >
+              终端
             </button>
             <button
               type="button"
@@ -462,9 +593,12 @@ export function App() {
           modelGroups={routes.map((r) => r.group)}
           events={events}
           streamingText={streamingText}
+          streamingThinking={streamingThinking}
           isStreaming={isStreaming}
           pendingApprovals={approvals}
           onSendPrompt={handleSendPrompt}
+          onSteerTurn={handleSteerTurn}
+          onInterruptTurn={handleInterruptTurn}
           onSwitchHarness={handleSwitchHarness}
           onResolveApproval={handleResolveApproval}
         />
@@ -477,27 +611,100 @@ export function App() {
               {drawerTab === 'inbox'
                 ? 'Attention Inbox'
                 : drawerTab === 'gateway'
-                  ? '模型路由与微美元账本'
-                  : '工作区 Diff / 终端'}
+                  ? '模型配置与微美元账本'
+                  : drawerTab === 'diff'
+                    ? '工作区 Unified Diff'
+                    : '工作区交互终端 (PTY)'}
             </span>
             <button type="button" className="rk-btn-icon" onClick={() => setDrawerTab(null)}>
               关闭
             </button>
           </div>
-          <div className="rk-drawer-body">
+          <div className="rk-drawer-body rk-drawer-scroll">
             {drawerTab === 'inbox' ? (
-              inboxItems.map((item) => (
-                <div key={item.id} className="rk-stream-panel">
-                  <div className="rk-stream-header">
-                    <span className="tabular-nums">{item.priority}</span>
-                    <span>{item.sourceModule}</span>
-                  </div>
-                  <div className="rk-drawer-body">{item.title}</div>
-                </div>
-              ))
+              <>
+                {approvals.length > 0 &&
+                  approvals.map((apr) => (
+                    <div key={apr.id} className="rk-stream-panel">
+                      <div className="rk-stream-header">
+                        <span className="rk-badge-warn">P0 · 工具审批</span>
+                        <span className="font-mono">{apr.toolName}</span>
+                      </div>
+                      <div className="rk-drawer-body">
+                        <div>{apr.reason}</div>
+                        <div className="rk-capsules">
+                          <button
+                            type="button"
+                            className="rk-capsule"
+                            data-accent="true"
+                            onClick={() => void handleResolveApproval(apr.id, 'approved')}
+                          >
+                            批准
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-capsule rk-capsule-danger"
+                            onClick={() => void handleResolveApproval(apr.id, 'denied')}
+                          >
+                            拒绝
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                {approvals.length === 0 &&
+                  inboxItems.map((item) => (
+                    <div key={item.id} className="rk-stream-panel">
+                      <div className="rk-stream-header">
+                        <span className="tabular-nums">{item.priority}</span>
+                        <span>{item.sourceModule}</span>
+                      </div>
+                      <div className="rk-drawer-body">{item.title}</div>
+                    </div>
+                  ))}
+              </>
             ) : drawerTab === 'gateway' ? (
               <>
-                <div className="rk-section-label">语义模型组（密钥隔离，零 Key 透传）</div>
+                <div className="rk-stream-panel">
+                  <div className="rk-stream-header">
+                    <strong>上游模型 Provider（DPAPI 加密落盘）</strong>
+                    <span className="font-mono">{providerSummary?.hasApiKey ? 'Key 已托管' : '未设 Key'}</span>
+                  </div>
+                  <div className="rk-drawer-body">
+                    <input
+                      className="rk-field font-mono"
+                      placeholder="OpenAI 兼容 Base URL (如 https://api.openai.com/v1)"
+                      value={providerBaseUrl}
+                      onChange={(e) => setProviderBaseUrl(e.target.value)}
+                      aria-label="Provider Base URL"
+                    />
+                    <input
+                      className="rk-field font-mono"
+                      placeholder="Model ID (如 gpt-4o / deepseek-chat)"
+                      value={providerModelId}
+                      onChange={(e) => setProviderModelId(e.target.value)}
+                      aria-label="Provider Model ID"
+                    />
+                    <input
+                      className="rk-field font-mono"
+                      type="password"
+                      placeholder="API Key（写入即加密，子进程不可见）"
+                      value={providerApiKey}
+                      onChange={(e) => setProviderApiKey(e.target.value)}
+                      aria-label="Provider API Key"
+                    />
+                    <button
+                      type="button"
+                      className="rk-send-btn"
+                      onClick={() => void handleSaveProvider()}
+                    >
+                      加密保存并应用
+                    </button>
+                    {providerNotice && <div className="rk-section-label">{providerNotice}</div>}
+                  </div>
+                </div>
+
+                <div className="rk-section-label">语义模型组（零 Key 透传）</div>
                 {routes.map((r) => (
                   <div key={r.group} className="rk-stream-panel">
                     <div className="rk-stream-header">
@@ -514,25 +721,99 @@ export function App() {
                   {microsToUsd(ledger.reduce((s, e) => s + e.costMicros, 0)).toFixed(6)}
                 </div>
               </>
-            ) : diffSummary ? (
+            ) : drawerTab === 'diff' ? (
               <>
-                <div className="rk-section-label tabular-nums">
-                  变更文件：{diffSummary.totalFiles}（大文件/二进制略过：{diffSummary.truncatedFiles}）
+                <div className="rk-capsules">
+                  <button type="button" className="rk-capsule" onClick={() => void refreshDiff()}>
+                    刷新 Diff
+                  </button>
+                  <span className="font-mono rk-truncate">{activeSession?.workingDir || '.'}</span>
                 </div>
-                {diffSummary.files.length === 0 ? (
-                  <span>当前工作区干净，无未提交变更。</span>
-                ) : (
-                  diffSummary.files.map((f) => (
-                    <div key={f.path} className="rk-stream-row">
-                      <span className="font-mono">{f.status}</span>
-                      <span className="rk-stream-body font-mono">{f.path}</span>
-                      <span className="tabular-nums">{f.bytes}B</span>
+                {diffSummary ? (
+                  <>
+                    <div className="rk-section-label tabular-nums">
+                      变更文件：{diffSummary.totalFiles}（大文件/二进制略过：{diffSummary.truncatedFiles}）
                     </div>
-                  ))
+                    {diffSummary.files.length === 0 ? (
+                      <span>当前工作区干净，无未提交变更。</span>
+                    ) : (
+                      diffSummary.files.map((f) => (
+                        <details key={f.path} className="rk-stream-panel">
+                          <summary className="rk-stream-header rk-diff-summary">
+                            <span className="font-mono">{f.status}</span>
+                            <span className="rk-stream-body font-mono">{f.path}</span>
+                            <span className="tabular-nums">{f.statOnly ? 'stat-only' : `${f.bytes}B`}</span>
+                          </summary>
+                          {f.patch ? (
+                            <pre className="rk-diff-pre font-mono">
+                              {f.patch.split('\n').map((line, i) => {
+                                const cls =
+                                  line.startsWith('+') && !line.startsWith('+++')
+                                    ? 'rk-diff-add'
+                                    : line.startsWith('-') && !line.startsWith('---')
+                                      ? 'rk-diff-del'
+                                      : '';
+                                return (
+                                  <div key={i} className={cls}>
+                                    {line}
+                                  </div>
+                                );
+                              })}
+                            </pre>
+                          ) : (
+                            <div className="rk-drawer-body">
+                              {f.binary ? '二进制文件（仅展示统计）' : '大文件或无补丁内容'}
+                            </div>
+                          )}
+                        </details>
+                      ))
+                    )}
+                  </>
+                ) : (
+                  <span>连接 Solo Daemon 后点击「刷新 Diff」读取当前工作区 Git 变更。</span>
                 )}
               </>
             ) : (
-              <span>连接 Solo Daemon 后自动读取当前工作区 Git Diff。</span>
+              <>
+                <div className="rk-capsules">
+                  {!ptyId ? (
+                    <button type="button" className="rk-capsule" data-accent="true" onClick={handleOpenPty}>
+                      启动工作区终端
+                    </button>
+                  ) : (
+                    <button type="button" className="rk-capsule rk-capsule-danger" onClick={handleClosePty}>
+                      关闭终端
+                    </button>
+                  )}
+                  <button type="button" className="rk-capsule" onClick={() => setPtyOutput('')}>
+                    清屏
+                  </button>
+                </div>
+                <pre className="rk-term-out font-mono">{ptyOutput || '点击「启动工作区终端」接入实时 PTY 会话...'}</pre>
+                <div className="rk-capsules">
+                  <input
+                    className="rk-field font-mono"
+                    placeholder={ptyId ? '输入命令后回车执行...' : '请先启动终端'}
+                    disabled={!ptyId}
+                    value={ptyInput}
+                    onChange={(e) => setPtyInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleSendPtyCommand();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="rk-send-btn"
+                    disabled={!ptyId}
+                    onClick={handleSendPtyCommand}
+                  >
+                    运行
+                  </button>
+                </div>
+              </>
             )}
           </div>
         </aside>

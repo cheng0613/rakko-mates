@@ -1,9 +1,12 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { describe, expect, it } from 'vitest';
 import { ID_PREFIXES, createPrefixedId, type ServerWsFrame } from '@rakko/contracts';
+import type { ProviderRouteSpec } from '@rakko/service-model-gateway';
 import { createSoloDaemon } from './daemon.js';
 
 function openWs(url: string, headers?: Record<string, string>): Promise<WebSocket> {
@@ -159,4 +162,228 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       await daemon.close();
     }
   });
+
+  it('blocks /policy/check until human approval is resolved and supports WS PTY I/O', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-policy-pty-'));
+    const daemon = await createSoloDaemon({ dataDir: tmpDir });
+    const ctx = daemon.db.createRequestContext('tr_policy_1');
+    try {
+      const session = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Policy test',
+        harness: 'pi',
+        workingDir: tmpDir,
+        permissionMode: 'workspace-write',
+      });
+      const { sessionToken } = await daemon.modelGateway.issueSessionToken(ctx, {
+        sessionId: session.id,
+        allowedGroups: ['standard'],
+      });
+
+      // Trigger blocking /policy/check on sensitive .env.local
+      const checkPromise = fetch(`${daemon.baseUrl}/policy/check`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+        body: JSON.stringify({ toolName: 'write', input: { path: path.join(tmpDir, '.env.local') } }),
+      }).then((r) => r.json() as Promise<{ allow: boolean; reason?: string }>);
+
+      // Wait briefly until approval record appears
+      let pending = await daemon.sessionRuntime.listPendingApprovals(ctx, { sessionId: session.id });
+      for (let i = 0; i < 20 && pending.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        pending = await daemon.sessionRuntime.listPendingApprovals(ctx, { sessionId: session.id });
+      }
+      expect(pending).toHaveLength(1);
+
+      // Approve from host -> unblocks /policy/check immediately
+      await daemon.sessionRuntime.resolveApproval(ctx, {
+        approvalId: pending[0]!.id,
+        decision: 'approved',
+      });
+      const verdict = await checkPromise;
+      expect(verdict.allow).toBe(true);
+
+      // Verify WS PTY open -> command -> output -> close
+      const ws = await openWs(`${daemon.wsUrl}?token=${daemon.localAccessToken}`);
+      const ptyOutputPromise = new Promise<string>((resolve, reject) => {
+        let acc = '';
+        const timer = setTimeout(() => reject(new Error(`PTY timeout, got: ${acc}`)), 5000);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString('utf8')) as ServerWsFrame;
+          if (frame.type === 'pty.data' && frame.ptyId === 'pty_t1') {
+            acc += Buffer.from(frame.dataBase64, 'base64').toString('utf8');
+            if (acc.includes('RAKKO_PTY_OK')) {
+              clearTimeout(timer);
+              resolve(acc);
+            }
+          }
+        });
+      });
+      ws.send(
+        JSON.stringify({
+          type: 'pty.open',
+          ptyId: 'pty_t1',
+          nodeId: 'local',
+          cwd: tmpDir,
+          cols: 80,
+          rows: 24,
+        }),
+      );
+      ws.send(
+        JSON.stringify({
+          type: 'pty.data',
+          ptyId: 'pty_t1',
+          dataBase64: Buffer.from('echo RAKKO_PTY_OK\r\n', 'utf8').toString('base64'),
+        }),
+      );
+      const out = await ptyOutputPromise;
+      expect(out).toContain('RAKKO_PTY_OK');
+      ws.send(JSON.stringify({ type: 'pty.close', ptyId: 'pty_t1' }));
+      ws.close();
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs a real managed Pi autonomous tool-calling turn through /proxy/v1/chat/completions and settles ledger', async () => {
+    const bundledPi = path.join(
+      process.cwd(),
+      '.runtime-cache',
+      'pi',
+      '1.10.0',
+      'node_modules',
+      '@earendil-works',
+      'pi-coding-agent',
+      'dist',
+      'bundle',
+      'cli.js',
+    );
+    if (!fs.existsSync(bundledPi)) {
+      return;
+    }
+
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-pi-e2e-'));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-pi-data-'));
+    let requestCount = 0;
+    let sawTools = false;
+    let sawAuthHeader = '';
+
+    const mockLlm = http.createServer(async (req, res) => {
+      sawAuthHeader = req.headers.authorization ?? '';
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        tools?: Array<{ function?: { name?: string } }>;
+        messages?: Array<{ role?: string }>;
+      };
+      if (Array.isArray(body.tools) && body.tools.length > 0) sawTools = true;
+      requestCount += 1;
+
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      if (requestCount === 1) {
+        // Turn 1: instruct Pi to call its built-in `write` tool to create hello.txt
+        const writeArgs = JSON.stringify({ path: 'hello.txt', content: 'Hello from autonomous Pi!\n' });
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'cmpl_1',
+            object: 'chat.completion.chunk',
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [{ index: 0, id: 'call_write_1', type: 'function', function: { name: 'write', arguments: writeArgs } }],
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'cmpl_1',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 1000, completion_tokens: 200 },
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      // Turn 2: after Pi executed `write` and posted the tool result back, reply with final answer
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'cmpl_2',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'Created hello.txt successfully.' }, finish_reason: null }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'cmpl_2',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1200, completion_tokens: 100 },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+    const { port: llmPort } = mockLlm.address() as AddressInfo;
+
+    const route: ProviderRouteSpec = {
+      providerId: 'mock-e2e',
+      protocol: 'openai-chat',
+      baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+      apiKey: 'sk-upstream-isolated-key',
+      modelId: 'mock-agent-model',
+      inputMicrosPer1k: 1000,
+      outputMicrosPer1k: 2000,
+    };
+
+    const daemon = await createSoloDaemon({
+      dataDir,
+      modelRoutes: { fast: [route], standard: [route], expert: [route], 'vision-cua': [route] },
+    });
+
+    const ctx = daemon.db.createRequestContext('tr_pi_e2e');
+    try {
+      const session = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Real Pi E2E',
+        harness: 'pi',
+        modelGroup: 'standard',
+        workingDir: workDir,
+        permissionMode: 'workspace-write',
+      });
+
+      const turn = await daemon.sessionRuntime.sendTurn(ctx, {
+        sessionId: session.id,
+        prompt: 'Create hello.txt with a greeting.',
+      });
+
+      expect(sawTools).toBe(true);
+      expect(sawAuthHeader).toBe('Bearer sk-upstream-isolated-key');
+      expect(requestCount).toBeGreaterThanOrEqual(2);
+      expect(turn.text).toContain('Created hello.txt successfully.');
+      expect(fs.readFileSync(path.join(workDir, 'hello.txt'), 'utf8')).toBe('Hello from autonomous Pi!\n');
+
+      const evs = await daemon.sessionRuntime.listEvents(ctx, { sessionId: session.id });
+      expect(evs.some((e) => e.topic === 'tool.call.started')).toBe(true);
+      expect(evs.some((e) => e.topic === 'tool.call.completed')).toBe(true);
+
+      const ledger = await daemon.modelGateway.queryUsageLedger(ctx);
+      expect(ledger.length).toBeGreaterThanOrEqual(2);
+      const totalMicros = ledger.reduce((sum, e) => sum + e.costMicros, 0);
+      expect(totalMicros).toBeGreaterThan(0);
+    } finally {
+      await daemon.close();
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
