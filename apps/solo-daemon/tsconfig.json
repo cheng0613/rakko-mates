@@ -11,6 +11,7 @@
     { "path": "../../packages/ui-host-sdk" },
     { "path": "../../services/identity-team" },
     { "path": "../../services/model-gateway" },
+    { "path": "../../services/workspace-node" },
     { "path": "../../services/session-runtime" }
   ]
 }

@@ -51,17 +51,17 @@
   - 短期 `sessionToken` 签发与校验（子进程零真实 Key，**RT-03**）
   - 三大协议全桥接（Anthropic ↔ OpenAI Chat/Resp ↔ Gemini + Ollama）+ 429/5xx 降级链 + 黄金 SSE 录制测试（**RT-04、RT-05**）
   - 微美元 `cost_micros BIGINT` 账本 + 四级本地事务原子预留（**SVC-07**）
-- [ ] **M1-04 · `services/workspace-node`（本机实现）**：
+- [x] **M1-04 · `services/workspace-node`（本机实现）**：
   - Git Worktree 幂等创建/Diff（含大文件保护）/合流/清理 + Windows 长路径与句柄退避重试（**WN-03 ~ WN-05**）
   - `GIT_ASKPASS` 无令牌宿主桥与精确主机名防钓鱼校验
   - `node-pty`（Windows ConPTY / POSIX PTY）+ 256KB 环形缓冲 + 16ms 背压合并（**WN-07**）
   - Win32 Job Object / POSIX PGID 全进程树防孤儿清理（**WN-06**）
-- [ ] **M1-05 · `services/session-runtime`（Pi 基座）**：
+- [x] **M1-05 · `services/session-runtime`（Pi 基座）**：
   - `PiAdapter`（`pi --mode rpc` + 严格 LF JSONL + 16 MiB 宿主保护 + `startupSignal` 取消 + `agent_settled` 终态，**RT-01**）
   - `rakko-pi-bridge` 扩展（MCP 挂载 + 预信任 + 自建 `tool_call` 三档权限门禁 + 沙箱外分层审批/帮我批准 + 敏感路径硬审批 + 异步提问，**RT-02、RT-06**）
   - `FakeHarnessAdapter` 确定性测试替身 + 工具死循环守卫 + Prompt Cache 稳定性验证（**RT-07、RT-09**）
   - 6 步启动/崩溃对账核心骨架（**SEC-03**）
-- [ ] **M1-06 · UI 介入节点 2（切片 1 · 实用素颜版）**：`packages/ui-session` 独立模块包（新建任务页与输入胶囊、扁平单任务流、同步审批卡、异步提问栏、按需滑出右侧 `xterm.js` 终端）
+- [x] **M1-06 · UI 介入节点 2（切片 1 · 实用素颜版）**：`packages/ui-session` 独立模块包（新建任务页与输入胶囊、扁平单任务流、同步审批卡、异步提问栏、按需滑出右侧 `xterm.js` 终端）
 
 ---
 
@@ -100,7 +100,7 @@
   - Workflow ↔ Orca 双向嵌套深度（≤3）与预算熔断护栏（**WT-05**）
   - 同 `workflow_slug` 版本路由 + **Shadow Run 影子比对**与一键从 Dify 切流/回滚（**WT-11**）
 - [ ] **M3-02 · AI 数字团队资产化**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
-- [ ] **M3-03 · 多 Harness 扩展与双层 Handover**：接入 `ClaudeCodeAdapter`、`CodexAdapter`（+ 预留 `AcpAdapter`）与 L1+L2 双层跨引擎 Handover（L2 失败降级纯 L1，**RT-08**）
+- [x] **M3-03 · 多 Harness 扩展与双层 Handover**：接入 `ClaudeCodeAdapter`、`CodexAdapter`（+ 预留 `AcpAdapter`）与 L1+L2 双层跨引擎 Handover（L2 失败降级纯 L1，**RT-08**）
 - [ ] **M3-04 · UI 增量（复用 v0.1 Design System）**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Replay 对比视图、Shadow Run 差异对比、Teammates / Blueprints 管理页
 
 ---

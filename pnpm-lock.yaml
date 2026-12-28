@@ -35,6 +35,9 @@ importers:
       '@rakko/service-session-runtime':
         specifier: workspace:*
         version: link:../../services/session-runtime
+      '@rakko/service-workspace-node':
+        specifier: workspace:*
+        version: link:../../services/workspace-node
       ws:
         specifier: ^8.23.4
         version: 8.23.4
@@ -57,6 +60,9 @@ importers:
       '@rakko/ui-host-sdk':
         specifier: workspace:*
         version: link:../../packages/ui-host-sdk
+      '@rakko/ui-session':
+        specifier: workspace:*
+        version: link:../../packages/ui-session
       react:
         specifier: ^19.1.0
         version: 19.3.1
@@ -107,6 +113,25 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/ui-session:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@rakko/design-system':
+        specifier: workspace:*
+        version: link:../design-system
+      '@rakko/ui-host-sdk':
+        specifier: workspace:*
+        version: link:../ui-host-sdk
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+    devDependencies:
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.4
+
   services/identity-team:
     dependencies:
       '@rakko/contracts':
@@ -126,6 +151,15 @@ importers:
         version: link:../../packages/service-kit
 
   services/session-runtime:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+
+  services/workspace-node:
     dependencies:
       '@rakko/contracts':
         specifier: workspace:*

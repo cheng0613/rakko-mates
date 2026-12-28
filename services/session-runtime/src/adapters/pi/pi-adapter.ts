@@ -1,0 +1,305 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { redactString } from '@rakko/service-kit';
+import { StrictLfJsonlFramer } from './lf-framer.js';
+import {
+  AgentStartupStoppedError,
+  type AdapterCapabilities,
+  type AdapterSessionHandle,
+  type AgentAdapter,
+  type CanonicalAgentEvent,
+  type StartAdapterSessionInput,
+} from '../types.js';
+
+const STRIP_API_KEY_ENVS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'RAKKO_LLM_API_KEY'];
+
+/** Generates the rakko-pi-bridge extension loaded by `pi --mode rpc` (RT-02 / RT-03 / RT-06). */
+export function buildPiBridgeExtensionSource(modelId: string): string {
+  return `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  const proxyUrl = process.env.RAKKO_PROXY_URL;
+  const sessionToken = process.env.RAKKO_SESSION_TOKEN ?? "";
+  const policyUrl = process.env.RAKKO_POLICY_URL;
+
+  if (proxyUrl) {
+    pi.registerProvider("rakko-proxy", {
+      baseUrl: proxyUrl,
+      apiKey: "rakko-ephemeral-session-token",
+      headers: { "x-rakko-session-token": sessionToken },
+      api: "openai-completions",
+      models: [
+        {
+          id: ${JSON.stringify(modelId)},
+          name: ${JSON.stringify(modelId)},
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 128000,
+          maxTokens: 4096,
+        },
+      ],
+    });
+  }
+
+  if (policyUrl) {
+    pi.on("tool_call", async (event) => {
+      const resp = await fetch(policyUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify({ toolName: event.toolName, input: event.input }),
+      });
+      const verdict = (await resp.json()) as { allow: boolean; reason?: string };
+      if (!verdict.allow) {
+        return { block: true, reason: verdict.reason ?? "Blocked by Rakko host policy" };
+      }
+    });
+  }
+}
+`;
+}
+
+export interface PiAdapterOptions {
+  resolveCliPath: () => string;
+  agentHomesRoot?: string;
+  onStderr?: (redactedLine: string) => void;
+}
+
+export class PiAdapter implements AgentAdapter {
+  readonly kind = 'pi' as const;
+  readonly capabilities: AdapterCapabilities = {
+    supportsSteer: true,
+    supportsResume: true,
+    supportsNativeMcp: true,
+    supportsPolicyHook: true,
+  };
+
+  private readonly resolveCliPath: () => string;
+  private readonly agentHomesRoot: string;
+  private readonly onStderr?: (line: string) => void;
+
+  constructor(opts: PiAdapterOptions) {
+    this.resolveCliPath = opts.resolveCliPath;
+    this.agentHomesRoot = opts.agentHomesRoot ?? path.join(os.tmpdir(), 'rakko-pi-homes');
+    if (opts.onStderr) this.onStderr = opts.onStderr;
+  }
+
+  async startSession(input: StartAdapterSessionInput): Promise<AdapterSessionHandle> {
+    if (input.startupSignal?.aborted) {
+      throw new AgentStartupStoppedError();
+    }
+
+    const cliPath = this.resolveCliPath();
+    const agentDir = path.join(this.agentHomesRoot, input.sessionId);
+    fs.mkdirSync(agentDir, { recursive: true });
+    const bridgePath = path.join(agentDir, 'rakko-pi-bridge.ts');
+    fs.writeFileSync(bridgePath, buildPiBridgeExtensionSource(input.modelRef.modelId), 'utf8');
+
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of STRIP_API_KEY_ENVS) delete childEnv[key];
+    if (input.proxyAuth) {
+      childEnv.RAKKO_PROXY_URL = input.proxyAuth.baseUrl;
+      childEnv.RAKKO_SESSION_TOKEN = input.proxyAuth.sessionToken;
+    }
+    if (input.policyEndpointUrl) {
+      childEnv.RAKKO_POLICY_URL = input.policyEndpointUrl;
+    }
+
+    const args = [
+      cliPath,
+      '--mode',
+      'rpc',
+      '--no-session',
+      '--no-extensions',
+      '-e',
+      bridgePath,
+      '--agent-dir',
+      agentDir,
+      '--provider',
+      input.proxyAuth ? 'rakko-proxy' : input.modelRef.providerId,
+      '--model',
+      input.modelRef.modelId,
+    ];
+
+    const child: ChildProcess = spawn(process.execPath, args, {
+      cwd: input.workingDir,
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const framer = new StrictLfJsonlFramer();
+    const listeners = new Set<(rec: Record<string, unknown>) => void>();
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      for (const frame of framer.push(chunk)) {
+        if (frame.ok) {
+          for (const fn of listeners) fn(frame.record);
+        } else {
+          for (const fn of listeners) fn({ type: 'host_frame_error', code: frame.code, error: frame.error });
+        }
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.onStderr?.(redactString(chunk.toString('utf8')));
+    });
+
+    const sendCmd = (cmd: Record<string, unknown>) => {
+      if (!child.stdin?.writable) throw new Error('Pi RPC stdin is closed');
+      child.stdin.write(`${JSON.stringify(cmd)}\n`);
+    };
+
+    const waitForRecord = (pred: (rec: Record<string, unknown>) => boolean, timeoutMs = 15_000) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const onAbort = () => {
+          cleanup();
+          child.kill();
+          reject(new AgentStartupStoppedError());
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('Pi RPC handshake timeout'));
+        }, timeoutMs);
+        const onRec = (rec: Record<string, unknown>) => {
+          if (pred(rec)) {
+            cleanup();
+            resolve(rec);
+          }
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          listeners.delete(onRec);
+          input.startupSignal?.removeEventListener('abort', onAbort);
+        };
+        listeners.add(onRec);
+        input.startupSignal?.addEventListener('abort', onAbort, { once: true });
+      });
+
+    // Handshake: get_state
+    const handshakeId = `hs_${Date.now()}`;
+    sendCmd({ id: handshakeId, type: 'get_state' });
+    const stateRes = await waitForRecord((r) => r.id === handshakeId);
+    if (stateRes.success !== true) {
+      child.kill();
+      throw new Error(`Pi get_state handshake failed: ${JSON.stringify(stateRes)}`);
+    }
+
+    let cmdSeq = 1;
+    const handle: AdapterSessionHandle = {
+      sessionId: input.sessionId,
+      harness: 'pi',
+      nativeSessionId: agentDir,
+
+      async sendTurn(turnId, prompt, onEvent, opts) {
+        const promptId = `p_${cmdSeq++}`;
+        onEvent({
+          type: 'turn.started',
+          turnId,
+          ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+        });
+
+        let accumulatedText = '';
+        await new Promise<void>((resolve, reject) => {
+          const onRec = (rec: Record<string, unknown>) => {
+            const type = rec.type;
+            if (type === 'host_frame_error') {
+              onEvent({
+                type: 'turn.failed',
+                turnId,
+                ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+                errorCode: String(rec.code ?? 'INTERNAL_ERROR'),
+                message: String(rec.error ?? 'Frame error'),
+              });
+              return;
+            }
+            if (type === 'message_update') {
+              const ev = rec.assistantMessageEvent as Record<string, unknown> | undefined;
+              if (ev?.type === 'text_delta' && typeof ev.delta === 'string') {
+                accumulatedText += ev.delta;
+                onEvent({ type: 'assistant.text.delta', turnId, text: ev.delta });
+              } else if (ev?.type === 'thinking_delta' && typeof ev.delta === 'string') {
+                onEvent({ type: 'assistant.thinking.delta', turnId, text: ev.delta });
+              }
+            } else if (type === 'tool_execution_start') {
+              onEvent({
+                type: 'tool.call.started',
+                turnId,
+                toolCallId: String(rec.toolCallId ?? ''),
+                toolName: String(rec.toolName ?? ''),
+                input: rec.args,
+              });
+            } else if (type === 'tool_execution_end') {
+              onEvent({
+                type: 'tool.call.completed',
+                turnId,
+                toolCallId: String(rec.toolCallId ?? ''),
+                toolName: String(rec.toolName ?? ''),
+                ok: !rec.isError,
+                output: rec.result,
+              });
+            } else if (type === 'agent_settled') {
+              // Authoritative Pi turn terminal signal (RT-01)
+              listeners.delete(onRec);
+              onEvent({
+                type: 'turn.completed',
+                turnId,
+                ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+                text: accumulatedText,
+              });
+              resolve();
+            } else if (rec.id === promptId && rec.success === false) {
+              listeners.delete(onRec);
+              const msg = String(rec.error ?? 'Pi prompt rejected');
+              onEvent({
+                type: 'turn.failed',
+                turnId,
+                ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
+                errorCode: 'INTERNAL_ERROR',
+                message: msg,
+              });
+              reject(new Error(msg));
+            }
+          };
+          listeners.add(onRec);
+          sendCmd({ id: promptId, type: 'prompt', message: prompt });
+        });
+      },
+
+      async steer(message) {
+        const id = `st_${cmdSeq++}`;
+        const replyPromise = waitForRecord((r) => r.id === id, 5_000);
+        sendCmd({ id, type: 'steer', message });
+        const reply = await replyPromise;
+        return { accepted: reply.success === true };
+      },
+
+      async interrupt() {
+        const id = `ab_${cmdSeq++}`;
+        sendCmd({ id, type: 'abort' });
+      },
+
+      async close() {
+        listeners.clear();
+        if (child.stdin?.writable) child.stdin.end();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (!child.killed) child.kill();
+            resolve();
+          }, 1500);
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      },
+    };
+
+    return handle;
+  }
+}
