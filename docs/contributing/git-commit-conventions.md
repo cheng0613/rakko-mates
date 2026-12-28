@@ -58,7 +58,7 @@ ADR: 0001
 
 ---
 
-### 1.4 追踪 Trailers（对齐 [AGENTS.md](../../AGENTS.md) 第 6 节）
+### 1.4 追踪 Trailers（对齐 [AGENTS.md](../../AGENTS.md) 第 7 节）
 
 涉及 [docs/TODO.md](../TODO.md) 任务或架构验收项的提交，推荐在 Footer 附上结构化 Trailer（合并 PR 时必须完整）：
 
@@ -75,12 +75,15 @@ ADR: 0001
 
 | 分支类型 | 命名格式 | 示例 |
 | --- | --- | --- |
-| 功能开发 | `feat/<todo-id>-<slug>` | `feat/m0-03-contracts-core` |
+| 大模块主分支 | `module/<模块>/main` | `module/orca/main`、`module/session-runtime/main` |
+| 模块子特性分支 | `module/<模块>/feature/<特性>` | `module/orca/feature/task-board-dag` |
 | 缺陷修复 | `fix/<slug>` | `fix/pi-lf-framing-u2028` |
 | 文档与 ADR | `docs/<slug>` | `docs/git-commit-conventions` |
 | 工程/运行时升级 | `chore/<slug>` | `chore/bump-pi-1.11.0` |
 | 前置验证 Spike | `spike/<id>-<slug>` | `spike/s8-dify-sse` |
 | Orca Worktree 临时分支 | `rakko/<teamShortId>/<workerLabel>-<shortId>` | `rakko/tm01/dev-a1b2`（合流后清理） |
+
+> **说明**：每个大的功能模块先从主干切出 `module/<模块>/main`，子特性从该模块主分支切出 `module/<模块>/feature/<特性>` 并在完成后合回 `module/<模块>/main`。统一带 `/main` 是为了兼容 Git `files` 引用存储，避免与子特性分支路径冲突。
 
 ### 2.2 提交前硬红线（Pre-Commit & Security）
 
