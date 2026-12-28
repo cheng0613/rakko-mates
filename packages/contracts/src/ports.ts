@@ -176,6 +176,17 @@ export interface WorkflowOrchestratorPort {
 }
 
 export interface AppHostingPort {
+  ensureDefaultSpace: PortMethod;
+  listSpaces: PortMethod;
+  saveSpace: PortMethod;
+  saveGitProvider: PortMethod;
+  listGitProviders: PortMethod;
+  deleteGitProvider: PortMethod;
+  testGitProvider: PortMethod;
+  createSpaceApp: PortMethod;
+  listGitBindings: PortMethod;
+  syncAppNow: PortMethod;
+  toggleAutoSync: PortMethod;
   validateManifest: PortMethod;
   packRelease: PortMethod;
   forgePackDraft: PortMethod;

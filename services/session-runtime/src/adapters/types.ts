@@ -34,6 +34,7 @@ export interface StartAdapterSessionInput {
   mcpEndpoints?: McpEndpointSpec[];
   proxyAuth?: { baseUrl: string; sessionToken: string };
   policyEndpointUrl?: string;
+  forgeEndpointUrl?: string;
   resumeNativeSessionId?: string;
   startupSignal?: AbortSignal;
 }

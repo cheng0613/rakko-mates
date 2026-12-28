@@ -1,7 +1,11 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createRakkoAppSdk } from '@rakko/app-sdk';
+import { buildPiBridgeExtensionSource } from '@rakko/service-session-runtime';
 import { createSoloDaemon } from './daemon.js';
 
 describe('Solo Daemon Isolated App Sandbox & Capability Bridge (APP-05 / APP-08 / APP-09 / APP-10)', () => {
@@ -172,6 +176,63 @@ describe('Solo Daemon Isolated App Sandbox & Capability Bridge (APP-05 / APP-08 
       // Suspend app -> capability token immediately rejected on /api/app-bridge/v1/* (APP-08)
       await daemon.appHosting.suspendApp(ctx, { appId: demo.app.id, reason: 'security test' });
       await expect(sdk.records.create('notes', { text: 'after suspend' })).rejects.toThrow(/revoked|suspended/i);
+
+      // APP-04: Verify Agent-side rakko_app_forge HTTP bridge & Pi extension tool registration
+      const piBridgeCode = buildPiBridgeExtensionSource('test-model');
+      expect(piBridgeCode).toContain('app_validate_manifest');
+      expect(piBridgeCode).toContain('app_pack_draft');
+
+      const forgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-forge-app-'));
+      try {
+        fs.writeFileSync(
+          path.join(forgeDir, 'rakko.app.json'),
+          JSON.stringify({
+            manifestVersion: 1,
+            slug: 'forged-mini',
+            name: 'Forged Mini',
+            version: '1.0.0',
+            entry: 'index.html',
+            surfaces: ['sidebar'],
+          }),
+          'utf8',
+        );
+        fs.writeFileSync(path.join(forgeDir, 'index.html'), '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+        const { sessionToken } = await daemon.modelGateway.issueSessionToken(ctx, {
+          sessionId: 'ses_forge_test',
+          allowedGroups: ['fast'],
+        });
+
+        const valRes = await fetch(`${daemon.baseUrl}/api/forge/validate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+          body: JSON.stringify({ sourceDir: forgeDir }),
+        });
+        expect(valRes.status).toBe(200);
+        const valJson = (await valRes.json()) as { ok: boolean; result: { valid: boolean } };
+        expect(valJson.ok).toBe(true);
+        expect(valJson.result.valid).toBe(true);
+
+        // Agent attempting to push to stable is hard-blocked with 403 FORBIDDEN (APP-04)
+        const stableDeny = await fetch(`${daemon.baseUrl}/api/forge/pack-draft`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+          body: JSON.stringify({ sourceDir: forgeDir, targetChannel: 'stable' }),
+        });
+        expect(stableDeny.status).toBe(403);
+
+        // Agent packing to draft succeeds & returns isolated sandbox preview URL
+        const draftOk = await fetch(`${daemon.baseUrl}/api/forge/pack-draft`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+          body: JSON.stringify({ sourceDir: forgeDir, targetChannel: 'draft' }),
+        });
+        expect(draftOk.status).toBe(200);
+        const draftJson = (await draftOk.json()) as { ok: boolean; result: { previewUrl: string } };
+        expect(draftJson.result.previewUrl).toContain(daemon.sandboxOrigin);
+      } finally {
+        fs.rmSync(forgeDir, { recursive: true, force: true });
+      }
     } finally {
       await daemon.close();
       await new Promise<void>((r) => upstream.close(() => r()));

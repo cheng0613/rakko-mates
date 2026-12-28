@@ -310,7 +310,17 @@ export function collectLocalAppFiles(sourceDir: string, limits: BundleLimits = {
   const walk = (dir: string) => {
     const items = fs.readdirSync(dir);
     for (const name of items) {
-      if (dir === absRoot && (name === 'rakko.app.json' || name === 'CHECKSUMS.sha256' || name === '.git' || name === 'node_modules')) {
+      if (
+        dir === absRoot &&
+        (name === 'rakko.app.json' ||
+          name === 'CHECKSUMS.sha256' ||
+          name === '.git' ||
+          name === '.gitignore' ||
+          name === '.gitattributes' ||
+          name === 'README.md' ||
+          name === 'LICENSE' ||
+          name === 'node_modules')
+      ) {
         continue;
       }
       const full = path.join(dir, name);

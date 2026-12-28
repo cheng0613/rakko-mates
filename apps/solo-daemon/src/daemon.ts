@@ -212,11 +212,16 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const appDataRoot = opts.dataDir
     ? path.join(opts.dataDir, 'app-data')
     : path.join(os.tmpdir(), `rakko-appdata-${process.pid}-${Date.now()}`);
+  const appSpacesRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'spaces')
+    : path.join(os.tmpdir(), `rakko-spaces-${process.pid}-${Date.now()}`);
   const appHostingRepo = new AppHostingRepository(db.db);
   const appHosting = createAppHostingService({
     repository: appHostingRepo,
     artifactsRoot: appArtifactsRoot,
     appDataRoot,
+    spacesRoot: appSpacesRoot,
+    secretCipher,
     eventBus,
   });
   registerAppHostingEndpoints(registry, appHosting);
@@ -386,6 +391,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return {
         proxyAuth: { baseUrl: `${activeBaseUrl}/proxy/v1`, sessionToken },
         policyEndpointUrl: `${activeBaseUrl}/policy/check`,
+        forgeEndpointUrl: `${activeBaseUrl}/api/forge`,
       };
     },
     onAuditLog: async (ctx, ev) => {
@@ -754,6 +760,62 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const rk = toRakkoError(err);
           res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ allow: false, reason: rk.message }));
+        }
+      })();
+      return;
+    }
+
+    // Agent-side rakko_app_forge endpoints (/api/forge/validate, /api/forge/pack-draft) authenticated via sessionToken (APP-04)
+    if (req.method === 'POST' && (url.pathname === '/api/forge/validate' || url.pathname === '/api/forge/pack-draft')) {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const ctx = db.createRequestContext(`trc_forge_${Date.now()}`);
+          const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
+          const rawDir = typeof body.sourceDir === 'string' ? body.sourceDir : '.';
+          const resolvedDir = path.isAbsolute(rawDir)
+            ? rawDir
+            : path.resolve(session?.workingDir ?? process.cwd(), rawDir);
+
+          if (url.pathname === '/api/forge/validate') {
+            const report = await appHosting.validateManifest(ctx, { sourceDir: resolvedDir });
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, result: report }));
+            return;
+          }
+
+          const forged = await appHosting.forgePackDraft(ctx, {
+            sourceDir: resolvedDir,
+            ...(typeof body.targetChannel === 'string' ? { targetChannel: body.targetChannel } : {}),
+            ...(typeof body.changelog === 'string' ? { changelog: body.changelog } : {}),
+            ...(typeof body.devDraftReload === 'boolean' ? { devDraftReload: body.devDraftReload } : {}),
+            ...(typeof body.autoApprove === 'boolean' ? { autoApprove: body.autoApprove } : {}),
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: {
+                appId: forged.app.id,
+                slug: forged.app.slug,
+                version: forged.release.version,
+                releaseId: forged.release.id,
+                previewUrl: sandboxHandle ? `${sandboxHandle.origin}/app/${forged.release.id}/?surface=sidebar` : '',
+                preflight: forged.preflight,
+              },
+            }),
+          );
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
         }
       })();
       return;

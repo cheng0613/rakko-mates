@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -451,6 +452,185 @@ describe('@rakko/service-app-hosting (M4-03 · APP-01..10 / SVC-05)', () => {
       expect(apps).toEqual([]);
     } finally {
       await handle.close();
+    }
+  });
+
+  it('APP-11: encrypts GitHub/GitLab tokens, provisions repos, auto-pushes debounced edits to draft, and tags stable releases on real Git remote', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-app-space-git-'));
+    const bareRemote = path.join(tmpDir, 'remote-invoice.git');
+    fs.mkdirSync(bareRemote, { recursive: true });
+    execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareRemote, stdio: 'ignore' });
+
+    const createdRequests: Array<{ url: string; method: string; body?: string }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      createdRequests.push({ url, method, ...(typeof init?.body === 'string' ? { body: init.body } : {}) });
+
+      // GitHub mock
+      if (url === 'https://api.github.com/user') {
+        return new Response(JSON.stringify({ login: 'octodev' }), { status: 200 });
+      }
+      if (url === 'https://api.github.com/orgs/acme-org') {
+        return new Response(JSON.stringify({ login: 'acme-org' }), { status: 200 });
+      }
+      if (url === 'https://api.github.com/orgs/acme-org/repos' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            full_name: 'acme-org/gh-demo',
+            html_url: 'https://github.com/acme-org/gh-demo',
+            clone_url: bareRemote,
+            default_branch: 'main',
+          }),
+          { status: 201 },
+        );
+      }
+
+      // Self-hosted GitLab mock
+      if (url === 'https://gitlab.internal/api/v4/user') {
+        return new Response(JSON.stringify({ username: 'gluser' }), { status: 200 });
+      }
+      if (url === 'https://gitlab.internal/api/v4/groups/platform-team') {
+        return new Response(JSON.stringify({ id: 42, full_path: 'platform-team' }), { status: 200 });
+      }
+      if (url === 'https://gitlab.internal/api/v4/projects' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            path_with_namespace: 'platform-team/gl-demo',
+            web_url: 'https://gitlab.internal/platform-team/gl-demo',
+            http_url_to_repo: bareRemote,
+            default_branch: 'main',
+          }),
+          { status: 201 },
+        );
+      }
+
+      return new Response('not found', { status: 404 });
+    };
+
+    const dbPath = path.join(tmpDir, 'app-hosting.sqlite');
+    const repo = new AppHostingRepository(dbPath);
+    const svc = createAppHostingService({
+      repository: repo,
+      artifactsRoot: path.join(tmpDir, 'artifacts'),
+      appDataRoot: path.join(tmpDir, 'app-data'),
+      spacesRoot: path.join(tmpDir, 'spaces'),
+      tokenSecret: 'app-11-secret-key-for-encryption',
+      fetchImpl: mockFetch,
+      autoSyncDebounceMs: 120,
+    });
+
+    try {
+      const ctx = makeCtx();
+      const space = await svc.ensureDefaultSpace(ctx);
+      expect(space.slug).toBe('personal');
+
+      // 1. Save GitHub + self-hosted GitLab providers with PATs and verify ZERO plaintext in SQLite
+      const ghPat = 'ghp_super_secret_token_never_plaintext_123';
+      const glPat = 'glpat_enterprise_secret_never_plaintext_456';
+      const ghProv = await svc.saveGitProvider(ctx, {
+        kind: 'github',
+        name: 'Acme GitHub',
+        defaultNamespace: 'acme-org',
+        defaultVisibility: 'private',
+        token: ghPat,
+      });
+      const glProv = await svc.saveGitProvider(ctx, {
+        kind: 'gitlab',
+        name: 'Internal GitLab',
+        baseUrl: 'https://gitlab.internal',
+        defaultNamespace: 'platform-team',
+        defaultVisibility: 'internal',
+        token: glPat,
+      });
+      expect(ghProv.hasToken).toBe(true);
+      expect(glProv.hasToken).toBe(true);
+      expect(glProv.apiBaseUrl).toBe('https://gitlab.internal/api/v4');
+
+      const rawDbBytes = fs.readFileSync(dbPath).toString('utf8');
+      expect(rawDbBytes).not.toContain(ghPat);
+      expect(rawDbBytes).not.toContain(glPat);
+
+      // 2. Test connections for both GitHub Org & Self-hosted GitLab Group
+      const ghTest = await svc.testGitProvider(ctx, { providerId: ghProv.id });
+      expect(ghTest.ok).toBe(true);
+      expect(ghTest.namespaceResolved).toBe('acme-org');
+
+      const glTest = await svc.testGitProvider(ctx, { providerId: glProv.id });
+      expect(glTest.ok).toBe(true);
+      expect(glTest.namespaceResolved).toBe('platform-team');
+
+      // 3. Provision Space app via self-hosted GitLab API (backed by real local bare Git remote)
+      await svc.saveSpace(ctx, {
+        id: space.id,
+        slug: space.slug,
+        name: 'Engineering Space',
+        gitProviderId: glProv.id,
+        gitNamespace: 'platform-team',
+        defaultRepoVisibility: 'internal',
+        autoSyncDefault: true,
+      });
+
+      const created = await svc.createSpaceApp(ctx, {
+        spaceId: space.id,
+        slug: 'gl-demo',
+        name: 'GitLab Demo AI App',
+        templateKind: 'ai-app',
+        autoSync: true,
+      });
+      expect(created.binding.repoFullName).toBe('platform-team/gl-demo');
+      expect(created.binding.syncStatus).toBe('synced');
+      expect(created.binding.lastCommitSha).toBeTruthy();
+      expect(createdRequests.some((r) => r.url === 'https://gitlab.internal/api/v4/projects' && r.method === 'POST')).toBe(
+        true,
+      );
+
+      // Verify bare remote received initial commit on `draft` branch and .git/config has NO PAT
+      const initialRemoteSha = execFileSync('git', ['rev-parse', 'refs/heads/draft'], {
+        cwd: bareRemote,
+        encoding: 'utf8',
+      }).trim();
+      expect(initialRemoteSha).toBe(created.binding.lastCommitSha);
+      const gitConfigText = fs.readFileSync(path.join(created.binding.localDir, '.git', 'config'), 'utf8');
+      expect(gitConfigText).not.toContain(glPat);
+
+      // 4. Modify file on disk -> debounced real-time auto-sync commits & pushes new SHA to `draft`
+      const indexHtmlPath = path.join(created.binding.localDir, 'index.html');
+      fs.writeFileSync(indexHtmlPath, `${fs.readFileSync(indexHtmlPath, 'utf8')}\n<!-- live edit -->\n`, 'utf8');
+
+      const deadline = Date.now() + 5000;
+      let latestRemoteSha = initialRemoteSha;
+      while (latestRemoteSha === initialRemoteSha && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 80));
+        latestRemoteSha = execFileSync('git', ['rev-parse', 'refs/heads/draft'], {
+          cwd: bareRemote,
+          encoding: 'utf8',
+        }).trim();
+      }
+      expect(latestRemoteSha).not.toBe(initialRemoteSha);
+
+      const updatedBinding = (await svc.listGitBindings(ctx)).find((b) => b.appId === created.app.id);
+      expect(updatedBinding?.lastCommitSha).toBe(latestRemoteSha);
+      expect(updatedBinding?.syncStatus).toBe('synced');
+
+      // 5. Promote to stable -> merges to main and pushes immutable v1.0.0 tag to bare remote!
+      await svc.promoteChannel(ctx, { appId: created.app.id, version: '1.0.0', channel: 'stable' });
+      const remoteMainSha = execFileSync('git', ['rev-parse', 'refs/heads/main'], {
+        cwd: bareRemote,
+        encoding: 'utf8',
+      }).trim();
+      const remoteTagSha = execFileSync('git', ['rev-list', '-n', '1', 'refs/tags/v1.0.0'], {
+        cwd: bareRemote,
+        encoding: 'utf8',
+      }).trim();
+      expect(remoteMainSha).toBe(latestRemoteSha);
+      expect(remoteTagSha).toBe(latestRemoteSha);
+
+      const rels = await svc.listReleases(ctx, { appId: created.app.id });
+      expect(rels[0]?.gitCommitSha).toBe(latestRemoteSha);
+    } finally {
+      await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -9,8 +9,14 @@ import {
   type AppCapabilities,
   type AppChannel,
   type AppChannelPointers,
+  type AppGitBindingSummary,
+  type AppGitProviderSummary,
+  type AppGitSyncStatus,
+  type AppSpaceSummary,
   type AppStatus,
   type AppVisibility,
+  type GitProviderKind,
+  type GitRepoVisibility,
   type HostedAppInstallSummary,
   type HostedAppReleaseSummary,
   type HostedAppShareLinkSummary,
@@ -18,6 +24,10 @@ import {
   type RakkoAppManifest,
   type ShareAccessPolicy,
 } from '@rakko/contracts';
+
+export interface GitProviderInternalRecord extends AppGitProviderSummary {
+  encryptedToken?: string;
+}
 
 export interface AppKvEntry {
   appId: string;
@@ -195,7 +205,66 @@ export class AppHostingRepository {
         response_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS app_spaces (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        git_provider_id TEXT,
+        git_namespace TEXT,
+        default_repo_visibility TEXT NOT NULL DEFAULT 'private',
+        auto_sync_default INTEGER NOT NULL DEFAULT 1,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, slug)
+      );
+
+      CREATE TABLE IF NOT EXISTS app_git_providers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        api_base_url TEXT NOT NULL,
+        web_base_url TEXT NOT NULL,
+        default_namespace TEXT NOT NULL DEFAULT '',
+        default_visibility TEXT NOT NULL DEFAULT 'private',
+        encrypted_token TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_git_bindings (
+        id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL UNIQUE,
+        space_id TEXT NOT NULL,
+        provider_id TEXT,
+        provider_kind TEXT,
+        repo_full_name TEXT NOT NULL,
+        repo_web_url TEXT NOT NULL,
+        repo_clone_url TEXT NOT NULL,
+        local_dir TEXT NOT NULL,
+        draft_branch TEXT NOT NULL DEFAULT 'draft',
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        auto_sync INTEGER NOT NULL DEFAULT 1,
+        sync_status TEXT NOT NULL DEFAULT 'idle',
+        last_commit_sha TEXT,
+        last_tag TEXT,
+        last_sync_at_ms INTEGER,
+        last_error TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
     `);
+
+    // Idempotent column migration for existing SQLite databases
+    const relCols = this.db.prepare('PRAGMA table_info(app_releases)').all() as Array<{ name: string }>;
+    if (!relCols.some((c) => c.name === 'git_commit_sha')) {
+      this.db.exec('ALTER TABLE app_releases ADD COLUMN git_commit_sha TEXT');
+    }
   }
 
   private mapApp(row: Record<string, unknown>): HostedAppSummary {
@@ -221,6 +290,7 @@ export class AppHostingRepository {
       appId: String(row.app_id),
       version: String(row.version),
       packageSha256: String(row.package_sha256),
+      ...(row.git_commit_sha ? { gitCommitSha: String(row.git_commit_sha) } : {}),
       manifest: JSON.parse(String(row.manifest_json)) as RakkoAppManifest,
       capabilities: JSON.parse(String(row.capabilities_json)) as AppCapabilities,
       ...(row.changelog ? { changelog: String(row.changelog) } : {}),
@@ -230,6 +300,65 @@ export class AppHostingRepository {
       sizeBytes: Number(row.size_bytes),
       createdBy: String(row.created_by),
       createdAtMs: Number(row.created_at_ms),
+    };
+  }
+
+  private mapSpace(row: Record<string, unknown>): AppSpaceSummary {
+    return {
+      id: String(row.id),
+      orgId: String(row.org_id),
+      workspaceId: String(row.workspace_id),
+      ownerUserId: String(row.owner_user_id),
+      slug: String(row.slug),
+      name: String(row.name),
+      ...(row.description ? { description: String(row.description) } : {}),
+      ...(row.git_provider_id ? { gitProviderId: String(row.git_provider_id) } : {}),
+      ...(row.git_namespace ? { gitNamespace: String(row.git_namespace) } : {}),
+      defaultRepoVisibility: String(row.default_repo_visibility) as GitRepoVisibility,
+      autoSyncDefault: Number(row.auto_sync_default) === 1,
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  private mapGitProvider(row: Record<string, unknown>): GitProviderInternalRecord {
+    return {
+      id: String(row.id),
+      workspaceId: String(row.workspace_id),
+      kind: String(row.kind) as GitProviderKind,
+      name: String(row.name),
+      apiBaseUrl: String(row.api_base_url),
+      webBaseUrl: String(row.web_base_url),
+      defaultNamespace: String(row.default_namespace ?? ''),
+      defaultVisibility: String(row.default_visibility) as GitRepoVisibility,
+      hasToken: Boolean(row.encrypted_token),
+      ...(row.encrypted_token ? { encryptedToken: String(row.encrypted_token) } : {}),
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  private mapGitBinding(row: Record<string, unknown>): AppGitBindingSummary {
+    return {
+      id: String(row.id),
+      appId: String(row.app_id),
+      spaceId: String(row.space_id),
+      ...(row.provider_id ? { providerId: String(row.provider_id) } : {}),
+      ...(row.provider_kind ? { providerKind: String(row.provider_kind) as GitProviderKind } : {}),
+      repoFullName: String(row.repo_full_name),
+      repoWebUrl: String(row.repo_web_url),
+      repoCloneUrl: String(row.repo_clone_url),
+      localDir: String(row.local_dir),
+      draftBranch: String(row.draft_branch),
+      defaultBranch: String(row.default_branch),
+      autoSync: Number(row.auto_sync) === 1,
+      syncStatus: String(row.sync_status) as AppGitSyncStatus,
+      ...(row.last_commit_sha ? { lastCommitSha: String(row.last_commit_sha) } : {}),
+      ...(row.last_tag ? { lastTag: String(row.last_tag) } : {}),
+      ...(row.last_sync_at_ms != null ? { lastSyncAtMs: Number(row.last_sync_at_ms) } : {}),
+      ...(row.last_error ? { lastError: String(row.last_error) } : {}),
+      createdAtMs: Number(row.created_at_ms),
+      updatedAtMs: Number(row.updated_at_ms),
     };
   }
 
@@ -370,6 +499,7 @@ export class AppHostingRepository {
     appId: string;
     version: string;
     packageSha256: string;
+    gitCommitSha?: string;
     manifest: RakkoAppManifest;
     capabilities: AppCapabilities;
     changelog?: string;
@@ -387,11 +517,12 @@ export class AppHostingRepository {
         this.db
           .prepare(
             `UPDATE app_releases
-             SET package_sha256 = ?, manifest_json = ?, capabilities_json = ?, changelog = ?, artifact_uri = ?, size_bytes = ?, created_at_ms = ?
+             SET package_sha256 = ?, git_commit_sha = COALESCE(?, git_commit_sha), manifest_json = ?, capabilities_json = ?, changelog = ?, artifact_uri = ?, size_bytes = ?, created_at_ms = ?
              WHERE id = ?`,
           )
           .run(
             input.packageSha256,
+            input.gitCommitSha ?? null,
             JSON.stringify(input.manifest),
             JSON.stringify(input.capabilities),
             input.changelog ?? null,
@@ -412,14 +543,15 @@ export class AppHostingRepository {
     this.db
       .prepare(
         `INSERT INTO app_releases
-         (id, app_id, version, package_sha256, manifest_json, capabilities_json, changelog, approval_status, approved_by, artifact_uri, size_bytes, created_by, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, app_id, version, package_sha256, git_commit_sha, manifest_json, capabilities_json, changelog, approval_status, approved_by, artifact_uri, size_bytes, created_by, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.appId,
         input.version,
         input.packageSha256,
+        input.gitCommitSha ?? null,
         JSON.stringify(input.manifest),
         JSON.stringify(input.capabilities),
         input.changelog ?? null,
@@ -431,6 +563,11 @@ export class AppHostingRepository {
         now,
       );
     return this.getReleaseById(id)!;
+  }
+
+  updateReleaseGitCommit(releaseId: string, gitCommitSha: string): HostedAppReleaseSummary {
+    this.db.prepare('UPDATE app_releases SET git_commit_sha = ? WHERE id = ?').run(gitCommitSha, releaseId);
+    return this.getReleaseById(releaseId)!;
   }
 
   updateReleaseApproval(releaseId: string, status: AppApprovalStatus, approvedBy?: string): HostedAppReleaseSummary {
@@ -915,6 +1052,305 @@ export class AppHostingRepository {
       .prepare('DELETE FROM app_files WHERE id = ? AND app_id = ? AND scope_key = ?')
       .run(fileId, appId, scopeKey);
     return Number(res.changes) > 0;
+  }
+
+  // ---- Spaces, Git Providers & Git Bindings (APP-11) ----
+
+  getSpaceById(spaceId: string): AppSpaceSummary | null {
+    const row = this.db.prepare('SELECT * FROM app_spaces WHERE id = ?').get(spaceId) as Record<string, unknown> | undefined;
+    return row ? this.mapSpace(row) : null;
+  }
+
+  getSpaceBySlug(workspaceId: string, slug: string): AppSpaceSummary | null {
+    const row = this.db
+      .prepare('SELECT * FROM app_spaces WHERE workspace_id = ? AND slug = ?')
+      .get(workspaceId, slug) as Record<string, unknown> | undefined;
+    return row ? this.mapSpace(row) : null;
+  }
+
+  listSpaces(workspaceId: string): AppSpaceSummary[] {
+    const rows = this.db
+      .prepare('SELECT * FROM app_spaces WHERE workspace_id = ? ORDER BY created_at_ms ASC')
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSpace(r));
+  }
+
+  upsertSpace(input: {
+    id?: string;
+    orgId: string;
+    workspaceId: string;
+    ownerUserId: string;
+    slug: string;
+    name: string;
+    description?: string;
+    gitProviderId?: string | null;
+    gitNamespace?: string | null;
+    defaultRepoVisibility?: GitRepoVisibility;
+    autoSyncDefault?: boolean;
+  }): AppSpaceSummary {
+    const existing = input.id ? this.getSpaceById(input.id) : this.getSpaceBySlug(input.workspaceId, input.slug);
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE app_spaces
+           SET name = ?, description = ?, git_provider_id = ?, git_namespace = ?, default_repo_visibility = ?, auto_sync_default = ?, updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.name,
+          input.description ?? existing.description ?? null,
+          input.gitProviderId === undefined ? (existing.gitProviderId ?? null) : input.gitProviderId,
+          input.gitNamespace === undefined ? (existing.gitNamespace ?? null) : input.gitNamespace,
+          input.defaultRepoVisibility ?? existing.defaultRepoVisibility,
+          input.autoSyncDefault !== undefined ? (input.autoSyncDefault ? 1 : 0) : existing.autoSyncDefault ? 1 : 0,
+          now,
+          existing.id,
+        );
+      return this.getSpaceById(existing.id)!;
+    }
+    const id = createPrefixedId(ID_PREFIXES.hostedApp).replace('app_', 'spc_');
+    this.db
+      .prepare(
+        `INSERT INTO app_spaces
+         (id, org_id, workspace_id, owner_user_id, slug, name, description, git_provider_id, git_namespace, default_repo_visibility, auto_sync_default, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.orgId,
+        input.workspaceId,
+        input.ownerUserId,
+        input.slug,
+        input.name,
+        input.description ?? null,
+        input.gitProviderId ?? null,
+        input.gitNamespace ?? null,
+        input.defaultRepoVisibility ?? 'private',
+        input.autoSyncDefault === false ? 0 : 1,
+        now,
+        now,
+      );
+    return this.getSpaceById(id)!;
+  }
+
+  getGitProviderById(providerId: string): GitProviderInternalRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM app_git_providers WHERE id = ?')
+      .get(providerId) as Record<string, unknown> | undefined;
+    return row ? this.mapGitProvider(row) : null;
+  }
+
+  listGitProviders(workspaceId: string): AppGitProviderSummary[] {
+    const rows = this.db
+      .prepare('SELECT * FROM app_git_providers WHERE workspace_id = ? ORDER BY updated_at_ms DESC')
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      const { encryptedToken: _e, ...pub } = this.mapGitProvider(r);
+      return pub;
+    });
+  }
+
+  upsertGitProvider(input: {
+    id?: string;
+    workspaceId: string;
+    kind: GitProviderKind;
+    name: string;
+    apiBaseUrl: string;
+    webBaseUrl: string;
+    defaultNamespace: string;
+    defaultVisibility: GitRepoVisibility;
+    encryptedToken?: string;
+  }): AppGitProviderSummary {
+    const existing = input.id ? this.getGitProviderById(input.id) : null;
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE app_git_providers
+           SET kind = ?, name = ?, api_base_url = ?, web_base_url = ?, default_namespace = ?, default_visibility = ?, encrypted_token = COALESCE(?, encrypted_token), updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.kind,
+          input.name,
+          input.apiBaseUrl,
+          input.webBaseUrl,
+          input.defaultNamespace,
+          input.defaultVisibility,
+          input.encryptedToken ?? null,
+          now,
+          existing.id,
+        );
+      const { encryptedToken: _e, ...pub } = this.getGitProviderById(existing.id)!;
+      return pub;
+    }
+    const id = createPrefixedId(ID_PREFIXES.hostedApp).replace('app_', 'git_');
+    this.db
+      .prepare(
+        `INSERT INTO app_git_providers
+         (id, workspace_id, kind, name, api_base_url, web_base_url, default_namespace, default_visibility, encrypted_token, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.kind,
+        input.name,
+        input.apiBaseUrl,
+        input.webBaseUrl,
+        input.defaultNamespace,
+        input.defaultVisibility,
+        input.encryptedToken ?? null,
+        now,
+        now,
+      );
+    const { encryptedToken: _e, ...pub } = this.getGitProviderById(id)!;
+    return pub;
+  }
+
+  deleteGitProvider(workspaceId: string, providerId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM app_git_providers WHERE id = ? AND workspace_id = ?')
+      .run(providerId, workspaceId);
+    return Number(res.changes) > 0;
+  }
+
+  getGitBindingByAppId(appId: string): AppGitBindingSummary | null {
+    const row = this.db
+      .prepare('SELECT * FROM app_git_bindings WHERE app_id = ?')
+      .get(appId) as Record<string, unknown> | undefined;
+    return row ? this.mapGitBinding(row) : null;
+  }
+
+  listGitBindings(workspaceId: string): AppGitBindingSummary[] {
+    const rows = this.db
+      .prepare(
+        `SELECT b.* FROM app_git_bindings b
+         INNER JOIN app_apps a ON a.id = b.app_id
+         WHERE a.workspace_id = ?
+         ORDER BY b.updated_at_ms DESC`,
+      )
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapGitBinding(r));
+  }
+
+  listAllAutoSyncBindings(): AppGitBindingSummary[] {
+    const rows = this.db
+      .prepare('SELECT * FROM app_git_bindings WHERE auto_sync = 1')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapGitBinding(r));
+  }
+
+  upsertGitBinding(input: {
+    appId: string;
+    spaceId: string;
+    providerId?: string;
+    providerKind?: GitProviderKind;
+    repoFullName: string;
+    repoWebUrl: string;
+    repoCloneUrl: string;
+    localDir: string;
+    draftBranch: string;
+    defaultBranch: string;
+    autoSync: boolean;
+    syncStatus: AppGitSyncStatus;
+    lastCommitSha?: string;
+    lastTag?: string;
+    lastSyncAtMs?: number;
+    lastError?: string | null;
+  }): AppGitBindingSummary {
+    const existing = this.getGitBindingByAppId(input.appId);
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE app_git_bindings
+           SET space_id = ?, provider_id = ?, provider_kind = ?, repo_full_name = ?, repo_web_url = ?, repo_clone_url = ?, local_dir = ?, draft_branch = ?, default_branch = ?, auto_sync = ?, sync_status = ?, last_commit_sha = ?, last_tag = ?, last_sync_at_ms = ?, last_error = ?, updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.spaceId,
+          input.providerId ?? null,
+          input.providerKind ?? null,
+          input.repoFullName,
+          input.repoWebUrl,
+          input.repoCloneUrl,
+          input.localDir,
+          input.draftBranch,
+          input.defaultBranch,
+          input.autoSync ? 1 : 0,
+          input.syncStatus,
+          input.lastCommitSha ?? existing.lastCommitSha ?? null,
+          input.lastTag ?? existing.lastTag ?? null,
+          input.lastSyncAtMs ?? existing.lastSyncAtMs ?? null,
+          input.lastError === undefined ? (existing.lastError ?? null) : input.lastError,
+          now,
+          existing.id,
+        );
+      return this.getGitBindingByAppId(input.appId)!;
+    }
+    const id = createPrefixedId(ID_PREFIXES.hostedApp).replace('app_', 'bnd_');
+    this.db
+      .prepare(
+        `INSERT INTO app_git_bindings
+         (id, app_id, space_id, provider_id, provider_kind, repo_full_name, repo_web_url, repo_clone_url, local_dir, draft_branch, default_branch, auto_sync, sync_status, last_commit_sha, last_tag, last_sync_at_ms, last_error, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.appId,
+        input.spaceId,
+        input.providerId ?? null,
+        input.providerKind ?? null,
+        input.repoFullName,
+        input.repoWebUrl,
+        input.repoCloneUrl,
+        input.localDir,
+        input.draftBranch,
+        input.defaultBranch,
+        input.autoSync ? 1 : 0,
+        input.syncStatus,
+        input.lastCommitSha ?? null,
+        input.lastTag ?? null,
+        input.lastSyncAtMs ?? null,
+        input.lastError ?? null,
+        now,
+        now,
+      );
+    return this.getGitBindingByAppId(input.appId)!;
+  }
+
+  updateGitBindingSyncState(
+    appId: string,
+    patch: {
+      autoSync?: boolean;
+      syncStatus?: AppGitSyncStatus;
+      lastCommitSha?: string;
+      lastTag?: string;
+      lastSyncAtMs?: number;
+      lastError?: string | null;
+    },
+  ): AppGitBindingSummary | null {
+    const existing = this.getGitBindingByAppId(appId);
+    if (!existing) return null;
+    this.db
+      .prepare(
+        `UPDATE app_git_bindings
+         SET auto_sync = ?, sync_status = ?, last_commit_sha = ?, last_tag = ?, last_sync_at_ms = ?, last_error = ?, updated_at_ms = ?
+         WHERE app_id = ?`,
+      )
+      .run(
+        patch.autoSync !== undefined ? (patch.autoSync ? 1 : 0) : existing.autoSync ? 1 : 0,
+        patch.syncStatus ?? existing.syncStatus,
+        patch.lastCommitSha ?? existing.lastCommitSha ?? null,
+        patch.lastTag ?? existing.lastTag ?? null,
+        patch.lastSyncAtMs ?? existing.lastSyncAtMs ?? null,
+        patch.lastError === undefined ? (existing.lastError ?? null) : patch.lastError,
+        Date.now(),
+        appId,
+      );
+    return this.getGitBindingByAppId(appId);
   }
 
   appendOutbox(eventId: string, topic: string, payload: unknown): void {

@@ -11,9 +11,15 @@ import {
   type AppCapabilities,
   type AppCapabilityTokenPayload,
   type AppChannel,
+  type AppGitBindingSummary,
+  type AppGitProviderSummary,
   type AppPreflightReport,
+  type AppSpaceSummary,
   type AppSurface,
+  type AppTemplateKind,
   type AppVisibility,
+  type GitProviderKind,
+  type GitRepoVisibility,
   type HostedAppInstallSummary,
   type HostedAppReleaseSummary,
   type HostedAppShareLinkSummary,
@@ -40,14 +46,83 @@ import {
   type AppKvEntry,
   type AppRecordEntry,
 } from '../db/repository.js';
+import {
+  createRemoteRepository,
+  normalizeGitProviderUrls,
+  testGitProviderConnection,
+  type GitProviderConnectionTestResult,
+} from '../git/git-provider-api.js';
+import {
+  AppDirectoryAutoSyncManager,
+  commitAndPushDraftBranch,
+  pullDraftFromRemote,
+  pushStableReleaseAndTag,
+  scaffoldSpaceAppRepo,
+} from '../git/git-sync-engine.js';
+
+export interface AppSecretEncryptor {
+  encrypt(plaintext: string): string;
+  decrypt(envelope: string): string;
+}
 
 export interface AppHostingServiceOptions {
   repository: AppHostingRepository;
   artifactsRoot: string;
   appDataRoot: string;
+  spacesRoot?: string;
   tokenSecret?: string;
+  secretCipher?: AppSecretEncryptor;
   eventBus?: EventBus;
   bundleLimits?: BundleLimits;
+  fetchImpl?: typeof fetch;
+  autoSyncDebounceMs?: number;
+}
+
+export interface SaveSpaceInput {
+  id?: string;
+  slug: string;
+  name: string;
+  description?: string;
+  gitProviderId?: string | null;
+  gitNamespace?: string | null;
+  defaultRepoVisibility?: GitRepoVisibility;
+  autoSyncDefault?: boolean;
+}
+
+export interface SaveGitProviderInput {
+  id?: string;
+  kind: GitProviderKind;
+  name: string;
+  baseUrl?: string;
+  defaultNamespace?: string;
+  defaultVisibility?: GitRepoVisibility;
+  token?: string;
+}
+
+export interface TestGitProviderInput {
+  providerId?: string;
+  kind?: GitProviderKind;
+  baseUrl?: string;
+  defaultNamespace?: string;
+  token?: string;
+}
+
+export interface CreateSpaceAppInput {
+  spaceId?: string;
+  slug: string;
+  name: string;
+  description?: string;
+  templateKind?: AppTemplateKind;
+  gitProviderId?: string;
+  gitNamespace?: string;
+  repoVisibility?: GitRepoVisibility;
+  createRemoteRepo?: boolean;
+  /** Optional explicit remote URL (e.g., pre-existing repo or local bare repo for tests). */
+  remoteUrlOverride?: string;
+  draftBranch?: string;
+  defaultBranch?: string;
+  autoSync?: boolean;
+  installAndPin?: boolean;
 }
 
 export interface ValidateManifestInput {
@@ -168,6 +243,29 @@ export interface SandboxCspOptions {
 
 export interface AppHostingService {
   readonly repository: AppHostingRepository;
+  ensureDefaultSpace(ctx: RequestContext): Promise<AppSpaceSummary>;
+  listSpaces(ctx: RequestContext): Promise<AppSpaceSummary[]>;
+  saveSpace(ctx: RequestContext, input: SaveSpaceInput): Promise<AppSpaceSummary>;
+  saveGitProvider(ctx: RequestContext, input: SaveGitProviderInput): Promise<AppGitProviderSummary>;
+  listGitProviders(ctx: RequestContext): Promise<AppGitProviderSummary[]>;
+  deleteGitProvider(ctx: RequestContext, input: { providerId: string }): Promise<{ deleted: boolean }>;
+  testGitProvider(ctx: RequestContext, input: TestGitProviderInput): Promise<GitProviderConnectionTestResult>;
+  createSpaceApp(
+    ctx: RequestContext,
+    input: CreateSpaceAppInput,
+  ): Promise<{
+    space: AppSpaceSummary;
+    app: HostedAppSummary;
+    release: HostedAppReleaseSummary;
+    binding: AppGitBindingSummary;
+    install?: HostedAppInstallSummary;
+  }>;
+  listGitBindings(ctx: RequestContext): Promise<AppGitBindingSummary[]>;
+  syncAppNow(
+    ctx: RequestContext,
+    input: { appId: string; direction?: 'push' | 'pull'; commitMessage?: string },
+  ): Promise<{ binding: AppGitBindingSummary; release?: HostedAppReleaseSummary }>;
+  toggleAutoSync(ctx: RequestContext, input: { appId: string; enabled: boolean }): Promise<AppGitBindingSummary>;
   validateManifest(ctx: RequestContext, input: ValidateManifestInput): Promise<AppPreflightReport>;
   packRelease(
     ctx: RequestContext,
@@ -305,15 +403,114 @@ export function injectBridgeScriptIntoHtml(html: string): string {
 }
 
 export function createAppHostingService(opts: AppHostingServiceOptions): AppHostingService {
-  const { repository, artifactsRoot, appDataRoot, eventBus, bundleLimits } = opts;
+  const { repository, artifactsRoot, appDataRoot, eventBus, bundleLimits, secretCipher } = opts;
+  const spacesRoot = opts.spacesRoot ?? path.join(path.dirname(appDataRoot), 'spaces');
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   fs.mkdirSync(artifactsRoot, { recursive: true });
   fs.mkdirSync(appDataRoot, { recursive: true });
+  fs.mkdirSync(spacesRoot, { recursive: true });
 
   const tokenSecret = opts.tokenSecret ?? crypto.randomBytes(32).toString('hex');
   // In-memory active token registry for instant O(1) revocation on suspendApp (APP-08)
   const activeTokensById = new Map<string, AppCapabilityTokenPayload>();
   const passcodeFailures = new Map<string, number[]>();
   const shareRateBuckets = new Map<string, number[]>();
+
+  const encryptSecret = (plain: string): string => {
+    if (secretCipher) return secretCipher.encrypt(plain);
+    // Fallback ephemeral AES-256-GCM envelope when no host SecretCipher injected (e.g. standalone in-memory tests)
+    const key = crypto.createHash('sha256').update(tokenSecret).digest();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const ct = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `ephem:${iv.toString('base64')}:${tag.toString('base64')}:${ct.toString('base64')}`;
+  };
+
+  const decryptSecret = (envelope: string): string => {
+    if (envelope.startsWith('ephem:')) {
+      const [, ivB64, tagB64, ctB64] = envelope.split(':');
+      const key = crypto.createHash('sha256').update(tokenSecret).digest();
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64!, 'base64'));
+      decipher.setAuthTag(Buffer.from(tagB64!, 'base64'));
+      return Buffer.concat([decipher.update(Buffer.from(ctB64!, 'base64')), decipher.final()]).toString('utf8');
+    }
+    if (!secretCipher) throw new RakkoError('INTERNAL_ERROR', 'SecretCipher is required to decrypt stored Git token');
+    return secretCipher.decrypt(envelope);
+  };
+
+  const resolveBindingAuth = (binding: AppGitBindingSummary): { providerKind?: GitProviderKind; token?: string } => {
+    if (!binding.providerId) return {};
+    const prov = repository.getGitProviderById(binding.providerId);
+    if (!prov) return {};
+    return {
+      providerKind: prov.kind,
+      ...(prov.encryptedToken ? { token: decryptSecret(prov.encryptedToken) } : {}),
+    };
+  };
+
+  const performDraftSyncForApp = async (
+    ctx: RequestContext,
+    appId: string,
+    commitMessage?: string,
+  ): Promise<{ binding: AppGitBindingSummary; release?: HostedAppReleaseSummary }> => {
+    const binding = repository.getGitBindingByAppId(appId);
+    if (!binding) throw new RakkoError('NOT_FOUND', `App "${appId}" has no Git binding`);
+    repository.updateGitBindingSyncState(appId, { syncStatus: 'syncing', lastError: null });
+    try {
+      const auth = resolveBindingAuth(binding);
+      const pushed = commitAndPushDraftBranch({
+        localDir: binding.localDir,
+        draftBranch: binding.draftBranch,
+        ...(commitMessage ? { commitMessage } : {}),
+        ...(binding.repoCloneUrl ? { remoteUrl: binding.repoCloneUrl } : {}),
+        ...(auth.providerKind ? { providerKind: auth.providerKind } : {}),
+        ...(auth.token ? { token: auth.token } : {}),
+      });
+      // Re-pack draft release so sandbox preview stays in lockstep with latest code
+      let release: HostedAppReleaseSummary | undefined;
+      if (fs.existsSync(path.join(binding.localDir, 'rakko.app.json'))) {
+        const packed = packDirectoryToRakko(binding.localDir, bundleLimits);
+        const saved = await persistPackedRelease(ctx, packed, {
+          channel: 'draft',
+          overwriteDraft: true,
+          gitCommitSha: pushed.commitSha,
+        });
+        release = saved.release;
+      }
+      const updated = repository.updateGitBindingSyncState(appId, {
+        syncStatus: 'synced',
+        lastCommitSha: pushed.commitSha,
+        lastSyncAtMs: Date.now(),
+        lastError: null,
+      })!;
+      return { binding: updated, ...(release ? { release } : {}) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      repository.updateGitBindingSyncState(appId, {
+        syncStatus: 'error',
+        lastError: msg,
+        lastSyncAtMs: Date.now(),
+      });
+      throw err;
+    }
+  };
+
+  const autoSyncManager = new AppDirectoryAutoSyncManager({
+    debounceMs: opts.autoSyncDebounceMs ?? 3000,
+    onSync: async (appId) => {
+      const app = repository.getAppById(appId);
+      if (!app) return;
+      const sysCtx: RequestContext = {
+        traceId: createPrefixedId(ID_PREFIXES.sessionEvent),
+        orgId: app.orgId,
+        workspaceId: app.workspaceId,
+        actorUserId: app.ownerUserId,
+        actorRole: 'owner',
+      };
+      await performDraftSyncForApp(sysCtx, appId, `chore(auto-sync): real-time draft sync`);
+    },
+  });
 
   const artifactPaths = (packageSha256: string) => {
     const dir = path.join(artifactsRoot, 'sha256', packageSha256.slice(0, 2), packageSha256);
@@ -485,7 +682,13 @@ export function createAppHostingService(opts: AppHostingServiceOptions): AppHost
   const persistPackedRelease = async (
     ctx: RequestContext,
     packed: PackedRakkoBundle,
-    optsRel: { channel: AppChannel; changelog?: string; visibility?: AppVisibility; overwriteDraft?: boolean },
+    optsRel: {
+      channel: AppChannel;
+      changelog?: string;
+      visibility?: AppVisibility;
+      overwriteDraft?: boolean;
+      gitCommitSha?: string;
+    },
   ) => {
     const app = repository.upsertApp({
       orgId: ctx.orgId,
@@ -503,6 +706,7 @@ export function createAppHostingService(opts: AppHostingServiceOptions): AppHost
       appId: app.id,
       version: packed.manifest.version,
       packageSha256: packed.packageSha256,
+      ...(optsRel.gitCommitSha ? { gitCommitSha: optsRel.gitCommitSha } : {}),
       manifest: packed.manifest,
       capabilities: packed.manifest.capabilities,
       ...(optsRel.changelog ? { changelog: optsRel.changelog } : {}),
@@ -528,6 +732,291 @@ export function createAppHostingService(opts: AppHostingServiceOptions): AppHost
 
   const service: AppHostingService = {
     repository,
+
+    async ensureDefaultSpace(ctx) {
+      const existing = repository.listSpaces(ctx.workspaceId);
+      if (existing.length > 0) return existing[0]!;
+      return repository.upsertSpace({
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        ownerUserId: ctx.actorUserId,
+        slug: 'personal',
+        name: '默认应用空间',
+        description: '当前用户的页面与应用统一托管空间',
+        defaultRepoVisibility: 'private',
+        autoSyncDefault: true,
+      });
+    },
+
+    async listSpaces(ctx) {
+      const list = repository.listSpaces(ctx.workspaceId);
+      if (list.length === 0) {
+        return [await service.ensureDefaultSpace(ctx)];
+      }
+      return list;
+    },
+
+    async saveSpace(ctx, input) {
+      const slug = input.slug.trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)) {
+        throw new RakkoError('INVALID_PARAMS', `Invalid space slug "${input.slug}"`);
+      }
+      return repository.upsertSpace({
+        ...(input.id ? { id: input.id } : {}),
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        ownerUserId: ctx.actorUserId,
+        slug,
+        name: input.name.trim() || slug,
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.gitProviderId !== undefined ? { gitProviderId: input.gitProviderId } : {}),
+        ...(input.gitNamespace !== undefined ? { gitNamespace: input.gitNamespace } : {}),
+        ...(input.defaultRepoVisibility ? { defaultRepoVisibility: input.defaultRepoVisibility } : {}),
+        ...(input.autoSyncDefault !== undefined ? { autoSyncDefault: input.autoSyncDefault } : {}),
+      });
+    },
+
+    async saveGitProvider(ctx, input) {
+      const urls = normalizeGitProviderUrls(input.kind, input.baseUrl);
+      const encryptedToken = input.token?.trim() ? encryptSecret(input.token.trim()) : undefined;
+      return repository.upsertGitProvider({
+        ...(input.id ? { id: input.id } : {}),
+        workspaceId: ctx.workspaceId,
+        kind: input.kind,
+        name: input.name.trim() || `${input.kind.toUpperCase()} (${urls.webBaseUrl})`,
+        apiBaseUrl: urls.apiBaseUrl,
+        webBaseUrl: urls.webBaseUrl,
+        defaultNamespace: (input.defaultNamespace ?? '').trim(),
+        defaultVisibility: input.defaultVisibility ?? 'private',
+        ...(encryptedToken ? { encryptedToken } : {}),
+      });
+    },
+
+    async listGitProviders(ctx) {
+      return repository.listGitProviders(ctx.workspaceId);
+    },
+
+    async deleteGitProvider(ctx, input) {
+      return { deleted: repository.deleteGitProvider(ctx.workspaceId, input.providerId) };
+    },
+
+    async testGitProvider(ctx, input) {
+      let kind = input.kind;
+      let apiBaseUrl: string | undefined;
+      let token = input.token?.trim();
+      let defaultNamespace = input.defaultNamespace?.trim();
+
+      if (input.providerId) {
+        const stored = repository.getGitProviderById(input.providerId);
+        if (!stored || stored.workspaceId !== ctx.workspaceId) {
+          throw new RakkoError('NOT_FOUND', `Git provider "${input.providerId}" not found`);
+        }
+        kind = kind ?? stored.kind;
+        apiBaseUrl = input.baseUrl ? normalizeGitProviderUrls(kind, input.baseUrl).apiBaseUrl : stored.apiBaseUrl;
+        defaultNamespace = defaultNamespace ?? stored.defaultNamespace;
+        if (!token && stored.encryptedToken) {
+          token = decryptSecret(stored.encryptedToken);
+        }
+      }
+
+      if (!kind) throw new RakkoError('INVALID_PARAMS', 'Git provider kind (github | gitlab) is required');
+      if (!token) throw new RakkoError('INVALID_PARAMS', 'Personal Access Token is required to test connection');
+      const resolvedApi = apiBaseUrl ?? normalizeGitProviderUrls(kind, input.baseUrl).apiBaseUrl;
+      return testGitProviderConnection(
+        { kind, apiBaseUrl: resolvedApi, token, ...(defaultNamespace ? { defaultNamespace } : {}) },
+        fetchImpl,
+      );
+    },
+
+    async createSpaceApp(ctx, input) {
+      const slug = input.slug.trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)) {
+        throw new RakkoError('INVALID_PARAMS', `Invalid app slug "${input.slug}" (use lowercase letters, digits, hyphens)`);
+      }
+      const space = input.spaceId
+        ? repository.getSpaceById(input.spaceId)
+        : await service.ensureDefaultSpace(ctx);
+      if (!space || space.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', 'Target App Space not found');
+      }
+
+      const providerId = input.gitProviderId ?? space.gitProviderId;
+      const storedProvider = providerId ? repository.getGitProviderById(providerId) : null;
+      if (providerId && (!storedProvider || storedProvider.workspaceId !== ctx.workspaceId)) {
+        throw new RakkoError('NOT_FOUND', `Git provider "${providerId}" not found`);
+      }
+
+      const visibility = input.repoVisibility ?? space.defaultRepoVisibility ?? 'private';
+      const draftBranch = input.draftBranch?.trim() || 'draft';
+      let defaultBranch = input.defaultBranch?.trim() || 'main';
+      let repoFullName = `${space.slug}/${slug}`;
+      let repoWebUrl = '';
+      let repoCloneUrl = input.remoteUrlOverride ?? '';
+      let plainToken: string | undefined;
+
+      if (storedProvider?.encryptedToken) {
+        plainToken = decryptSecret(storedProvider.encryptedToken);
+      }
+
+      // Auto-provision dedicated `<namespace>/<app-slug>` repo on GitHub / GitLab when configured
+      if (!repoCloneUrl && storedProvider && input.createRemoteRepo !== false) {
+        if (!plainToken) {
+          throw new RakkoError('UNAUTHORIZED', `Git provider "${storedProvider.name}" has no access token saved`);
+        }
+        const targetNs = (input.gitNamespace ?? space.gitNamespace ?? storedProvider.defaultNamespace ?? '').trim();
+        const remote = await createRemoteRepository(
+          {
+            kind: storedProvider.kind,
+            apiBaseUrl: storedProvider.apiBaseUrl,
+            webBaseUrl: storedProvider.webBaseUrl,
+            token: plainToken,
+            ...(targetNs ? { namespace: targetNs } : {}),
+            repoName: slug,
+            ...(input.description ? { description: input.description } : {}),
+            visibility,
+          },
+          fetchImpl,
+        );
+        repoFullName = remote.repoFullName;
+        repoWebUrl = remote.webUrl;
+        repoCloneUrl = remote.cloneUrl;
+        defaultBranch = remote.defaultBranch || defaultBranch;
+      }
+
+      const localDir = path.join(spacesRoot, space.slug, slug);
+      const scaffold = scaffoldSpaceAppRepo({
+        localDir,
+        slug,
+        name: input.name.trim() || slug,
+        ...(input.description ? { description: input.description } : {}),
+        templateKind: input.templateKind ?? 'ai-app',
+        defaultBranch,
+        draftBranch,
+        ...(repoCloneUrl ? { remoteUrl: repoCloneUrl } : {}),
+      });
+
+      let latestSha = scaffold.commitSha;
+      let syncStatus: 'idle' | 'synced' | 'error' = 'idle';
+      let lastError: string | null = null;
+      if (repoCloneUrl) {
+        try {
+          const pushRes = commitAndPushDraftBranch({
+            localDir,
+            draftBranch,
+            commitMessage: `chore(app): initial push ${slug} v1.0.0`,
+            remoteUrl: repoCloneUrl,
+            ...(storedProvider ? { providerKind: storedProvider.kind } : {}),
+            ...(plainToken ? { token: plainToken } : {}),
+          });
+          latestSha = pushRes.commitSha;
+          syncStatus = 'synced';
+        } catch (err) {
+          syncStatus = 'error';
+          lastError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      // Pack initial v1.0.0 draft release linked to commit SHA
+      const packed = packDirectoryToRakko(localDir, bundleLimits);
+      const { app, release } = await persistPackedRelease(ctx, packed, {
+        channel: 'draft',
+        changelog: `Initialized in space "${space.slug}"`,
+        gitCommitSha: latestSha,
+      });
+
+      const autoSync = input.autoSync ?? space.autoSyncDefault;
+      const binding = repository.upsertGitBinding({
+        appId: app.id,
+        spaceId: space.id,
+        ...(storedProvider ? { providerId: storedProvider.id, providerKind: storedProvider.kind } : {}),
+        repoFullName,
+        repoWebUrl,
+        repoCloneUrl,
+        localDir,
+        draftBranch,
+        defaultBranch,
+        autoSync,
+        syncStatus,
+        lastCommitSha: latestSha,
+        lastSyncAtMs: Date.now(),
+        lastError,
+      });
+
+      if (autoSync) {
+        autoSyncManager.watch(app.id, localDir);
+      }
+
+      let install: HostedAppInstallSummary | undefined;
+      if (input.installAndPin !== false) {
+        install = await service.installApp(ctx, {
+          appId: app.id,
+          channel: 'draft',
+          version: release.version,
+          pinnedToSidebar: true,
+        });
+      }
+
+      return { space, app, release, binding, ...(install ? { install } : {}) };
+    },
+
+    async listGitBindings(ctx) {
+      return repository.listGitBindings(ctx.workspaceId);
+    },
+
+    async syncAppNow(ctx, input) {
+      const app = repository.getAppById(input.appId);
+      if (!app || app.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Hosted app "${input.appId}" not found`);
+      }
+      const binding = repository.getGitBindingByAppId(app.id);
+      if (!binding) throw new RakkoError('NOT_FOUND', `App "${app.slug}" is not bound to a Git repository`);
+
+      if (input.direction === 'pull') {
+        if (!binding.repoCloneUrl) throw new RakkoError('INVALID_PARAMS', 'No remote repository URL configured for pull');
+        repository.updateGitBindingSyncState(app.id, { syncStatus: 'syncing', lastError: null });
+        try {
+          const auth = resolveBindingAuth(binding);
+          const pulled = pullDraftFromRemote({
+            localDir: binding.localDir,
+            draftBranch: binding.draftBranch,
+            remoteUrl: binding.repoCloneUrl,
+            ...(auth.providerKind ? { providerKind: auth.providerKind } : {}),
+            ...(auth.token ? { token: auth.token } : {}),
+          });
+          const packed = packDirectoryToRakko(binding.localDir, bundleLimits);
+          const { release } = await persistPackedRelease(ctx, packed, {
+            channel: 'draft',
+            overwriteDraft: true,
+            gitCommitSha: pulled.commitSha,
+          });
+          const updated = repository.updateGitBindingSyncState(app.id, {
+            syncStatus: 'synced',
+            lastCommitSha: pulled.commitSha,
+            lastSyncAtMs: Date.now(),
+            lastError: null,
+          })!;
+          return { binding: updated, release };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          repository.updateGitBindingSyncState(app.id, { syncStatus: 'error', lastError: msg, lastSyncAtMs: Date.now() });
+          throw err;
+        }
+      }
+
+      return performDraftSyncForApp(ctx, app.id, input.commitMessage);
+    },
+
+    async toggleAutoSync(ctx, input) {
+      const app = repository.getAppById(input.appId);
+      if (!app || app.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Hosted app "${input.appId}" not found`);
+      }
+      const updated = repository.updateGitBindingSyncState(app.id, { autoSync: input.enabled });
+      if (!updated) throw new RakkoError('NOT_FOUND', `App "${app.slug}" has no Git binding`);
+      if (input.enabled) autoSyncManager.watch(app.id, updated.localDir);
+      else autoSyncManager.unwatch(app.id);
+      return updated;
+    },
 
     async validateManifest(ctx, input) {
       return buildPreflight(ctx, input);
@@ -613,6 +1102,31 @@ export function createAppHostingService(opts: AppHostingServiceOptions): AppHost
       }
       if (input.channel === 'stable' && rel.approvalStatus !== 'approved') {
         repository.updateReleaseApproval(rel.id, 'approved', ctx.actorUserId);
+      }
+      // On stable promotion, merge draft -> defaultBranch and push immutable v<version> Git tag (APP-11)
+      if (input.channel === 'stable') {
+        const binding = repository.getGitBindingByAppId(app.id);
+        if (binding && fs.existsSync(path.join(binding.localDir, '.git'))) {
+          const auth = resolveBindingAuth(binding);
+          const tagged = pushStableReleaseAndTag({
+            localDir: binding.localDir,
+            defaultBranch: binding.defaultBranch,
+            draftBranch: binding.draftBranch,
+            version: rel.version,
+            ...(rel.changelog ? { changelog: rel.changelog } : {}),
+            ...(binding.repoCloneUrl ? { remoteUrl: binding.repoCloneUrl } : {}),
+            ...(auth.providerKind ? { providerKind: auth.providerKind } : {}),
+            ...(auth.token ? { token: auth.token } : {}),
+          });
+          repository.updateReleaseGitCommit(rel.id, tagged.commitSha);
+          repository.updateGitBindingSyncState(app.id, {
+            syncStatus: 'synced',
+            lastCommitSha: tagged.commitSha,
+            lastTag: tagged.tag,
+            lastSyncAtMs: Date.now(),
+            lastError: null,
+          });
+        }
       }
       const updated = repository.updateAppChannels(app.id, { ...app.channels, [input.channel]: rel.version });
       await publishEvent(ctx, 'app.release.published', app.id, {
@@ -1219,15 +1733,44 @@ export function createAppHostingService(opts: AppHostingServiceOptions): AppHost
     },
 
     async close() {
+      autoSyncManager.closeAll();
       activeTokensById.clear();
       repository.close();
     },
   };
 
+  // Restore real-time auto-sync watchers for existing space apps on daemon boot
+  for (const binding of repository.listAllAutoSyncBindings()) {
+    autoSyncManager.watch(binding.appId, binding.localDir);
+  }
+
   return service;
 }
 
 export function registerAppHostingEndpoints(registry: ServiceRegistry, service: AppHostingService): void {
+  registry.register('app-hosting', 'ensureDefaultSpace', (ctx) => service.ensureDefaultSpace(ctx));
+  registry.register('app-hosting', 'listSpaces', (ctx) => service.listSpaces(ctx));
+  registry.register('app-hosting', 'saveSpace', (ctx, i) => service.saveSpace(ctx, i as SaveSpaceInput));
+  registry.register('app-hosting', 'saveGitProvider', (ctx, i) =>
+    service.saveGitProvider(ctx, i as SaveGitProviderInput),
+  );
+  registry.register('app-hosting', 'listGitProviders', (ctx) => service.listGitProviders(ctx));
+  registry.register('app-hosting', 'deleteGitProvider', (ctx, i) =>
+    service.deleteGitProvider(ctx, i as { providerId: string }),
+  );
+  registry.register('app-hosting', 'testGitProvider', (ctx, i) =>
+    service.testGitProvider(ctx, i as TestGitProviderInput),
+  );
+  registry.register('app-hosting', 'createSpaceApp', (ctx, i) =>
+    service.createSpaceApp(ctx, i as CreateSpaceAppInput),
+  );
+  registry.register('app-hosting', 'listGitBindings', (ctx) => service.listGitBindings(ctx));
+  registry.register('app-hosting', 'syncAppNow', (ctx, i) =>
+    service.syncAppNow(ctx, i as { appId: string; direction?: 'push' | 'pull'; commitMessage?: string }),
+  );
+  registry.register('app-hosting', 'toggleAutoSync', (ctx, i) =>
+    service.toggleAutoSync(ctx, i as { appId: string; enabled: boolean }),
+  );
   registry.register('app-hosting', 'validateManifest', (ctx, i) =>
     service.validateManifest(ctx, i as ValidateManifestInput),
   );
