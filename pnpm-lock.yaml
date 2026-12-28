@@ -23,6 +23,9 @@ importers:
       '@rakko/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@rakko/service-identity-team':
+        specifier: workspace:*
+        version: link:../../services/identity-team
       '@rakko/service-kit':
         specifier: workspace:*
         version: link:../../packages/service-kit
