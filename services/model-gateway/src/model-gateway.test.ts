@@ -392,4 +392,50 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       inputMicrosPer1k: 123,
     });
   });
+
+  it('persists provider API keys encrypted at rest and hydrates routes on restart', async () => {
+    const repo = new ModelGatewayRepository(':memory:');
+    const cipher = {
+      encrypt: (plain: string) => `enc:${Buffer.from(plain, 'utf8').toString('base64')}`,
+      decrypt: (blob: string) => Buffer.from(blob.slice(4), 'base64').toString('utf8'),
+    };
+    const ctx = makeCtx();
+    try {
+      const svc1 = createModelGatewayService({ repository: repo, secretCipher: cipher });
+      const saved = await svc1.saveProviderConfig(ctx, {
+        providerId: 'openai-custom',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        apiKey: 'sk-super-secret-encrypted-key',
+        modelId: 'gpt-4o-mini',
+      });
+      expect(saved.hasApiKey).toBe(true);
+      expect(JSON.stringify(saved)).not.toContain('sk-super-secret-encrypted-key');
+
+      // Raw DB record must NOT store plaintext key
+      const rawRows = repo.listProviderConfigs();
+      expect(rawRows).toHaveLength(1);
+      expect(rawRows[0]?.encryptedApiKey).not.toContain('sk-super-secret-encrypted-key');
+
+      // New service instance on same DB hydrates encrypted route automatically
+      const svc2 = createModelGatewayService({ repository: repo, secretCipher: cipher });
+      const summary = await svc2.getActiveProviderSummary(ctx);
+      expect(summary).toEqual({
+        providerId: 'openai-custom',
+        protocol: 'openai-chat',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        modelId: 'gpt-4o-mini',
+        hasApiKey: true,
+      });
+
+      const { sessionToken } = await svc2.issueSessionToken(ctx, {
+        sessionId: 'ses_proxy_1',
+        allowedGroups: ['standard'],
+      });
+      const resolved = svc2.resolveRouteForProxy(sessionToken, 'standard');
+      expect(resolved.route.apiKey).toBe('sk-super-secret-encrypted-key');
+      expect(resolved.route.modelId).toBe('gpt-4o-mini');
+    } finally {
+      repo.close();
+    }
+  });
 });

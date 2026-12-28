@@ -25,16 +25,21 @@ import {
 } from '@rakko/service-kit';
 import {
   IdentityTeamRepository,
+  SecretCipher,
   createIdentityTeamService,
+  loadOrCreateLocalMasterKey,
   registerIdentityTeamEndpoints,
   type IdentityTeamService,
 } from '@rakko/service-identity-team';
 import {
   ModelGatewayRepository,
+  calculateCostMicros,
   createModelGatewayService,
   createOpenAiHttpExecutor,
   createOpenAiHttpStreamExecutor,
+  decodeSseChunk,
   registerModelGatewayEndpoints,
+  type CanonicalUsage,
   type ModelGatewayService,
   type ProviderRouteSpec,
   type SemanticModelGroup,
@@ -161,10 +166,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const identityTeam = createIdentityTeamService({ repository: identityRepo, eventBus });
   registerIdentityTeamEndpoints(registry, identityTeam);
 
+  const masterKey = opts.dataDir ? loadOrCreateLocalMasterKey(opts.dataDir) : crypto.randomBytes(32);
+  const secretCipher = new SecretCipher(masterKey, 1);
+
   const modelGatewayRepo = new ModelGatewayRepository(db.db);
   const modelGateway = createModelGatewayService({
     repository: modelGatewayRepo,
     eventBus,
+    secretCipher,
     ...(opts.modelRoutes ? { routes: opts.modelRoutes } : {}),
     upstreamExecutor: opts.upstreamExecutor ?? createOpenAiHttpExecutor(),
     upstreamStreamExecutor: opts.upstreamStreamExecutor ?? createOpenAiHttpStreamExecutor(),
@@ -236,10 +245,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     acp: createAcpAdapter(),
   };
 
+  let activeBaseUrl = '';
+
   const sessionRuntimeRepo = new SessionRuntimeRepository(db.db);
   const sessionRuntime = createSessionRuntimeService({
     repository: sessionRuntimeRepo,
     adapters: sessionAdapters,
+    managedPiInstalled: fs.existsSync(bundledPiCli),
+    resolveRuntimeBindings: async (ctx, session) => {
+      const { sessionToken } = await modelGateway.issueSessionToken(ctx, {
+        sessionId: session.id,
+        allowedGroups: ['fast', 'standard', 'expert', 'vision-cua'],
+      });
+      return {
+        proxyAuth: { baseUrl: `${activeBaseUrl}/proxy/v1`, sessionToken },
+        policyEndpointUrl: `${activeBaseUrl}/policy/check`,
+      };
+    },
     eventBus,
     onLiveDelta: (sid, ev) => emitEphemeralSessionDelta(sid, ev),
     onPersistedEvent: (stored) => emitSessionEventToSubscribers(stored),
@@ -328,6 +350,174 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
+    // Transparent zero-key OpenAI-compatible streaming proxy for managed Pi & external harnesses (RT-03).
+    if (req.method === 'POST' && url.pathname === '/proxy/v1/chat/completions') {
+      void (async () => {
+        try {
+          const rawSessionToken =
+            typeof req.headers['x-rakko-session-token'] === 'string'
+              ? req.headers['x-rakko-session-token']
+              : req.headers.authorization?.startsWith('Bearer ')
+                ? req.headers.authorization.slice('Bearer '.length)
+                : '';
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const reqBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          const { token, route } = modelGateway.resolveRouteForProxy(
+            rawSessionToken,
+            typeof reqBody.model === 'string' ? reqBody.model : undefined,
+          );
+
+          const isStream = reqBody.stream === true;
+          const forwardBody: Record<string, unknown> = {
+            ...reqBody,
+            model: route.modelId,
+            ...(isStream ? { stream_options: { include_usage: true } } : {}),
+          };
+          const upstreamHeaders: Record<string, string> = {
+            'content-type': 'application/json',
+            ...(isStream ? { accept: 'text/event-stream' } : {}),
+            ...(route.apiKey ? { authorization: `Bearer ${route.apiKey}` } : {}),
+          };
+
+          const upstreamResp = await fetch(`${route.baseUrl!.replace(/\/$/, '')}/chat/completions`, {
+            method: 'POST',
+            headers: upstreamHeaders,
+            body: JSON.stringify(forwardBody),
+          });
+
+          if (!upstreamResp.ok || !upstreamResp.body) {
+            const errText = await upstreamResp.text().catch(() => '');
+            const safeErr = route.apiKey ? errText.split(route.apiKey).join('[REDACTED]') : errText;
+            res.writeHead(upstreamResp.status || 502, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: safeErr || `Upstream HTTP ${upstreamResp.status}` } }));
+            return;
+          }
+
+          let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+          if (isStream) {
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache',
+              connection: 'keep-alive',
+            });
+            const reader = upstreamResp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let sseBuf = '';
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              res.write(Buffer.from(value));
+              sseBuf += decoder.decode(value, { stream: true });
+              let nl: number;
+              while ((nl = sseBuf.indexOf('\n')) !== -1) {
+                const line = sseBuf.slice(0, nl).replace(/\r$/, '');
+                sseBuf = sseBuf.slice(nl + 1);
+                if (!line.startsWith('data:')) continue;
+                const payload = line.slice(5).trim();
+                if (!payload || payload === '[DONE]') continue;
+                try {
+                  const parsed = JSON.parse(payload) as Record<string, unknown>;
+                  for (const c of decodeSseChunk('openai-chat', parsed)) {
+                    if (c.kind === 'usage') usage = c.usage;
+                  }
+                } catch {
+                  // Ignore non-JSON SSE keepalives
+                }
+              }
+            }
+            res.end();
+          } else {
+            const rawRespText = await upstreamResp.text();
+            try {
+              const parsed = JSON.parse(rawRespText) as {
+                usage?: {
+                  prompt_tokens?: number;
+                  completion_tokens?: number;
+                  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+                };
+              };
+              if (parsed.usage) {
+                usage = {
+                  inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
+                  outputTokens: Number(parsed.usage.completion_tokens ?? 0),
+                  cacheReadTokens: Number(parsed.usage.prompt_tokens_details?.cached_tokens ?? 0),
+                  cacheWriteTokens: Number(parsed.usage.prompt_tokens_details?.cache_write_tokens ?? 0),
+                };
+              }
+            } catch {
+              // Pass through raw response
+            }
+            res.writeHead(upstreamResp.status, { 'content-type': 'application/json' });
+            res.end(rawRespText);
+          }
+
+          const costMicros = calculateCostMicros(route, usage);
+          await modelGateway.recordPassthroughUsage(
+            db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)),
+            {
+              sessionId: token.sessionId,
+              ...(token.rootRunId ? { rootRunId: token.rootRunId } : {}),
+              providerId: route.providerId,
+              modelId: route.modelId,
+              usage,
+              costMicros,
+            },
+          );
+        } catch (err) {
+          const rk = toRakkoError(err);
+          if (!res.headersSent) {
+            res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: rk.toPayload() }));
+          } else {
+            res.end();
+          }
+        }
+      })();
+      return;
+    }
+
+    // Blocking host tool permission gate for rakko-pi-bridge (RT-02 / RT-06).
+    if (req.method === 'POST' && url.pathname === '/policy/check') {
+      void (async () => {
+        try {
+          const rawSessionToken =
+            typeof req.headers['x-rakko-session-token'] === 'string' ? req.headers['x-rakko-session-token'] : '';
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            toolName: string;
+            input: unknown;
+          };
+          const ctx = db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent));
+          const evalRes = await sessionRuntime.evaluateAndRecordToolCall(ctx, {
+            sessionId: tokenRec.sessionId,
+            toolName: body.toolName,
+            toolInput: body.input,
+          });
+          if (evalRes.allow) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ allow: true }));
+            return;
+          }
+          if (evalRes.approval) {
+            const verdict = await sessionRuntime.waitForApprovalDecision(evalRes.approval.id);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(verdict));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ allow: false, reason: evalRes.reason ?? 'Denied by policy' }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ allow: false, reason: rk.message }));
+        }
+      })();
+      return;
+    }
+
     // All /api/* routes require local_access_token (SEC-01)
     if (url.pathname.startsWith('/api/')) {
       const token = extractRequestToken(req, url);
@@ -382,10 +572,15 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
 
   wss.on('connection', (ws) => {
     const subs = new Map<string, StreamChannel>();
+    const ptyUnsubs = new Map<string, () => void>();
+    const ptyClientToServer = new Map<string, string>();
     clientSubs.set(ws, subs);
 
     ws.on('close', () => {
       clientSubs.delete(ws);
+      for (const unsub of ptyUnsubs.values()) unsub();
+      ptyUnsubs.clear();
+      ptyClientToServer.clear();
     });
 
     ws.on('message', async (raw) => {
@@ -447,6 +642,60 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         return;
       }
 
+      if (frame.type === 'pty.open') {
+        try {
+          const info = workspaceNode.ptyManager.open({ cwd: frame.cwd });
+          const unsub = workspaceNode.ptyManager.subscribe(
+            info.ptyId,
+            (chunk) => {
+              sendFrame(ws, {
+                type: 'pty.data',
+                ptyId: frame.ptyId,
+                dataBase64: Buffer.from(chunk, 'utf8').toString('base64'),
+              });
+            },
+            (exitCode) => {
+              sendFrame(ws, { type: 'pty.exit', ptyId: frame.ptyId, exitCode });
+              ptyUnsubs.delete(frame.ptyId);
+              ptyClientToServer.delete(frame.ptyId);
+            },
+          );
+          ptyUnsubs.set(frame.ptyId, () => {
+            unsub();
+            void workspaceNode.ptyManager.close(info.ptyId);
+          });
+          ptyClientToServer.set(frame.ptyId, info.ptyId);
+        } catch (err) {
+          sendFrame(ws, {
+            type: 'pty.exit',
+            ptyId: frame.ptyId,
+            exitCode: 1,
+          });
+          logger.warn('PTY open failed', { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (frame.type === 'pty.data') {
+        const realId = ptyClientToServer.get(frame.ptyId);
+        if (realId) {
+          try {
+            workspaceNode.ptyManager.write(realId, Buffer.from(frame.dataBase64, 'base64').toString('utf8'));
+          } catch {
+            // PTY closed
+          }
+        }
+        return;
+      }
+
+      if (frame.type === 'pty.close') {
+        const unsub = ptyUnsubs.get(frame.ptyId);
+        unsub?.();
+        ptyUnsubs.delete(frame.ptyId);
+        ptyClientToServer.delete(frame.ptyId);
+        return;
+      }
+
       if (frame.type === 'rpc.req') {
         const traceId = createPrefixedId(ID_PREFIXES.sessionEvent);
         const dotIdx = frame.method.indexOf('.');
@@ -488,6 +737,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
 
   const { port } = server.address() as AddressInfo;
+  activeBaseUrl = `http://${host}:${port}`;
   logger.info('Solo daemon started', { host, port, dbPath });
 
   return {

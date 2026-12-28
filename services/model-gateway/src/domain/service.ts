@@ -50,11 +50,17 @@ export type UpstreamStreamExecutor = (
   onChunk: (chunk: CanonicalStreamChunk) => void,
 ) => Promise<{ status: number; errorMessage?: string }>;
 
+export interface SecretEncryptor {
+  encrypt(plaintext: string): string;
+  decrypt(envelope: string): string;
+}
+
 export interface ModelGatewayServiceDeps {
   repository: ModelGatewayRepository;
   routes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
   upstreamExecutor?: UpstreamExecutor;
   upstreamStreamExecutor?: UpstreamStreamExecutor;
+  secretCipher?: SecretEncryptor;
   eventBus?: EventBus;
 }
 
@@ -95,6 +101,26 @@ export interface ModelGatewayService {
     input: { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string },
   ): Promise<BudgetCounterRecord | null>;
   listRoutes(): Promise<Array<{ group: SemanticModelGroup; targets: Array<{ providerId: string; protocol: ModelProtocol; modelId: string }> }>>;
+  saveProviderConfig(
+    ctx: RequestContext,
+    input: {
+      providerId?: string;
+      protocol?: ModelProtocol;
+      baseUrl: string;
+      apiKey: string;
+      modelId: string;
+      inputMicrosPer1k?: number;
+      outputMicrosPer1k?: number;
+      cacheReadMicrosPer1k?: number;
+    },
+  ): Promise<{ providerId: string; protocol: ModelProtocol; baseUrl: string; modelId: string; hasApiKey: boolean }>;
+  getActiveProviderSummary(
+    ctx: RequestContext,
+  ): Promise<{ providerId: string; protocol: ModelProtocol; baseUrl: string; modelId: string; hasApiKey: boolean } | null>;
+  resolveRouteForProxy(
+    rawSessionToken: string,
+    requestedGroupOrModel?: string,
+  ): { token: SessionTokenRecord; route: ProviderRouteSpec };
   complete(
     ctx: RequestContext,
     input: CompleteInput,
@@ -320,8 +346,41 @@ export function createOpenAiHttpStreamExecutor(timeoutMs = 120_000): UpstreamStr
 }
 
 export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelGatewayService {
-  const { repository, eventBus } = deps;
-  const routes = deps.routes ?? DEFAULT_ROUTES;
+  const { repository, eventBus, secretCipher } = deps;
+  const routes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+    fast: [...(deps.routes?.fast ?? DEFAULT_ROUTES.fast)],
+    standard: [...(deps.routes?.standard ?? DEFAULT_ROUTES.standard)],
+    expert: [...(deps.routes?.expert ?? DEFAULT_ROUTES.expert)],
+    'vision-cua': [...(deps.routes?.['vision-cua'] ?? DEFAULT_ROUTES['vision-cua'])],
+  };
+
+  // Hydrate any persisted DPAPI/AES-256-GCM encrypted provider config on startup.
+  const applyRouteToAllGroups = (route: ProviderRouteSpec) => {
+    routes.fast = [route];
+    routes.standard = [route];
+    routes.expert = [route];
+    routes['vision-cua'] = [route];
+  };
+
+  const persistedProviders = repository.listProviderConfigs();
+  if (persistedProviders.length > 0 && secretCipher) {
+    const p = persistedProviders[0]!;
+    try {
+      const apiKey = p.encryptedApiKey ? secretCipher.decrypt(p.encryptedApiKey) : undefined;
+      applyRouteToAllGroups({
+        providerId: p.providerId,
+        protocol: p.protocol,
+        baseUrl: p.baseUrl,
+        modelId: p.modelId,
+        ...(apiKey ? { apiKey } : {}),
+        inputMicrosPer1k: p.inputMicrosPer1k,
+        outputMicrosPer1k: p.outputMicrosPer1k,
+        cacheReadMicrosPer1k: p.cacheReadMicrosPer1k,
+      });
+    } catch {
+      // Ignore undecryptable legacy record; fallback to env/defaults
+    }
+  }
   const executor: UpstreamExecutor =
     deps.upstreamExecutor ??
     (async () => ({
@@ -415,6 +474,71 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
         // Never expose apiKey!
         targets: routes[group].map(({ providerId, protocol, modelId }) => ({ providerId, protocol, modelId })),
       }));
+    },
+
+    async saveProviderConfig(ctx, input) {
+      if (!secretCipher) {
+        throw new RakkoError('INTERNAL_ERROR', 'Secret cipher is not configured for provider persistence', {
+          traceId: ctx.traceId,
+        });
+      }
+      const providerId = input.providerId?.trim() || 'custom-openai';
+      const protocol: ModelProtocol = input.protocol ?? 'openai-chat';
+      const baseUrl = input.baseUrl.trim();
+      const modelId = input.modelId.trim();
+      if (!baseUrl || !modelId) {
+        throw new RakkoError('INVALID_PARAMS', 'baseUrl and modelId are required', { traceId: ctx.traceId });
+      }
+      const pricing = resolveModelPricing(modelId, {
+        ...(input.inputMicrosPer1k !== undefined ? { inputMicrosPer1k: input.inputMicrosPer1k } : {}),
+        ...(input.outputMicrosPer1k !== undefined ? { outputMicrosPer1k: input.outputMicrosPer1k } : {}),
+        ...(input.cacheReadMicrosPer1k !== undefined ? { cacheReadMicrosPer1k: input.cacheReadMicrosPer1k } : {}),
+      });
+      const encryptedApiKey = input.apiKey ? secretCipher.encrypt(input.apiKey) : '';
+      repository.upsertProviderConfig({
+        workspaceId: ctx.workspaceId,
+        providerId,
+        protocol,
+        baseUrl,
+        modelId,
+        encryptedApiKey,
+        ...pricing,
+      });
+      applyRouteToAllGroups({
+        providerId,
+        protocol,
+        baseUrl,
+        modelId,
+        ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+        ...pricing,
+      });
+      return { providerId, protocol, baseUrl, modelId, hasApiKey: Boolean(input.apiKey) };
+    },
+
+    async getActiveProviderSummary() {
+      const primary = routes.standard[0] ?? routes.fast[0];
+      if (!primary) return null;
+      return {
+        providerId: primary.providerId,
+        protocol: primary.protocol,
+        baseUrl: primary.baseUrl ?? '',
+        modelId: primary.modelId,
+        hasApiKey: Boolean(primary.apiKey),
+      };
+    },
+
+    resolveRouteForProxy(rawSessionToken, requestedGroupOrModel) {
+      const groupCandidate = (
+        ['fast', 'standard', 'expert', 'vision-cua'].includes(requestedGroupOrModel ?? '')
+          ? requestedGroupOrModel
+          : 'standard'
+      ) as SemanticModelGroup;
+      const token = validateSessionToken(rawSessionToken, groupCandidate);
+      const route = routes[groupCandidate]?.[0] ?? routes.standard[0] ?? routes.fast[0];
+      if (!route || !route.baseUrl) {
+        throw new RakkoError('NODE_OFFLINE', `No active upstream provider configured for "${groupCandidate}"`);
+      }
+      return { token, route };
     },
 
     async complete(ctx, input) {
@@ -640,6 +764,22 @@ export function registerModelGatewayEndpoints(registry: ServiceRegistry, service
     service.getBudgetStatus(ctx, i as { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string }),
   );
   registry.register('model-gateway', 'listRoutes', () => service.listRoutes());
+  registry.register('model-gateway', 'saveProviderConfig', (ctx, i) =>
+    service.saveProviderConfig(
+      ctx,
+      i as {
+        providerId?: string;
+        protocol?: ModelProtocol;
+        baseUrl: string;
+        apiKey: string;
+        modelId: string;
+        inputMicrosPer1k?: number;
+        outputMicrosPer1k?: number;
+        cacheReadMicrosPer1k?: number;
+      },
+    ),
+  );
+  registry.register('model-gateway', 'getActiveProviderSummary', (ctx) => service.getActiveProviderSummary(ctx));
   registry.register('model-gateway', 'complete', (ctx, i) => service.complete(ctx, i as CompleteInput));
   registry.register('model-gateway', 'recordPassthroughUsage', (ctx, i) =>
     service.recordPassthroughUsage(
