@@ -134,6 +134,15 @@ importers:
         specifier: workspace:*
         version: link:../../packages/service-kit
 
+  services/workspace-node:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+
 packages:
 
   '@babel/code-frame@7.29.20':
