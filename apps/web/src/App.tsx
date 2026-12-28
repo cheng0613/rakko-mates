@@ -46,18 +46,12 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  useEffect(() => {
-    return () => {
-      clientRef.current?.close();
-    };
-  }, []);
-
-  const handleConnect = () => {
+  const connectWith = (url: string, token: string) => {
     clientRef.current?.close();
-    if (!wsToken.trim()) return;
+    if (!token.trim()) return;
     const client = new RakkoWsClient({
-      url: wsUrl,
-      token: wsToken.trim(),
+      url,
+      token: token.trim(),
       onStateChange: setWsState,
     });
     clientRef.current = client;
@@ -65,6 +59,25 @@ export function App() {
       setEvents((prev) => [...prev, ev]);
     });
     client.connect().catch(() => {});
+  };
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const urlToken = params.get('token');
+    if (urlToken) {
+      setWsToken(urlToken);
+      connectWith('ws://127.0.0.1:3741/ws', urlToken);
+      params.delete('token');
+      const nextSearch = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+    }
+    return () => {
+      clientRef.current?.close();
+    };
+  }, []);
+
+  const handleConnect = () => {
+    connectWith(wsUrl, wsToken);
   };
 
   const handleSend = async () => {
