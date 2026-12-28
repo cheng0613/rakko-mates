@@ -7,6 +7,7 @@
     { "path": "./packages/design-system" },
     { "path": "./packages/ui-host-sdk" },
     { "path": "./services/identity-team" },
+    { "path": "./services/model-gateway" },
     { "path": "./services/session-runtime" },
     { "path": "./apps/solo-daemon" }
   ]
