@@ -9,6 +9,8 @@
     { "path": "../../packages/contracts" },
     { "path": "../../packages/service-kit" },
     { "path": "../../packages/ui-host-sdk" },
+    { "path": "../../services/identity-team" },
+    { "path": "../../services/model-gateway" },
     { "path": "../../services/session-runtime" }
   ]
 }

@@ -47,7 +47,32 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       };
       expect(health).toMatchObject({ ok: true, db: 'sqlite-wal', fts5: true, tenant: tenant1 });
 
-      // Cross-site Origin must be rejected (SEC-01)
+      // Cross-site Origin must be rejected on both HTTP & WS (SEC-01)
+      const evilOriginHttp = await fetch(`${daemon1.baseUrl}/healthz`, {
+        headers: { origin: 'https://evil.example' },
+      });
+      expect(evilOriginHttp.status).toBe(403);
+
+      // DNS Rebinding Host header must be rejected (SEC-01)
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        import('node:http').then(({ default: http }) => {
+          const req = http.request(
+            { host: '127.0.0.1', port: daemon1.port, path: '/healthz', headers: { Host: 'evil.com' } },
+            (res) => resolve(res.statusCode ?? 0),
+          );
+          req.on('error', reject);
+          req.end();
+        });
+      });
+      expect(rebindStatus).toBe(403);
+
+      // /api/* requires local_access_token (SEC-01)
+      expect((await fetch(`${daemon1.baseUrl}/api/context`)).status).toBe(401);
+      const authedApi = await fetch(`${daemon1.baseUrl}/api/context`, {
+        headers: { authorization: `Bearer ${daemon1.localAccessToken}` },
+      });
+      expect(authedApi.status).toBe(200);
+
       await expect(
         openWs(`${daemon1.wsUrl}?token=${daemon1.localAccessToken}`, { origin: 'https://evil.example' }),
       ).rejects.toThrow(/403/);
@@ -87,6 +112,11 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       ws1.send(JSON.stringify({ type: 'rpc.req', id: 'r1', method: 'identity-team.resolveContext' }));
       const [rpcRes] = await rpcPromise;
       expect(rpcRes).toMatchObject({ type: 'rpc.res', id: 'r1', ok: true });
+
+      const routesPromise = collectFrames(ws1, 1);
+      ws1.send(JSON.stringify({ type: 'rpc.req', id: 'r2', method: 'model-gateway.listRoutes' }));
+      const [routesRes] = await routesPromise;
+      expect(routesRes).toMatchObject({ type: 'rpc.res', id: 'r2', ok: true });
 
       // Subscribe and receive initial 3 live events
       ws1.send(

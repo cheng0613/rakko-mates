@@ -10,7 +10,9 @@
   },
   "dependencies": {
     "@rakko/contracts": "workspace:*",
+    "@rakko/service-identity-team": "workspace:*",
     "@rakko/service-kit": "workspace:*",
+    "@rakko/service-model-gateway": "workspace:*",
     "@rakko/service-session-runtime": "workspace:*",
     "ws": "^8.23.4"
   },

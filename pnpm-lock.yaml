@@ -23,9 +23,15 @@ importers:
       '@rakko/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@rakko/service-identity-team':
+        specifier: workspace:*
+        version: link:../../services/identity-team
       '@rakko/service-kit':
         specifier: workspace:*
         version: link:../../packages/service-kit
+      '@rakko/service-model-gateway':
+        specifier: workspace:*
+        version: link:../../services/model-gateway
       '@rakko/service-session-runtime':
         specifier: workspace:*
         version: link:../../services/session-runtime
@@ -100,6 +106,24 @@ importers:
       '@rakko/contracts':
         specifier: workspace:*
         version: link:../contracts
+
+  services/identity-team:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+
+  services/model-gateway:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
 
   services/session-runtime:
     dependencies:
