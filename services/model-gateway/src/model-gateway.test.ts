@@ -1,9 +1,12 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { ID_PREFIXES, createPrefixedId, type RequestContext } from '@rakko/contracts';
 import { HttpRpcTransport } from '@rakko/service-kit';
 import {
   ModelGatewayRepository,
   createModelGatewayService,
+  createOpenAiHttpExecutor,
   decodeSseChunk,
   encodeClientResponse,
   encodeUpstreamRequest,
@@ -274,6 +277,52 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       expect(routes.map((r) => r.group)).toEqual(['fast', 'standard', 'expert', 'vision-cua']);
     } finally {
       await handle.close();
+    }
+  });
+
+  it('calls an OpenAI-compatible HTTP upstream via createOpenAiHttpExecutor without leaking API keys', async () => {
+    let seenAuth = '';
+    const mockUpstream = http.createServer((req, res) => {
+      seenAuth = req.headers.authorization ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_mock_1',
+          model: 'mock-model',
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 4 } },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve));
+    const { port } = mockUpstream.address() as AddressInfo;
+
+    const repo = new ModelGatewayRepository(':memory:');
+    try {
+      const route: ProviderRouteSpec = {
+        providerId: 'mock-http',
+        protocol: 'openai-chat',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-local-mock-key',
+        modelId: 'mock-model',
+        inputMicrosPer1k: 1000,
+        outputMicrosPer1k: 2000,
+      };
+      const svc = createModelGatewayService({
+        repository: repo,
+        routes: { fast: [route], standard: [route], expert: [route], 'vision-cua': [route] },
+        upstreamExecutor: createOpenAiHttpExecutor(),
+      });
+      const res = await svc.complete(makeCtx(), {
+        modelGroup: 'fast',
+        request: { model: 'mock-model', messages: [{ role: 'user', content: 'ping' }] },
+      });
+      expect(seenAuth).toBe('Bearer sk-local-mock-key');
+      expect(res.response.text).toBe('OK');
+      expect(res.response.usage.cacheReadTokens).toBe(4);
+    } finally {
+      repo.close();
+      await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
     }
   });
 });

@@ -115,8 +115,38 @@ export function App() {
       await clientRef.current.rpc('session-runtime.appendEvent', {
         sessionId: 'ses_m0_demo',
         topic: 'session.event.appended',
-        data: { text, modelGroup, orcaEnabled },
+        data: { role: 'user', text, modelGroup, orcaEnabled },
       });
+      try {
+        const res = await clientRef.current.rpc<{
+          response: { text: string; model: string };
+          costMicros: number;
+        }>('model-gateway.complete', {
+          modelGroup,
+          sessionId: 'ses_m0_demo',
+          request: { model: modelGroup, messages: [{ role: 'user', content: text }] },
+        });
+        await clientRef.current.rpc('session-runtime.appendEvent', {
+          sessionId: 'ses_m0_demo',
+          topic: 'session.event.appended',
+          data: {
+            role: 'assistant',
+            model: res.response.model,
+            text: res.response.text,
+            costUsd: microsToUsd(res.costMicros),
+          },
+        });
+        const updatedLedger = await clientRef.current.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', {
+          limit: 20,
+        });
+        setLedger(updatedLedger);
+      } catch (err) {
+        await clientRef.current.rpc('session-runtime.appendEvent', {
+          sessionId: 'ses_m0_demo',
+          topic: 'session.event.appended',
+          data: { role: 'system', error: err instanceof Error ? err.message : String(err) },
+        });
+      }
     } else {
       setEvents((prev) => [
         ...prev,

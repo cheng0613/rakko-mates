@@ -15,11 +15,12 @@ import {
   type SessionTokenRecord,
   type UsageLedgerEntry,
 } from '../db/repository.js';
-import type {
-  CanonicalLlmRequest,
-  CanonicalLlmResponse,
-  CanonicalUsage,
-  ModelProtocol,
+import {
+  encodeUpstreamRequest,
+  type CanonicalLlmRequest,
+  type CanonicalLlmResponse,
+  type CanonicalUsage,
+  type ModelProtocol,
 } from '../protocol-bridge.js';
 
 export type SemanticModelGroup = 'fast' | 'standard' | 'expert' | 'vision-cua';
@@ -125,6 +126,80 @@ const DEFAULT_ROUTES: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
   expert: [{ providerId: 'default-local', protocol: 'anthropic-messages', modelId: 'claude-opus', inputMicrosPer1k: 15000, outputMicrosPer1k: 75000 }],
   'vision-cua': [{ providerId: 'default-local', protocol: 'gemini-native', modelId: 'gemini-2.5-pro', inputMicrosPer1k: 1250, outputMicrosPer1k: 5000 }],
 };
+
+export function createOpenAiHttpExecutor(timeoutMs = 60_000): UpstreamExecutor {
+  return async (route, req) => {
+    if (!route.baseUrl) {
+      return { status: 503, errorMessage: `Provider "${route.providerId}" has no baseUrl configured` };
+    }
+    const url = `${route.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const body = encodeUpstreamRequest('openai-chat', { ...req, model: route.modelId, stream: false });
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (route.apiKey) headers.authorization = `Bearer ${route.apiKey}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        return { status: resp.status, errorMessage: text || `Upstream HTTP ${resp.status}` };
+      }
+      const json = (await resp.json()) as {
+        id?: string;
+        model?: string;
+        choices?: Array<{
+          finish_reason?: string;
+          message?: {
+            content?: string | null;
+            reasoning_content?: string | null;
+            tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+          };
+        }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+        };
+      };
+      const choice = json.choices?.[0];
+      const msg = choice?.message;
+      const finish = choice?.finish_reason;
+      const toolCalls = (msg?.tool_calls ?? []).map((tc, i) => ({
+        id: tc.id ?? `call_${i}`,
+        name: tc.function?.name ?? '',
+        argumentsJson: tc.function?.arguments ?? '{}',
+      }));
+      const usage: CanonicalUsage = {
+        inputTokens: Number(json.usage?.prompt_tokens ?? 0),
+        outputTokens: Number(json.usage?.completion_tokens ?? 0),
+        cacheReadTokens: Number(json.usage?.prompt_tokens_details?.cached_tokens ?? 0),
+        cacheWriteTokens: Number(json.usage?.prompt_tokens_details?.cache_write_tokens ?? 0),
+      };
+      return {
+        status: resp.status,
+        response: {
+          id: json.id ?? createPrefixedId(ID_PREFIXES.sessionEvent),
+          model: json.model ?? route.modelId,
+          text: msg?.content ?? '',
+          ...(msg?.reasoning_content ? { thinking: msg.reasoning_content } : {}),
+          toolCalls,
+          usage,
+          stopReason: finish === 'tool_calls' ? 'tool_calls' : finish === 'length' ? 'max_tokens' : 'stop',
+        },
+      };
+    } catch (err) {
+      return { status: 503, errorMessage: err instanceof Error ? err.message : 'Upstream fetch failed' };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
 
 export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelGatewayService {
   const { repository, eventBus } = deps;

@@ -30,8 +30,12 @@ import {
 import {
   ModelGatewayRepository,
   createModelGatewayService,
+  createOpenAiHttpExecutor,
   registerModelGatewayEndpoints,
   type ModelGatewayService,
+  type ProviderRouteSpec,
+  type SemanticModelGroup,
+  type UpstreamExecutor,
 } from '@rakko/service-model-gateway';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
 
@@ -42,6 +46,8 @@ export interface SoloDaemonOptions {
   localAccessToken?: string;
   allowedOrigins?: string[];
   logger?: StructuredLogger;
+  modelRoutes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
+  upstreamExecutor?: UpstreamExecutor;
 }
 
 export interface SoloDaemonHandle {
@@ -131,7 +137,12 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   registerIdentityTeamEndpoints(registry, identityTeam);
 
   const modelGatewayRepo = new ModelGatewayRepository(db.db);
-  const modelGateway = createModelGatewayService({ repository: modelGatewayRepo, eventBus });
+  const modelGateway = createModelGatewayService({
+    repository: modelGatewayRepo,
+    eventBus,
+    ...(opts.modelRoutes ? { routes: opts.modelRoutes } : {}),
+    upstreamExecutor: opts.upstreamExecutor ?? createOpenAiHttpExecutor(),
+  });
   registerModelGatewayEndpoints(registry, modelGateway);
 
   const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
