@@ -6,6 +6,7 @@
     { "path": "./packages/state-machines" },
     { "path": "./packages/design-system" },
     { "path": "./packages/ui-host-sdk" },
+    { "path": "./services/identity-team" },
     { "path": "./services/session-runtime" },
     { "path": "./apps/solo-daemon" }
   ]
