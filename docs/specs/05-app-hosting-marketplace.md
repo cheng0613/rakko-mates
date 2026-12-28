@@ -114,6 +114,16 @@ flowchart TD
   7. `mcpTools` 新增未批准的 MCP 工具；
   8. `networkDomains` 新增未批准的外网出站域名。
 
+### 3.3 用户托管空间（App Space）与 GitHub / GitLab 自动建仓及实时推送
+
+为打通「平台统一控版本与沙箱运行」与「企业源码沉淀」，系统为当前用户 / 工作区分配专属托管空间（**App Space**），并支持绑定 **GitHub（github.com / Enterprise）**、**GitLab.com** 及**自建私有 GitLab**：
+
+- **独立 Space 分配（`app_spaces`）**：每个用户 / 工作区拥有独立 `spaceSlug`、默认仓库可见性（默认 `private`）与绑定的 Git Provider 连接（PAT Token 经 `DPAPI + AES-256-GCM` 静态加密存储，严禁明文落盘或出现在 `.git/config` URL 中）。
+- **每应用独立建仓（`<namespace>/<app-slug>`）**：用户在 Space 内创建页面应用或 AI 应用时，平台自动调用 GitHub / GitLab REST API 创建独立仓库，初始化 `rakko.app.json` 与模板源码并绑定至 `app_git_bindings`。
+- **双轨实时同步（Draft 自动防抖推送 + Release 不可变 Tag）**：
+  1. **开发态实时推送**：开启 `autoSync` 后，平台监听应用工作目录文件变更（防抖 3 秒，跳过 `.git`/`node_modules`），自动 `commit + push` 至远端 **`draft`** 分支，并同步刷新平台 `draft` 预览快照；
+  2. **发版态 Tag 绑定**：发布或晋升至 **`stable`** 时，自动合并推送至默认分支（`main`）并打不可变 Git Tag **`v<version>`**，同时将 `git_commit_sha` 写入 `app_releases` 实现源码 Commit ↔ 不可变 `.rakko` 包的精确双向追溯（仍强制遵守 8 维权限 Diff 复审红线，绝不静默提权）。
+
 ---
 
 ## 4. 零信任沙箱运行架构（彻底防 XSS 窃取主站凭据）
@@ -263,8 +273,9 @@ const res = await rakko.mcp.call('docs.parse_pdf', { fileId: uploaded.fileId });
 
 ## 7. 关键持久化表结构（Drizzle 双引擎兼容）
 
-- **`hosted_apps`**：`id`, `org_id`, `workspace_id`, `slug`, `name`, `description`, `visibility`, `channel_pointers_json ({ draft, beta, stable })`, `status ('active' | 'unlisted' | 'suspended')`, `owner_user_id`, `created_at`, `updated_at`。
-- **`hosted_app_releases`**：`id`, `app_id`, `version`（联合唯一 `(app_id, version)`）, `package_sha256`, `manifest_json`, `capabilities_json`, `changelog`, `approval_status ('draft' | 'pending_review' | 'approved' | 'rejected')`, `approved_by`, `artifact_uri`, `size_bytes`, `created_by`, `created_at`。
+- **`hosted_apps`**（服务表前缀 `app_apps`）：`id`, `org_id`, `workspace_id`, `slug`, `name`, `description`, `visibility`, `channel_pointers_json ({ draft, beta, stable })`, `status ('active' | 'unlisted' | 'suspended')`, `owner_user_id`, `created_at`, `updated_at`。
+- **`hosted_app_releases`**（服务表前缀 `app_releases`）：`id`, `app_id`, `version`（联合唯一 `(app_id, version)`）, `package_sha256`, `git_commit_sha?`, `manifest_json`, `capabilities_json`, `changelog`, `approval_status ('draft' | 'pending_review' | 'approved' | 'rejected')`, `approved_by`, `artifact_uri`, `size_bytes`, `created_by`, `created_at`。
+- **`app_spaces` / `app_git_providers` / `app_git_bindings`**（托管空间与 GitHub/GitLab 实时同步表）：空间归属与默认可见性、加密 Git Provider 连接（GitHub / GitLab / 自建 GitLab）、应用与远端仓库 `<namespace>/<app-slug>` 绑定及实时推送状态（`draft_branch`, `default_branch`, `auto_sync`, `sync_status`, `last_commit_sha`, `last_sync_at_ms`）。
 - **`hosted_app_installs`**：`id`, `workspace_id`, `user_id`, `app_id`, `installed_version`, `channel_follow`, `approved_capabilities_json`, `pinned_to_sidebar`, `installed_at`, `updated_at`。
 - **`hosted_app_share_links`**（服务表前缀 `app_share_links`）：`id`, `app_id`, `token_hash`, `target_kind ('version' | 'channel')`, `target_value`, `access_policy ('public' | 'workspace_members' | 'passcode')`, `passcode_hash`, `expires_at`, `quota_micros`（微美元 BIGINT）, `spent_micros`（微美元 BIGINT）, `rate_limit_rpm`, `allow_visitor_byok`, `revoked_at`, `created_by`, `created_at`。
 - **`hosted_app_kv`**：`app_id`, `scope_key (org/ws/user)`, `k`, `v_json`, `size_bytes`, `updated_at`（联合主键 `(app_id, scope_key, k)`）。
@@ -288,3 +299,4 @@ const res = await rakko.mcp.call('docs.parse_pdf', { fileId: uploaded.fileId });
 | **APP-08** | `appBridgeCapabilityGate.test.ts` | 未批准的 Workflow/MCP/AI 档位调用返回 `FORBIDDEN`；应用下架后活跃 `app_capability_token` 立即失效 |
 | **APP-09** | `appShareLinkQuotaAndByok.test.ts` | 分享链接触及 `quota_usd` 自动暂停 AI 但静态页面仍可访问；访客 BYOK Key 透传后在 DB 与日志零残留 |
 | **APP-10** | `appShareLinkAccessPolicy.test.ts` | `passcode` 校验与防爆破限流生效；`workspace_members` 未登录拒绝；`expires_at` 到期即失效 |
+| **APP-11** | `appSpaceGitSync.test.ts` | Space 分配与 GitHub/GitLab 凭据静态加密（库中零明文 Token）；每应用独立建仓；文件变更防抖自动推送至远端 `draft` 分支，晋升 `stable` 自动推送 `main` 并打 `v<version>` Tag 与 `git_commit_sha` 绑定 |

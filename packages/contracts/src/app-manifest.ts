@@ -125,6 +125,7 @@ export interface HostedAppReleaseSummary {
   appId: string;
   version: string;
   packageSha256: string;
+  gitCommitSha?: string;
   manifest: RakkoAppManifest;
   capabilities: AppCapabilities;
   changelog?: string;
@@ -204,3 +205,69 @@ export const APP_BRIDGE_EVENTS = {
   rpcRequest: 'rakko:rpc_req',
   rpcResponse: 'rakko:rpc_res',
 } as const;
+
+export const GitProviderKindSchema = z.enum(['github', 'gitlab']);
+export type GitProviderKind = z.infer<typeof GitProviderKindSchema>;
+
+export const GitRepoVisibilitySchema = z.enum(['private', 'internal', 'public']);
+export type GitRepoVisibility = z.infer<typeof GitRepoVisibilitySchema>;
+
+export const AppTemplateKindSchema = z.enum(['web-page', 'ai-app']);
+export type AppTemplateKind = z.infer<typeof AppTemplateKindSchema>;
+
+export interface AppGitProviderSummary {
+  id: string;
+  workspaceId: string;
+  kind: GitProviderKind;
+  name: string;
+  /** e.g. https://api.github.com or https://gitlab.com or https://gitlab.company.internal */
+  apiBaseUrl: string;
+  /** Web origin for clone/browse links (e.g. https://github.com or https://gitlab.company.internal) */
+  webBaseUrl: string;
+  /** Target GitHub org/user or GitLab group/user namespace */
+  defaultNamespace: string;
+  defaultVisibility: GitRepoVisibility;
+  hasToken: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface AppSpaceSummary {
+  id: string;
+  orgId: string;
+  workspaceId: string;
+  ownerUserId: string;
+  slug: string;
+  name: string;
+  description?: string;
+  gitProviderId?: string;
+  gitNamespace?: string;
+  defaultRepoVisibility: GitRepoVisibility;
+  autoSyncDefault: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type AppGitSyncStatus = 'idle' | 'syncing' | 'synced' | 'error';
+
+export interface AppGitBindingSummary {
+  id: string;
+  appId: string;
+  spaceId: string;
+  providerId?: string;
+  providerKind?: GitProviderKind;
+  repoFullName: string;
+  repoWebUrl: string;
+  repoCloneUrl: string;
+  localDir: string;
+  draftBranch: string;
+  defaultBranch: string;
+  autoSync: boolean;
+  syncStatus: AppGitSyncStatus;
+  lastCommitSha?: string;
+  lastTag?: string;
+  lastSyncAtMs?: number;
+  lastError?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
