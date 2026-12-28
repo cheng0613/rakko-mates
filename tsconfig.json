@@ -11,6 +11,7 @@
     { "path": "./services/model-gateway" },
     { "path": "./services/workspace-node" },
     { "path": "./services/session-runtime" },
+    { "path": "./services/app-hosting" },
     { "path": "./apps/solo-daemon" }
   ]
 }

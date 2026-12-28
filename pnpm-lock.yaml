@@ -138,6 +138,18 @@ importers:
         specifier: ^19.1.0
         version: 19.3.4
 
+  services/app-hosting:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@rakko/state-machines':
+        specifier: workspace:*
+        version: link:../../packages/state-machines
+
   services/identity-team:
     dependencies:
       '@rakko/contracts':

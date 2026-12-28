@@ -68,3 +68,139 @@ export const RakkoAppManifestSchema = z.object({
   capabilities: AppCapabilitiesSchema.default({}),
 });
 export type RakkoAppManifest = z.infer<typeof RakkoAppManifestSchema>;
+
+export const AppChannelSchema = z.enum(['draft', 'beta', 'stable']);
+export type AppChannel = z.infer<typeof AppChannelSchema>;
+
+export const AppStatusSchema = z.enum(['active', 'unlisted', 'suspended']);
+export type AppStatus = z.infer<typeof AppStatusSchema>;
+
+export const AppVisibilitySchema = z.enum(['personal', 'workspace', 'org']);
+export type AppVisibility = z.infer<typeof AppVisibilitySchema>;
+
+export const AppApprovalStatusSchema = z.enum(['draft', 'pending_review', 'approved', 'rejected']);
+export type AppApprovalStatus = z.infer<typeof AppApprovalStatusSchema>;
+
+export const ShareAccessPolicySchema = z.enum(['public', 'workspace_members', 'passcode']);
+export type ShareAccessPolicy = z.infer<typeof ShareAccessPolicySchema>;
+
+/** Whitelist of static file extensions permitted inside a .rakko bundle (APP-01). */
+export const APP_ALLOWED_STATIC_MIMES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.woff2': 'font/woff2',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+};
+
+export interface AppChannelPointers {
+  draft?: string;
+  beta?: string;
+  stable?: string;
+}
+
+export interface HostedAppSummary {
+  id: string;
+  orgId: string;
+  workspaceId: string;
+  slug: string;
+  name: string;
+  description?: string;
+  visibility: AppVisibility;
+  channels: AppChannelPointers;
+  status: AppStatus;
+  ownerUserId: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface HostedAppReleaseSummary {
+  id: string;
+  appId: string;
+  version: string;
+  packageSha256: string;
+  manifest: RakkoAppManifest;
+  capabilities: AppCapabilities;
+  changelog?: string;
+  approvalStatus: AppApprovalStatus;
+  approvedBy?: string;
+  artifactUri: string;
+  sizeBytes: number;
+  createdBy: string;
+  createdAtMs: number;
+}
+
+export interface HostedAppInstallSummary {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  appId: string;
+  appSlug?: string;
+  appName?: string;
+  installedVersion: string;
+  channelFollow: AppChannel;
+  approvedCapabilities: AppCapabilities;
+  pinnedToSidebar: boolean;
+  installedAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface HostedAppShareLinkSummary {
+  id: string;
+  appId: string;
+  targetKind: 'version' | 'channel';
+  targetValue: string;
+  accessPolicy: ShareAccessPolicy;
+  expiresAtMs?: number;
+  quotaMicros: number;
+  spentMicros: number;
+  rateLimitRpm: number;
+  allowVisitorByok: boolean;
+  revokedAtMs?: number;
+  createdBy: string;
+  createdAtMs: number;
+}
+
+export interface AppPreflightReport {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  manifest?: RakkoAppManifest;
+  fileCount: number;
+  totalBytes: number;
+  escalations: Array<{ dimension: string; reason: string; added?: string[] }>;
+  requiresReapproval: boolean;
+}
+
+export interface AppCapabilityTokenPayload {
+  tokenId: string;
+  appId: string;
+  releaseId: string;
+  orgId: string;
+  workspaceId: string;
+  userId?: string;
+  shareLinkId?: string;
+  visitorRef?: string;
+  surface: AppSurface;
+  approvedCapabilities: AppCapabilities;
+  remainingQuotaMicros?: number;
+  allowVisitorByok?: boolean;
+  issuedAtMs: number;
+  expiresAtMs: number;
+}
+
+export const APP_BRIDGE_PROTOCOL_VERSION = '2026-01-26';
+export const APP_BRIDGE_EVENTS = {
+  hello: 'rakko:hello',
+  helloAck: 'rakko:hello_ack',
+  themeChanged: 'rakko:theme_changed',
+  resize: 'rakko:resize',
+  rpcRequest: 'rakko:rpc_req',
+  rpcResponse: 'rakko:rpc_res',
+} as const;
