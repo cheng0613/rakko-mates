@@ -6,9 +6,11 @@
   },
   "include": ["src/**/*.ts"],
   "references": [
+    { "path": "../../packages/app-sdk" },
     { "path": "../../packages/contracts" },
     { "path": "../../packages/service-kit" },
     { "path": "../../packages/ui-host-sdk" },
+    { "path": "../../services/app-hosting" },
     { "path": "../../services/identity-team" },
     { "path": "../../services/model-gateway" },
     { "path": "../../services/workspace-node" },

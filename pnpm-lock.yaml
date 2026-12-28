@@ -20,9 +20,15 @@ importers:
 
   apps/solo-daemon:
     dependencies:
+      '@rakko/app-sdk':
+        specifier: workspace:*
+        version: link:../../packages/app-sdk
       '@rakko/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@rakko/service-app-hosting':
+        specifier: workspace:*
+        version: link:../../services/app-hosting
       '@rakko/service-identity-team':
         specifier: workspace:*
         version: link:../../services/identity-team
@@ -57,6 +63,9 @@ importers:
       '@rakko/design-system':
         specifier: workspace:*
         version: link:../../packages/design-system
+      '@rakko/ui-app-hosting':
+        specifier: workspace:*
+        version: link:../../packages/ui-app-hosting
       '@rakko/ui-host-sdk':
         specifier: workspace:*
         version: link:../../packages/ui-host-sdk
@@ -89,6 +98,12 @@ importers:
         specifier: ^6.3.5
         version: 6.4.6(@types/node@22.20.8)
 
+  packages/app-sdk:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/contracts:
     dependencies:
       zod:
@@ -112,6 +127,25 @@ importers:
       fast-check:
         specifier: ^5.0.1
         version: 5.0.1
+
+  packages/ui-app-hosting:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@rakko/design-system':
+        specifier: workspace:*
+        version: link:../design-system
+      '@rakko/ui-host-sdk':
+        specifier: workspace:*
+        version: link:../ui-host-sdk
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+    devDependencies:
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.4
 
   packages/ui-host-sdk:
     dependencies:
@@ -137,6 +171,18 @@ importers:
       '@types/react':
         specifier: ^19.1.0
         version: 19.3.4
+
+  services/app-hosting:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@rakko/state-machines':
+        specifier: workspace:*
+        version: link:../../packages/state-machines
 
   services/identity-team:
     dependencies:

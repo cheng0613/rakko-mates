@@ -802,3 +802,109 @@
   flex-direction: column;
   gap: 6px;
 }
+
+/* Module 2: App Hosting Workbench & Sandboxed Micro-App Frame (100% Design Tokens) */
+.rk-app-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+
+.rk-app-grid-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 960px;
+  width: 100%;
+}
+
+.rk-card {
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rk-app-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rk-app-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  flex-wrap: wrap;
+}
+
+.rk-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rk-input,
+.rk-select {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.rk-input {
+  flex: 1;
+  min-width: 180px;
+}
+
+.rk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.rk-app-stage-wrap {
+  flex: 1;
+  min-height: 520px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.rk-app-card-wrap {
+  max-width: 720px;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.rk-app-iframe {
+  width: 100%;
+  height: 100%;
+  min-height: 220px;
+  border: 0;
+  display: block;
+}
