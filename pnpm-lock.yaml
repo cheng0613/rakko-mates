@@ -63,6 +63,9 @@ importers:
       '@rakko/design-system':
         specifier: workspace:*
         version: link:../../packages/design-system
+      '@rakko/ui-app-hosting':
+        specifier: workspace:*
+        version: link:../../packages/ui-app-hosting
       '@rakko/ui-host-sdk':
         specifier: workspace:*
         version: link:../../packages/ui-host-sdk
@@ -124,6 +127,25 @@ importers:
       fast-check:
         specifier: ^5.0.1
         version: 5.0.1
+
+  packages/ui-app-hosting:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@rakko/design-system':
+        specifier: workspace:*
+        version: link:../design-system
+      '@rakko/ui-host-sdk':
+        specifier: workspace:*
+        version: link:../ui-host-sdk
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+    devDependencies:
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.4
 
   packages/ui-host-sdk:
     dependencies:
