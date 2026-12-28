@@ -37,7 +37,7 @@
 - [x] **M0-03 · 实现 `packages/contracts`**：ULID 前缀 ID、`RequestContext`、21 个标准错误码、WS 帧 Schema、9+1 `ServicePort` 接口、18 个领域事件 Schema、Workflow DSL v1 与 `rakko.app.json` Schema（参考方案 11）
 - [x] **M0-04 · 实现 `packages/service-kit`**：双模 `ServiceTransport`（`InProcessTransport` 带开发态 Zod 边界检查 + `HttpRpcTransport` 带 `Idempotency-Key`）、`EventBus`（`InMemoryEventBus` + NATS 接口）、`Transactional Outbox` Relay、结构化日志与凭据脱敏器、OpenTelemetry Trace（**SVC-02 ~ SVC-04**）
 - [x] **M0-05 · 实现 `packages/state-machines` + 单元/属性测试**：Orca Worker 状态机与 Epoch Fencing、Task Board Kahn 环检测与自动解锁、双向队列原子操作、Workflow 图校验与嵌套/预算护栏、8 维插件权限增量 Diff（全部配 `fast-check` 单测）
-- [ ] **M0-06 · 搭建 `apps/solo-daemon` 最小可运行骨架**：Node 内置 `node:sqlite`（WAL + FTS5）初始化、默认本地租户上下文、WS 网关（`rpc.req/res` + `stream.subscribe(afterSeq)` 补发）、`ping/pong` 与 `/healthz`
+- [x] **M0-06 · 搭建 `apps/solo-daemon` 最小可运行骨架**：Node 内置 `node:sqlite`（WAL + FTS5）初始化、默认本地租户上下文、WS 网关（`rpc.req/res` + `stream.subscribe(afterSeq)` 补发）、`ping/pong` 与 `/healthz`
 - [ ] **M0-07 · UI 介入节点 1（后半段）—— `packages/design-system` + `packages/ui-host-sdk` + `apps/web` 最薄素颜连线壳**：落地 Cindy 风格双主题语义 Token 底座、`HostShellBridge / ModuleUiManifest` 契约与三区素颜壳，接通 WS 客户端（指数退避重连 + `afterSeq` 游标补发，**UX-01** 基础验收）
 
 ---

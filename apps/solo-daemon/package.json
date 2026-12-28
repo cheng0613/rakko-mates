@@ -8,6 +8,10 @@
   "dependencies": {
     "@rakko/contracts": "workspace:*",
     "@rakko/service-kit": "workspace:*",
-    "@rakko/service-session-runtime": "workspace:*"
+    "@rakko/service-session-runtime": "workspace:*",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
   }
 }
