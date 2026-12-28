@@ -129,6 +129,41 @@ export interface ModelGatewayService {
   ): Promise<UsageLedgerEntry[]>;
 }
 
+export interface ModelPricingSpec {
+  inputMicrosPer1k: number;
+  outputMicrosPer1k: number;
+  cacheReadMicrosPer1k: number;
+}
+
+const MODEL_PRICING_PATTERNS: Array<[RegExp, ModelPricingSpec]> = [
+  [/claude.*opus/i, { inputMicrosPer1k: 15_000, outputMicrosPer1k: 75_000, cacheReadMicrosPer1k: 1_500 }],
+  [/claude.*sonnet/i, { inputMicrosPer1k: 3_000, outputMicrosPer1k: 15_000, cacheReadMicrosPer1k: 300 }],
+  [/claude.*haiku/i, { inputMicrosPer1k: 800, outputMicrosPer1k: 4_000, cacheReadMicrosPer1k: 80 }],
+  [/gpt-4o-mini/i, { inputMicrosPer1k: 150, outputMicrosPer1k: 600, cacheReadMicrosPer1k: 75 }],
+  [/gpt-4o|gpt-5/i, { inputMicrosPer1k: 2_500, outputMicrosPer1k: 10_000, cacheReadMicrosPer1k: 1_250 }],
+  [/gemini.*flash/i, { inputMicrosPer1k: 150, outputMicrosPer1k: 600, cacheReadMicrosPer1k: 38 }],
+  [/gemini.*pro/i, { inputMicrosPer1k: 1_250, outputMicrosPer1k: 5_000, cacheReadMicrosPer1k: 312 }],
+  [/deepseek.*flash/i, { inputMicrosPer1k: 140, outputMicrosPer1k: 280, cacheReadMicrosPer1k: 14 }],
+  [/deepseek/i, { inputMicrosPer1k: 270, outputMicrosPer1k: 1_100, cacheReadMicrosPer1k: 70 }],
+];
+
+export function resolveModelPricing(
+  modelId: string,
+  overrides?: Partial<ModelPricingSpec>,
+): ModelPricingSpec {
+  const matched =
+    MODEL_PRICING_PATTERNS.find(([re]) => re.test(modelId))?.[1] ?? {
+      inputMicrosPer1k: 500,
+      outputMicrosPer1k: 1_500,
+      cacheReadMicrosPer1k: 50,
+    };
+  return {
+    inputMicrosPer1k: overrides?.inputMicrosPer1k ?? matched.inputMicrosPer1k,
+    outputMicrosPer1k: overrides?.outputMicrosPer1k ?? matched.outputMicrosPer1k,
+    cacheReadMicrosPer1k: overrides?.cacheReadMicrosPer1k ?? matched.cacheReadMicrosPer1k,
+  };
+}
+
 export function calculateCostMicros(route: ProviderRouteSpec, usage: CanonicalUsage): number {
   const uncachedInput = Math.max(0, usage.inputTokens - usage.cacheReadTokens);
   const cacheRate = route.cacheReadMicrosPer1k ?? Math.floor(route.inputMicrosPer1k / 10);

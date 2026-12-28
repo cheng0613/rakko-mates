@@ -32,6 +32,15 @@ describe('@rakko/service-identity-team (M1-01 · SEC-02 / SEC-04 / SVC-05)', () 
       const k1Again = loadOrCreateLocalMasterKey(tmpDir);
       expect(k1.equals(k1Again)).toBe(true);
 
+      if (process.platform === 'win32') {
+        const dpapiFile = path.join(tmpDir, 'master.key.dpapi');
+        expect(fs.existsSync(dpapiFile)).toBe(true);
+        const onDisk = fs.readFileSync(dpapiFile, 'utf8');
+        expect(onDisk.startsWith('dpapi:')).toBe(true);
+        expect(onDisk).not.toContain(k1.toString('hex'));
+        expect(onDisk).not.toContain(k1.toString('base64'));
+      }
+
       const cipherV1 = new SecretCipher(k1, 1);
       const c1 = cipherV1.encrypt('sk-live-secret-api-key');
       const c2 = cipherV1.encrypt('sk-live-secret-api-key');

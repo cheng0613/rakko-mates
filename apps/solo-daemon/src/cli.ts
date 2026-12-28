@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ProviderRouteSpec, SemanticModelGroup } from '@rakko/service-model-gateway';
+import { resolveModelPricing, type ProviderRouteSpec, type SemanticModelGroup } from '@rakko/service-model-gateway';
 import { createSoloDaemon } from './daemon.js';
 
 function loadLocalEnvFile(filePath: string): void {
@@ -18,6 +18,13 @@ function loadLocalEnvFile(filePath: string): void {
   }
 }
 
+function optionalIntEnv(name: string): number | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
 loadLocalEnvFile(path.join(process.cwd(), '.env.local'));
 
 const port = Number(process.env.RAKKO_PORT ?? 3741);
@@ -25,14 +32,24 @@ const dataDir = path.resolve(process.env.RAKKO_DATA_DIR ?? path.join(process.cwd
 
 let modelRoutes: Record<SemanticModelGroup, ProviderRouteSpec[]> | undefined;
 if (process.env.RAKKO_LLM_BASE_URL && process.env.RAKKO_LLM_MODEL) {
+  const pricing = resolveModelPricing(process.env.RAKKO_LLM_MODEL, {
+    ...(optionalIntEnv('RAKKO_LLM_INPUT_MICROS_PER_1K') !== undefined
+      ? { inputMicrosPer1k: optionalIntEnv('RAKKO_LLM_INPUT_MICROS_PER_1K')! }
+      : {}),
+    ...(optionalIntEnv('RAKKO_LLM_OUTPUT_MICROS_PER_1K') !== undefined
+      ? { outputMicrosPer1k: optionalIntEnv('RAKKO_LLM_OUTPUT_MICROS_PER_1K')! }
+      : {}),
+    ...(optionalIntEnv('RAKKO_LLM_CACHE_READ_MICROS_PER_1K') !== undefined
+      ? { cacheReadMicrosPer1k: optionalIntEnv('RAKKO_LLM_CACHE_READ_MICROS_PER_1K')! }
+      : {}),
+  });
   const route: ProviderRouteSpec = {
     providerId: 'local-openai',
     protocol: 'openai-chat',
     baseUrl: process.env.RAKKO_LLM_BASE_URL,
     modelId: process.env.RAKKO_LLM_MODEL,
     ...(process.env.RAKKO_LLM_API_KEY ? { apiKey: process.env.RAKKO_LLM_API_KEY } : {}),
-    inputMicrosPer1k: 200,
-    outputMicrosPer1k: 600,
+    ...pricing,
   };
   modelRoutes = {
     fast: [route],

@@ -11,6 +11,7 @@ import {
   decodeSseChunk,
   encodeClientResponse,
   encodeUpstreamRequest,
+  resolveModelPricing,
   type CanonicalLlmRequest,
   type CanonicalStreamChunk,
   type ProviderRouteSpec,
@@ -383,5 +384,12 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       repo.close();
       await new Promise<void>((resolve) => mockSse.close(() => resolve()));
     }
+  });
+
+  it('resolves model pricing from built-in catalog with optional micro-USD overrides', () => {
+    expect(resolveModelPricing('claude-sonnet-4')).toMatchObject({ inputMicrosPer1k: 3_000, outputMicrosPer1k: 15_000 });
+    expect(resolveModelPricing('custom-flash-model', { inputMicrosPer1k: 123 })).toMatchObject({
+      inputMicrosPer1k: 123,
+    });
   });
 });

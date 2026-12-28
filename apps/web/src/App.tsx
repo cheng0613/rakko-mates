@@ -42,6 +42,17 @@ const INITIAL_INBOX: AttentionInboxItem[] = [
   },
 ];
 
+const INITIAL_URL_TOKEN = (() => {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') ?? '';
+  if (token) {
+    params.delete('token');
+    const nextSearch = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+  }
+  return token;
+})();
+
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -54,7 +65,7 @@ export function App() {
   const [draft, setDraft] = useState('');
 
   const [wsUrl, setWsUrl] = useState('ws://127.0.0.1:3741/ws');
-  const [wsToken, setWsToken] = useState('');
+  const [wsToken, setWsToken] = useState(INITIAL_URL_TOKEN);
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
   const [events, setEvents] = useState<StreamEventMessage[]>([]);
   const [streamingText, setStreamingText] = useState('');
@@ -99,18 +110,14 @@ export function App() {
   };
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const urlToken = params.get('token');
-    if (urlToken) {
-      setWsToken(urlToken);
-      connectWith('ws://127.0.0.1:3741/ws', urlToken);
-      params.delete('token');
-      const nextSearch = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+    if (wsToken) {
+      connectWith(wsUrl, wsToken);
     }
     return () => {
       clientRef.current?.close();
     };
+    // Auto-connect once on initial mount when token was supplied via URL query.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleConnect = () => {
@@ -304,18 +311,31 @@ export function App() {
 
                 {(events.length > 0 || isStreaming) && (
                   <ul className="rk-stream-list">
-                    {events.map((ev, idx) => (
-                      <li key={`${ev.subscriptionId}-${ev.seq ?? idx}`} className="rk-stream-row">
-                        <span className="tabular-nums font-mono">#{ev.seq ?? '-'}</span>
-                        <span className="font-mono">{ev.topic}</span>
-                        <span>{JSON.stringify(ev.data)}</span>
-                      </li>
-                    ))}
+                    {events.map((ev, idx) => {
+                      const d = (ev.data ?? {}) as {
+                        role?: string;
+                        text?: string;
+                        error?: string;
+                        costMicros?: number;
+                      };
+                      return (
+                        <li key={`${ev.subscriptionId}-${ev.seq ?? idx}`} className="rk-stream-row">
+                          <span className="tabular-nums font-mono">#{ev.seq ?? '-'}</span>
+                          <span className="font-mono">{d.role ?? ev.topic}</span>
+                          <span className="rk-stream-body">
+                            {d.error ? `错误：${d.error}` : (d.text ?? JSON.stringify(ev.data))}
+                            {d.costMicros !== undefined
+                              ? `  ($${microsToUsd(d.costMicros).toFixed(6)})`
+                              : ''}
+                          </span>
+                        </li>
+                      );
+                    })}
                     {isStreaming && (
                       <li className="rk-stream-row">
                         <span className="tabular-nums font-mono">···</span>
-                        <span className="font-mono">session.delta</span>
-                        <span>{streamingText || '正在思考...'}</span>
+                        <span className="font-mono">assistant</span>
+                        <span className="rk-stream-body">{streamingText || '正在思考...'}</span>
                       </li>
                     )}
                   </ul>

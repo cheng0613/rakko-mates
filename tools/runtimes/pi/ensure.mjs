@@ -121,7 +121,6 @@ export async function ensurePiRuntime(options = {}) {
       },
     };
     fs.writeFileSync(path.join(stagingDir, 'package.json'), `${JSON.stringify(isolatedPkg, null, 2)}\n`, 'utf8');
-    // pnpm 12 reads allowBuilds & nodeLinker from pnpm-workspace.yaml.
     // Use nodeLinker: hoisted so the installed runtime directory has zero Windows NTFS junctions
     // and remains 100% relocatable across atomic rename and release packaging.
     fs.writeFileSync(
@@ -131,15 +130,21 @@ export async function ensurePiRuntime(options = {}) {
     );
 
     console.log(`[runtimes:pi] Installing isolated runtime into staging directory ...`);
+    const installEnv = {
+      ...process.env,
+      npm_config_manage_package_manager_versions: 'false',
+    };
     const proc =
       process.platform === 'win32'
         ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'pnpm install --prod --prefer-offline'], {
             cwd: stagingDir,
+            env: installEnv,
             stdio: 'pipe',
             encoding: 'utf8',
           })
         : spawnSync('pnpm', ['install', '--prod', '--prefer-offline'], {
             cwd: stagingDir,
+            env: installEnv,
             stdio: 'pipe',
             encoding: 'utf8',
           });
