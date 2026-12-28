@@ -17,6 +17,17 @@ export interface WorktreeRecord {
   createdAtMs: number;
 }
 
+export interface ProjectRecord {
+  id: string;
+  workspaceId: string;
+  name: string;
+  rootPath: string;
+  isGit: boolean;
+  defaultBranch?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
 /** Exclusive workspace-node SQLite repository (only touches wn_* tables). */
 export class WorkspaceNodeRepository {
   private readonly db: DatabaseSync;
@@ -50,6 +61,18 @@ export class WorkspaceNodeRepository {
         status TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
         UNIQUE(node_id, path)
+      );
+
+      CREATE TABLE IF NOT EXISTS wn_projects (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        is_git INTEGER NOT NULL DEFAULT 0,
+        default_branch TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, root_path)
       );
 
       CREATE TABLE IF NOT EXISTS wn_outbox_events (
@@ -115,6 +138,46 @@ export class WorkspaceNodeRepository {
 
   updateWorktreeStatus(id: string, status: WorktreeRecord['status']): void {
     this.db.prepare('UPDATE wn_worktrees SET status = ? WHERE id = ?').run(status, id);
+  }
+
+  upsertProject(input: Omit<ProjectRecord, 'id' | 'createdAtMs' | 'updatedAtMs'>): ProjectRecord {
+    const now = Date.now();
+    const id = createPrefixedId(ID_PREFIXES.workspace);
+    this.db
+      .prepare(
+        `INSERT INTO wn_projects(id, workspace_id, name, root_path, is_git, default_branch, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, root_path) DO UPDATE SET
+           name = excluded.name,
+           is_git = excluded.is_git,
+           default_branch = excluded.default_branch,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(id, input.workspaceId, input.name, input.rootPath, input.isGit ? 1 : 0, input.defaultBranch ?? null, now, now);
+    return this.listProjects(input.workspaceId).find((p) => p.rootPath === input.rootPath)!;
+  }
+
+  listProjects(workspaceId: string): ProjectRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM wn_projects WHERE workspace_id = ? ORDER BY updated_at_ms DESC')
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      name: String(r.name),
+      rootPath: String(r.root_path),
+      isGit: Number(r.is_git) === 1,
+      ...(r.default_branch ? { defaultBranch: String(r.default_branch) } : {}),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    }));
+  }
+
+  removeProject(workspaceId: string, projectId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM wn_projects WHERE workspace_id = ? AND id = ?')
+      .run(workspaceId, projectId);
+    return Number(res.changes) > 0;
   }
 
   private mapRow(row: Record<string, unknown>): WorktreeRecord {
