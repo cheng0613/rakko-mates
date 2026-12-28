@@ -176,15 +176,21 @@ export interface WorkflowOrchestratorPort {
 }
 
 export interface AppHostingPort {
+  validateManifest: PortMethod;
   packRelease: PortMethod;
+  forgePackDraft: PortMethod;
+  listApps: PortMethod;
   listReleases: PortMethod;
   promoteChannel: PortMethod;
   rollbackChannel: PortMethod;
   approveRelease: PortMethod;
   suspendApp: PortMethod;
   installApp: PortMethod;
+  listInstalls: PortMethod;
   upgradeInstall: PortMethod;
+  uninstallApp: PortMethod;
   createShareLink: PortMethod;
+  listShareLinks: PortMethod;
   revokeShareLink: PortMethod;
   kvOp: PortMethod;
   recordsOp: PortMethod;
