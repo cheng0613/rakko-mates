@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   microsToUsd,
   type AttentionInboxItem,
+  type HostedAppInstallSummary,
   type PermissionMode,
   type RuntimeKind,
 } from '@rakko/contracts';
@@ -12,6 +13,7 @@ import {
   type StreamEventMessage,
   type WsConnectionState,
 } from '@rakko/ui-host-sdk';
+import { AppHostingWorkbench } from '@rakko/ui-app-hosting';
 import {
   SessionWorkbench,
   type AsyncQuestionItem,
@@ -124,6 +126,10 @@ const INITIAL_URL_TOKEN = (() => {
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mainView, setMainView] = useState<'session' | 'apps'>('session');
+  const [activeHostedAppId, setActiveHostedAppId] = useState<string | null>(null);
+  const [sandboxOrigin, setSandboxOrigin] = useState('');
+  const [hostedInstalls, setHostedInstalls] = useState<HostedAppInstallSummary[]>([]);
   const [drawerTab, setDrawerTab] = useState<'inbox' | 'gateway' | 'files' | 'diff' | 'terminal' | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
@@ -312,7 +318,7 @@ export function App() {
   };
 
   const refreshMetadata = async (client: RakkoWsClient) => {
-    const [r, l, h, s, aprs, qs, provList, activeProv, projs, wts, audits] = await Promise.all([
+    const [r, l, h, s, aprs, qs, provList, activeProv, projs, wts, audits, appCfg, appInstalls] = await Promise.all([
       client.rpc<RouteSummary[]>('model-gateway.listRoutes'),
       client.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', { limit: 30 }),
       client.rpc<HarnessOption[]>('session-runtime.listAvailableHarnesses'),
@@ -324,6 +330,8 @@ export function App() {
       client.rpc<ProjectSummary[]>('workspace-node.listProjects'),
       client.rpc<WorktreeSummary[]>('workspace-node.listWorktrees'),
       client.rpc<AuditLogEntry[]>('identity-team.listAuditLogs', { limit: 25 }),
+      client.rpc<{ sandboxOrigin: string }>('app-hosting.getRuntimeConfig').catch(() => ({ sandboxOrigin: '' })),
+      client.rpc<HostedAppInstallSummary[]>('app-hosting.listInstalls').catch(() => []),
     ]);
     setRoutes(r);
     setLedger(l);
@@ -335,6 +343,8 @@ export function App() {
     setProjects(projs);
     setWorktrees(wts);
     setAuditLogs(audits);
+    if (appCfg.sandboxOrigin) setSandboxOrigin(appCfg.sandboxOrigin);
+    setHostedInstalls(appInstalls);
     if (activeProv) {
       setProviderBaseUrl((prev) => prev || activeProv.baseUrl);
       setProviderModelId((prev) => prev || activeProv.modelId);
@@ -768,6 +778,16 @@ export function App() {
     return sessions.filter((s) => s.title.toLowerCase().includes(q) || s.workingDir.toLowerCase().includes(q));
   }, [sessions, cmdQuery]);
 
+  const invokeAppRpc = useCallback(async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+    if (!clientRef.current) throw new Error('Daemon not connected');
+    return clientRef.current.rpc<T>(method, params);
+  }, []);
+
+  const pinnedHostedApps = useMemo(
+    () => hostedInstalls.filter((i) => i.pinnedToSidebar),
+    [hostedInstalls],
+  );
+
   const totalCostUsd = microsToUsd(ledger.reduce((s, e) => s + e.costMicros, 0));
 
   return (
@@ -782,7 +802,14 @@ export function App() {
           </div>
 
           <div className="rk-sidebar-actions">
-            <button type="button" className="rk-btn-primary" onClick={handleCreateTask}>
+            <button
+              type="button"
+              className="rk-btn-primary"
+              onClick={() => {
+                setMainView('session');
+                handleCreateTask();
+              }}
+            >
               + 新建任务
             </button>
             <button
@@ -851,6 +878,49 @@ export function App() {
             )}
           </div>
 
+          <div className="rk-nav-section" aria-label="托管应用与市场">
+            <div className="rk-section-head">
+              <span className="rk-section-label">托管应用</span>
+              <button
+                type="button"
+                className="rk-btn-icon"
+                onClick={() => {
+                  setMainView('apps');
+                  setActiveHostedAppId(null);
+                }}
+              >
+                市场
+              </button>
+            </div>
+            <button
+              type="button"
+              className="rk-nav-item"
+              data-active={mainView === 'apps' && !activeHostedAppId}
+              onClick={() => {
+                setMainView('apps');
+                setActiveHostedAppId(null);
+              }}
+            >
+              <span className="rk-truncate">应用托管与分发市场</span>
+              <span className="font-mono">{hostedInstalls.length}</span>
+            </button>
+            {pinnedHostedApps.map((ins) => (
+              <button
+                key={ins.id}
+                type="button"
+                className="rk-nav-item"
+                data-active={mainView === 'apps' && activeHostedAppId === ins.appId}
+                onClick={() => {
+                  setMainView('apps');
+                  setActiveHostedAppId(ins.appId);
+                }}
+              >
+                <span className="rk-truncate">{ins.appName ?? ins.appSlug ?? ins.appId}</span>
+                <span className="font-mono">v{ins.installedVersion}</span>
+              </button>
+            ))}
+          </div>
+
           <div className="rk-tasks" aria-label="任务会话列表">
             <div className="rk-section-label">任务会话 ({sessions.length})</div>
             {sessions.length === 0 ? (
@@ -861,8 +931,11 @@ export function App() {
                   <button
                     type="button"
                     className="rk-nav-item"
-                    data-active={activeSessionId === s.id}
-                    onClick={() => handleSelectSession(s.id)}
+                    data-active={mainView === 'session' && activeSessionId === s.id}
+                    onClick={() => {
+                      setMainView('session');
+                      handleSelectSession(s.id);
+                    }}
                   >
                     <span className="rk-truncate">
                       {s.status === 'running' ? '● ' : ''}
@@ -995,36 +1068,48 @@ export function App() {
           </div>
         )}
 
-        <SessionWorkbench
-          bridge={bridge}
-          connected={wsState === 'connected'}
-          activeSession={activeSession}
-          defaultWorkingDir={activeProject?.rootPath ?? '.'}
-          defaultIsGit={activeProject?.isGit ?? true}
-          availableHarnesses={availableHarnesses}
-          modelGroups={routes.map((r) => r.group)}
-          events={events}
-          streamingText={streamingText}
-          streamingThinking={streamingThinking}
-          activeTools={activeTools}
-          isStreaming={isStreaming}
-          pendingApprovals={approvals}
-          pendingQuestions={questions}
-          sessionStats={sessionStats}
-          pendingExternalAttachments={externalAttachments}
-          onConsumeExternalAttachments={() => setExternalAttachments([])}
-          onSendPrompt={handleSendPrompt}
-          onUpdateSession={handleUpdateSession}
-          onCompactSession={handleCompactSession}
-          onSteerTurn={handleSteerTurn}
-          onInterruptTurn={handleInterruptTurn}
-          onSwitchHarness={handleSwitchHarness}
-          onResolveApproval={handleResolveApproval}
-          onAnswerQuestion={handleAnswerQuestion}
-          onSearchFiles={searchFiles}
-          onReadFileExcerpt={readFileExcerpt}
-          onNewTask={handleCreateTask}
-        />
+        {mainView === 'apps' ? (
+          <AppHostingWorkbench
+            connected={wsState === 'connected'}
+            theme={theme}
+            sandboxOrigin={sandboxOrigin}
+            activeAppId={activeHostedAppId}
+            onSelectActiveApp={setActiveHostedAppId}
+            onInstallsChanged={setHostedInstalls}
+            invokeRpc={invokeAppRpc}
+          />
+        ) : (
+          <SessionWorkbench
+            bridge={bridge}
+            connected={wsState === 'connected'}
+            activeSession={activeSession}
+            defaultWorkingDir={activeProject?.rootPath ?? '.'}
+            defaultIsGit={activeProject?.isGit ?? true}
+            availableHarnesses={availableHarnesses}
+            modelGroups={routes.map((r) => r.group)}
+            events={events}
+            streamingText={streamingText}
+            streamingThinking={streamingThinking}
+            activeTools={activeTools}
+            isStreaming={isStreaming}
+            pendingApprovals={approvals}
+            pendingQuestions={questions}
+            sessionStats={sessionStats}
+            pendingExternalAttachments={externalAttachments}
+            onConsumeExternalAttachments={() => setExternalAttachments([])}
+            onSendPrompt={handleSendPrompt}
+            onUpdateSession={handleUpdateSession}
+            onCompactSession={handleCompactSession}
+            onSteerTurn={handleSteerTurn}
+            onInterruptTurn={handleInterruptTurn}
+            onSwitchHarness={handleSwitchHarness}
+            onResolveApproval={handleResolveApproval}
+            onAnswerQuestion={handleAnswerQuestion}
+            onSearchFiles={searchFiles}
+            onReadFileExcerpt={readFileExcerpt}
+            onNewTask={handleCreateTask}
+          />
+        )}
       </main>
 
       {drawerTab && (

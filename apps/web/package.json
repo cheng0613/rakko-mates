@@ -10,6 +10,7 @@
   "dependencies": {
     "@rakko/contracts": "workspace:*",
     "@rakko/design-system": "workspace:*",
+    "@rakko/ui-app-hosting": "workspace:*",
     "@rakko/ui-host-sdk": "workspace:*",
     "@rakko/ui-session": "workspace:*",
     "@xterm/addon-fit": "^0.11.0",
