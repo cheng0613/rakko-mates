@@ -40,6 +40,29 @@ interface SessionSubEntry {
   onEvent: (event: StreamEventMessage) => void;
 }
 
+interface PtySubEntry {
+  onData: (text: string) => void;
+  onExit?: (exitCode: number) => void;
+}
+
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+function decodeUtf8Base64(b64: string): string {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
 const WS_OPEN = 1;
 
 /**
@@ -68,6 +91,7 @@ export class RakkoWsClient {
   >();
   private readonly sessionSubs = new Map<string, SessionSubEntry>();
   private readonly seenSeqBySub = new Map<string, Set<number>>();
+  private readonly ptySubs = new Map<string, PtySubEntry>();
 
   constructor(opts: RakkoWsClientOptions) {
     this.url = opts.url;
@@ -223,6 +247,25 @@ export class RakkoWsClient {
         ...(frame.seq !== undefined ? { seq: frame.seq } : {}),
         data: frame.data,
       });
+      return;
+    }
+
+    if (frame.type === 'pty.data') {
+      const pty = this.ptySubs.get(frame.ptyId);
+      if (!pty) return;
+      try {
+        pty.onData(decodeUtf8Base64(frame.dataBase64));
+      } catch {
+        // Ignore malformed base64
+      }
+      return;
+    }
+
+    if (frame.type === 'pty.exit') {
+      const pty = this.ptySubs.get(frame.ptyId);
+      if (!pty) return;
+      this.ptySubs.delete(frame.ptyId);
+      pty.onExit?.(frame.exitCode);
     }
   }
 
@@ -285,6 +328,45 @@ export class RakkoWsClient {
         this.sendFrame({ type: 'stream.unsubscribe', subscriptionId });
       }
     };
+  }
+
+  openPty(opts: {
+    ptyId: string;
+    cwd: string;
+    nodeId?: string;
+    cols?: number;
+    rows?: number;
+    onData: (text: string) => void;
+    onExit?: (exitCode: number) => void;
+  }): () => void {
+    this.ptySubs.set(opts.ptyId, {
+      onData: opts.onData,
+      ...(opts.onExit ? { onExit: opts.onExit } : {}),
+    });
+    this.sendFrame({
+      type: 'pty.open',
+      ptyId: opts.ptyId,
+      nodeId: opts.nodeId ?? 'local',
+      cwd: opts.cwd,
+      cols: opts.cols ?? 100,
+      rows: opts.rows ?? 30,
+    });
+    return () => this.closePty(opts.ptyId);
+  }
+
+  sendPtyData(ptyId: string, text: string): void {
+    this.sendFrame({
+      type: 'pty.data',
+      ptyId,
+      dataBase64: encodeUtf8Base64(text),
+    });
+  }
+
+  closePty(ptyId: string): void {
+    this.ptySubs.delete(ptyId);
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendFrame({ type: 'pty.close', ptyId });
+    }
   }
 
   getLastAppliedSeq(sessionId: string): number {

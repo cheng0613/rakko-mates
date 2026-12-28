@@ -48,6 +48,20 @@ export interface UsageLedgerEntry {
   createdAtMs: number;
 }
 
+export interface StoredProviderConfig {
+  id: string;
+  workspaceId: string;
+  providerId: string;
+  protocol: 'openai-chat' | 'anthropic-messages' | 'gemini-native';
+  baseUrl: string;
+  modelId: string;
+  encryptedApiKey: string;
+  inputMicrosPer1k: number;
+  outputMicrosPer1k: number;
+  cacheReadMicrosPer1k: number;
+  updatedAtMs: number;
+}
+
 export function hashSessionToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
@@ -113,6 +127,21 @@ export class ModelGatewayRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_mg_usage_ws_time ON mg_usage_ledger(workspace_id, created_at_ms);
       CREATE INDEX IF NOT EXISTS idx_mg_usage_run ON mg_usage_ledger(root_run_id);
+
+      CREATE TABLE IF NOT EXISTS mg_providers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        encrypted_api_key TEXT NOT NULL,
+        input_micros_per_1k INTEGER NOT NULL,
+        output_micros_per_1k INTEGER NOT NULL,
+        cache_read_micros_per_1k INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, provider_id)
+      );
 
       CREATE TABLE IF NOT EXISTS mg_outbox_events (
         id TEXT PRIMARY KEY,
@@ -384,6 +413,64 @@ export class ModelGatewayRepository {
       cacheWriteTokens: Number(r.cache_write_tokens),
       costMicros: Number(r.cost_micros),
       createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+
+  upsertProviderConfig(input: Omit<StoredProviderConfig, 'id' | 'updatedAtMs'>): StoredProviderConfig {
+    const id = createPrefixedId(ID_PREFIXES.approval);
+    const updatedAtMs = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO mg_providers(
+           id, workspace_id, provider_id, protocol, base_url, model_id, encrypted_api_key,
+           input_micros_per_1k, output_micros_per_1k, cache_read_micros_per_1k, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, provider_id) DO UPDATE SET
+           protocol = excluded.protocol,
+           base_url = excluded.base_url,
+           model_id = excluded.model_id,
+           encrypted_api_key = excluded.encrypted_api_key,
+           input_micros_per_1k = excluded.input_micros_per_1k,
+           output_micros_per_1k = excluded.output_micros_per_1k,
+           cache_read_micros_per_1k = excluded.cache_read_micros_per_1k,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.providerId,
+        input.protocol,
+        input.baseUrl,
+        input.modelId,
+        input.encryptedApiKey,
+        input.inputMicrosPer1k,
+        input.outputMicrosPer1k,
+        input.cacheReadMicrosPer1k,
+        updatedAtMs,
+      );
+    return this.listProviderConfigs(input.workspaceId).find((p) => p.providerId === input.providerId)!;
+  }
+
+  listProviderConfigs(workspaceId?: string): StoredProviderConfig[] {
+    const rows = (
+      workspaceId
+        ? this.db
+            .prepare('SELECT * FROM mg_providers WHERE workspace_id = ? ORDER BY updated_at_ms DESC')
+            .all(workspaceId)
+        : this.db.prepare('SELECT * FROM mg_providers ORDER BY updated_at_ms DESC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      providerId: String(r.provider_id),
+      protocol: r.protocol as StoredProviderConfig['protocol'],
+      baseUrl: String(r.base_url),
+      modelId: String(r.model_id),
+      encryptedApiKey: String(r.encrypted_api_key),
+      inputMicrosPer1k: Number(r.input_micros_per_1k),
+      outputMicrosPer1k: Number(r.output_micros_per_1k),
+      cacheReadMicrosPer1k: Number(r.cache_read_micros_per_1k),
+      updatedAtMs: Number(r.updated_at_ms),
     }));
   }
 
