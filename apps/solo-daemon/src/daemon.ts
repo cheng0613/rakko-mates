@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
@@ -10,6 +11,7 @@ import {
   RakkoError,
   createPrefixedId,
   toRakkoError,
+  type RuntimeKind,
   type ServerWsFrame,
   type ServiceName,
   type StreamChannel,
@@ -39,6 +41,24 @@ import {
   type UpstreamExecutor,
   type UpstreamStreamExecutor,
 } from '@rakko/service-model-gateway';
+import {
+  FakeHarnessAdapter,
+  PiAdapter,
+  SessionRuntimeRepository,
+  createAcpAdapter,
+  createClaudeCodeAdapter,
+  createCodexAdapter,
+  createSessionRuntimeService,
+  registerSessionRuntimeEndpoints,
+  type AgentAdapter,
+  type SessionRuntimeService,
+} from '@rakko/service-session-runtime';
+import {
+  WorkspaceNodeRepository,
+  createWorkspaceNodeService,
+  registerWorkspaceNodeEndpoints,
+  type WorkspaceNodeService,
+} from '@rakko/service-workspace-node';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
 
 export interface SoloDaemonOptions {
@@ -62,6 +82,8 @@ export interface SoloDaemonHandle {
   readonly db: SoloDatabase;
   readonly identityTeam: IdentityTeamService;
   readonly modelGateway: ModelGatewayService;
+  readonly workspaceNode: WorkspaceNodeService;
+  readonly sessionRuntime: SessionRuntimeService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
   readonly eventBus: InMemoryEventBus;
@@ -149,6 +171,11 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   registerModelGatewayEndpoints(registry, modelGateway);
 
+  const worktreesRoot = opts.dataDir ? path.join(opts.dataDir, 'worktrees') : path.join(os.tmpdir(), 'rakko-worktrees');
+  const workspaceNodeRepo = new WorkspaceNodeRepository(db.db);
+  const workspaceNode = createWorkspaceNodeService({ repository: workspaceNodeRepo, worktreesRoot });
+  registerWorkspaceNodeEndpoints(registry, workspaceNode);
+
   const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
 
   const emitSessionEventToSubscribers = (stored: StoredSessionEvent) => {
@@ -182,24 +209,49 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     }
   };
 
+  // Register managed Pi + multi-harness adapters (Claude Code / Codex / ACP).
+  const bundledPiCli = path.join(
+    process.cwd(),
+    '.runtime-cache',
+    'pi',
+    '1.10.0',
+    'node_modules',
+    '@earendil-works',
+    'pi-coding-agent',
+    'dist',
+    'bundle',
+    'cli.js',
+  );
+  const piAdapter: AgentAdapter = fs.existsSync(bundledPiCli)
+    ? new PiAdapter({
+        resolveCliPath: () => bundledPiCli,
+        ...(opts.dataDir ? { agentHomesRoot: path.join(opts.dataDir, 'runtimes', 'pi', 'agent-homes') } : {}),
+      })
+    : new FakeHarnessAdapter({ kind: 'pi' });
+
+  const sessionAdapters: Partial<Record<RuntimeKind, AgentAdapter>> = {
+    pi: piAdapter,
+    'claude-code': createClaudeCodeAdapter(),
+    codex: createCodexAdapter(),
+    acp: createAcpAdapter(),
+  };
+
+  const sessionRuntimeRepo = new SessionRuntimeRepository(db.db);
+  const sessionRuntime = createSessionRuntimeService({
+    repository: sessionRuntimeRepo,
+    adapters: sessionAdapters,
+    eventBus,
+    onLiveDelta: (sid, ev) => emitEphemeralSessionDelta(sid, ev),
+    onPersistedEvent: (stored) => emitSessionEventToSubscribers(stored),
+  });
+  await sessionRuntime.reconcileOrphanSessions(new Set());
+  registerSessionRuntimeEndpoints(registry, sessionRuntime);
+
   const appendSessionEvent = (sessionId: string, topic: string, data: unknown): StoredSessionEvent => {
     const stored = db.appendSessionEvent(sessionId, topic, data);
     emitSessionEventToSubscribers(stored);
     return stored;
   };
-
-  // Built-in M0/M1 core RPC handlers so web shell can verify RPC + live SSE streaming + seq replay end-to-end.
-  registry.register('session-runtime', 'listEvents', async (_ctx, input: { sessionId: string; afterSeq?: number }) => {
-    return db.listSessionEventsAfter(input.sessionId, input.afterSeq ?? 0);
-  });
-
-  registry.register(
-    'session-runtime',
-    'appendEvent',
-    async (_ctx, input: { sessionId: string; topic: string; data: unknown }) => {
-      return appendSessionEvent(input.sessionId, input.topic, input.data);
-    },
-  );
 
   registry.register(
     'model-gateway',
@@ -447,6 +499,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     db,
     identityTeam,
     modelGateway,
+    workspaceNode,
+    sessionRuntime,
     registry,
     transport,
     eventBus,
@@ -457,6 +511,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await sessionRuntime.close();
+      await workspaceNode.close();
       db.close();
     },
   };
