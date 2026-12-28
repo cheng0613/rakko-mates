@@ -117,11 +117,11 @@
   - `browser_cdp`（Playwright DOM 优先 + 视觉兜底）、`host_desktop`（MIT `cua-driver mcp` + `HostFocusMutex` + Windows 交互会话检查）、`sandbox_docker`（阅后即焚真并行 + 持久化 Profile 读写锁/`cow_clone` + 孤儿容器 GC）
   - `rakko_cua` MCP 工具集 + `cua-external` 外部视觉 Harness 适配 + 坐标归一化 + `snapshot_id` 校验 + dHash 卡死检测 + 截图 14 天 GC（**CUA-01 ~ CUA-08、SEC-06**）
   - 按需 WS → noVNC 代理与 CAPTCHA/登录合规人工接管流（**UX-05**）
-- [ ] **M4-03 · `services/app-hosting` + `packages/app-sdk` 全量实现**：
-  - 对齐 MCP Apps `2026-01-26`、`rakko.app.json` 与 `.rakko` 包安全校验（防路径穿越/Symlink，**APP-01**）
-  - 不可变 SemVer + `draft/beta/stable` 通道回滚 + 8 维权限增量复审 + Agent 受控打草稿工具 `rakko_app_forge`（**APP-02 ~ APP-04、UX-07**）
-  - 隔离 Origin（单机独立端口）+ 动态严格 CSP + 四层隔离存储（`kv / records 含 append-only / files / run-refs`）+ 专属/挂载知识库（**APP-05 ~ APP-08、UX-06**）
-  - 独立分享 URL（公开/团队/口令 + `quota_usd` 限流 + 可选访客 BYOK 内存透传不落库，**APP-09、APP-10**）
+- [ ] **M4-03 · `services/app-hosting` + `packages/app-sdk` + `packages/ui-app-hosting` 全量实现** *(已提前至 v0.1 聚焦线 Module 2：`module/app-hosting/main`)*：
+  - 对齐 MCP Apps `2026-01-26`、`rakko.app.json`、Pre-flight 清单自检与 `.rakko` 包安全校验（防路径穿越/Symlink，**APP-01**）
+  - 不可变 SemVer + `draft/beta/stable` 通道回滚 + 本地目录一键打草稿预览/重刷 + 8 维权限增量复审 + Agent 受控打草稿工具 `rakko_app_forge`（**APP-02 ~ APP-04、UX-07**）
+  - 隔离 Origin（单机独立端口 `3742`）+ 自动注入 `/_rakko/bridge.js`（零构建 `window.rakko` + `hello` 握手/双主题同步/`chat-card` 高度自适应）+ 内嵌默认 `connect-src 'none'` 动态严格 CSP + 四层隔离存储（`kv / records 含 append-only / files / run-refs`，KB/Workflow/MCP 预留 `ServicePort` 插槽与权限门禁）（**APP-05 ~ APP-08、UX-06**）
+  - 独立分享 URL（公开/团队/口令 + 微美元 `quota_micros` 限流 + 可选访客 BYOK 内存透传不落库，**APP-09、APP-10**）
 - [ ] **M4-04 · UI 增量（复用 Design System）**：CUA 截图时间轴与 noVNC 接管屏、应用市场/发布向导/数据与知识库管理/分享链接台、知识库与记忆浏览器、调度器与外部 MCP 管理页 → **发布 v0.2**
 
 ---
