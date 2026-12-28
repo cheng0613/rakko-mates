@@ -1,0 +1,368 @@
+import crypto from 'node:crypto';
+import {
+  ID_PREFIXES,
+  RakkoError,
+  createPrefixedId,
+  type RequestContext,
+} from '@rakko/contracts';
+import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
+import {
+  ModelGatewayRepository,
+  hashSessionToken,
+  type BudgetCounterRecord,
+  type BudgetScopeKind,
+  type BudgetScopeRef,
+  type SessionTokenRecord,
+  type UsageLedgerEntry,
+} from '../db/repository.js';
+import type {
+  CanonicalLlmRequest,
+  CanonicalLlmResponse,
+  CanonicalUsage,
+  ModelProtocol,
+} from '../protocol-bridge.js';
+
+export type SemanticModelGroup = 'fast' | 'standard' | 'expert' | 'vision-cua';
+
+export interface ProviderRouteSpec {
+  providerId: string;
+  protocol: ModelProtocol;
+  modelId: string;
+  /** Upstream API key stays sealed inside model-gateway; never returned to callers or logs. */
+  apiKey?: string;
+  baseUrl?: string;
+  inputMicrosPer1k: number;
+  outputMicrosPer1k: number;
+  cacheReadMicrosPer1k?: number;
+}
+
+export type UpstreamExecutor = (
+  route: ProviderRouteSpec,
+  req: CanonicalLlmRequest,
+) => Promise<{ status: number; response?: CanonicalLlmResponse; errorMessage?: string }>;
+
+export interface ModelGatewayServiceDeps {
+  repository: ModelGatewayRepository;
+  routes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
+  upstreamExecutor?: UpstreamExecutor;
+  eventBus?: EventBus;
+}
+
+export interface IssueSessionTokenInput {
+  sessionId: string;
+  rootRunId?: string;
+  allowedGroups: SemanticModelGroup[];
+  ttlMs?: number;
+}
+
+export interface CompleteInput {
+  sessionToken?: string;
+  modelGroup: SemanticModelGroup;
+  request: CanonicalLlmRequest;
+  estimatedMicros?: number;
+  sessionId?: string;
+  rootRunId?: string;
+}
+
+export interface ModelGatewayService {
+  readonly repository: ModelGatewayRepository;
+  issueSessionToken(
+    ctx: RequestContext,
+    input: IssueSessionTokenInput,
+  ): Promise<{ sessionToken: string; expiresAtMs: number }>;
+  validateSessionToken(rawToken: string, requestedGroup?: string): SessionTokenRecord;
+  revokeSessionToken(ctx: RequestContext, input: { sessionToken: string }): Promise<{ revoked: boolean }>;
+  registerRunBudget(
+    ctx: RequestContext,
+    input: { rootRunId: string; limitMicros: number },
+  ): Promise<BudgetCounterRecord>;
+  setBudgetLimit(
+    ctx: RequestContext,
+    input: { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string; limitMicros: number },
+  ): Promise<BudgetCounterRecord>;
+  getBudgetStatus(
+    ctx: RequestContext,
+    input: { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string },
+  ): Promise<BudgetCounterRecord | null>;
+  listRoutes(): Promise<Array<{ group: SemanticModelGroup; targets: Array<{ providerId: string; protocol: ModelProtocol; modelId: string }> }>>;
+  complete(
+    ctx: RequestContext,
+    input: CompleteInput,
+  ): Promise<{ response: CanonicalLlmResponse; providerId: string; costMicros: number; fallbackUsed: boolean }>;
+  recordPassthroughUsage(
+    ctx: RequestContext,
+    input: {
+      sessionId?: string;
+      rootRunId?: string;
+      providerId: string;
+      modelId: string;
+      usage: CanonicalUsage;
+      costMicros: number;
+    },
+  ): Promise<UsageLedgerEntry>;
+  queryUsageLedger(
+    ctx: RequestContext,
+    input?: { rootRunId?: string; limit?: number },
+  ): Promise<UsageLedgerEntry[]>;
+}
+
+export function calculateCostMicros(route: ProviderRouteSpec, usage: CanonicalUsage): number {
+  const uncachedInput = Math.max(0, usage.inputTokens - usage.cacheReadTokens);
+  const cacheRate = route.cacheReadMicrosPer1k ?? Math.floor(route.inputMicrosPer1k / 10);
+  const inputCost = (uncachedInput * route.inputMicrosPer1k) / 1000;
+  const cacheCost = (usage.cacheReadTokens * cacheRate) / 1000;
+  const outputCost = (usage.outputTokens * route.outputMicrosPer1k) / 1000;
+  return Math.max(0, Math.round(inputCost + cacheCost + outputCost));
+}
+
+function currentDayPeriodKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+const DEFAULT_ROUTES: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+  fast: [{ providerId: 'default-local', protocol: 'openai-chat', modelId: 'gpt-4o-mini', inputMicrosPer1k: 150, outputMicrosPer1k: 600 }],
+  standard: [{ providerId: 'default-local', protocol: 'anthropic-messages', modelId: 'claude-sonnet', inputMicrosPer1k: 3000, outputMicrosPer1k: 15000 }],
+  expert: [{ providerId: 'default-local', protocol: 'anthropic-messages', modelId: 'claude-opus', inputMicrosPer1k: 15000, outputMicrosPer1k: 75000 }],
+  'vision-cua': [{ providerId: 'default-local', protocol: 'gemini-native', modelId: 'gemini-2.5-pro', inputMicrosPer1k: 1250, outputMicrosPer1k: 5000 }],
+};
+
+export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelGatewayService {
+  const { repository, eventBus } = deps;
+  const routes = deps.routes ?? DEFAULT_ROUTES;
+  const executor: UpstreamExecutor =
+    deps.upstreamExecutor ??
+    (async () => ({
+      status: 503,
+      errorMessage: 'No upstream provider executor configured',
+    }));
+
+  const buildBudgetScopes = (ctx: RequestContext, rootRunId?: string): BudgetScopeRef[] => {
+    const day = currentDayPeriodKey();
+    const scopes: BudgetScopeRef[] = [
+      { scopeKind: 'org', scopeId: ctx.orgId, periodKey: day },
+      { scopeKind: 'workspace', scopeId: ctx.workspaceId, periodKey: day },
+      { scopeKind: 'user', scopeId: ctx.actorUserId, periodKey: day },
+    ];
+    if (rootRunId) {
+      scopes.push({ scopeKind: 'run', scopeId: rootRunId, periodKey: 'run' });
+    }
+    return scopes;
+  };
+
+  const validateSessionToken = (rawToken: string, requestedGroup?: string): SessionTokenRecord => {
+    const rec = repository.getSessionToken(hashSessionToken(rawToken));
+    if (!rec || rec.revokedAtMs !== null || Date.now() > rec.expiresAtMs) {
+      throw new RakkoError('UNAUTHORIZED', 'Session token is missing, expired, or revoked');
+    }
+    if (requestedGroup && !rec.allowedGroups.includes(requestedGroup)) {
+      throw new RakkoError('FORBIDDEN', `Session token is not authorized for model group "${requestedGroup}"`);
+    }
+    return rec;
+  };
+
+  return {
+    repository,
+
+    async issueSessionToken(ctx, input) {
+      const rawToken = `rk_sess_${crypto.randomBytes(24).toString('hex')}`;
+      const expiresAtMs = Date.now() + (input.ttlMs ?? 30 * 60 * 1000);
+      repository.saveSessionToken({
+        tokenHash: hashSessionToken(rawToken),
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        actorUserId: ctx.actorUserId,
+        sessionId: input.sessionId,
+        ...(input.rootRunId ? { rootRunId: input.rootRunId } : {}),
+        allowedGroups: input.allowedGroups,
+        expiresAtMs,
+        revokedAtMs: null,
+      });
+      return { sessionToken: rawToken, expiresAtMs };
+    },
+
+    validateSessionToken,
+
+    async revokeSessionToken(_ctx, input) {
+      return { revoked: repository.revokeSessionToken(hashSessionToken(input.sessionToken)) };
+    },
+
+    async registerRunBudget(_ctx, input) {
+      if (!Number.isSafeInteger(input.limitMicros) || input.limitMicros < 0) {
+        throw new RakkoError('INVALID_PARAMS', 'limitMicros must be a non-negative safe integer');
+      }
+      return repository.upsertBudgetLimit(
+        { scopeKind: 'run', scopeId: input.rootRunId, periodKey: 'run' },
+        input.limitMicros,
+      );
+    },
+
+    async setBudgetLimit(_ctx, input) {
+      if (!Number.isSafeInteger(input.limitMicros) || input.limitMicros < 0) {
+        throw new RakkoError('INVALID_PARAMS', 'limitMicros must be a non-negative safe integer');
+      }
+      return repository.upsertBudgetLimit(
+        { scopeKind: input.scopeKind, scopeId: input.scopeId, periodKey: input.periodKey },
+        input.limitMicros,
+      );
+    },
+
+    async getBudgetStatus(_ctx, input) {
+      return repository.getBudgetCounter(input) ?? null;
+    },
+
+    async listRoutes() {
+      return (Object.keys(routes) as SemanticModelGroup[]).map((group) => ({
+        group,
+        // Never expose apiKey!
+        targets: routes[group].map(({ providerId, protocol, modelId }) => ({ providerId, protocol, modelId })),
+      }));
+    },
+
+    async complete(ctx, input) {
+      let effectiveSessionId = input.sessionId;
+      let effectiveRootRunId = input.rootRunId ?? ctx.callContext?.rootRunId;
+
+      if (input.sessionToken) {
+        const tokenRec = validateSessionToken(input.sessionToken, input.modelGroup);
+        effectiveSessionId = tokenRec.sessionId;
+        effectiveRootRunId = tokenRec.rootRunId ?? effectiveRootRunId;
+      }
+
+      const candidates = routes[input.modelGroup] ?? [];
+      if (candidates.length === 0) {
+        throw new RakkoError('NOT_FOUND', `No provider routes configured for group "${input.modelGroup}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      const estMicros = input.estimatedMicros ?? 10_000;
+      const scopes = buildBudgetScopes(ctx, effectiveRootRunId);
+      const reservedScopes = repository.reserveBudgetAtomic(scopes, estMicros);
+
+      let lastStatus = 503;
+      let lastReason = 'Upstream unavailable';
+      let fallbackUsed = false;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const route = candidates[i]!;
+        if (i > 0) fallbackUsed = true;
+        const result = await executor(route, { ...input.request, model: route.modelId });
+        if (result.status >= 200 && result.status < 300 && result.response) {
+          const costMicros = calculateCostMicros(route, result.response.usage);
+          repository.settleBudgetAndLedger(reservedScopes, estMicros, costMicros, {
+            orgId: ctx.orgId,
+            workspaceId: ctx.workspaceId,
+            actorUserId: ctx.actorUserId,
+            ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            ...(effectiveRootRunId ? { rootRunId: effectiveRootRunId } : {}),
+            providerId: route.providerId,
+            modelId: route.modelId,
+            inputTokens: result.response.usage.inputTokens,
+            outputTokens: result.response.usage.outputTokens,
+            cacheReadTokens: result.response.usage.cacheReadTokens,
+            cacheWriteTokens: result.response.usage.cacheWriteTokens,
+            costMicros,
+          });
+          if (eventBus) {
+            await eventBus.publish({
+              eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+              topic: 'model.usage.incurred',
+              aggregateId: effectiveRootRunId ?? effectiveSessionId ?? ctx.workspaceId,
+              aggregateVersion: Date.now(),
+              orgId: ctx.orgId,
+              workspaceId: ctx.workspaceId,
+              traceId: ctx.traceId,
+              occurredAt: Date.now(),
+              payload: {
+                ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+                ...(effectiveRootRunId ? { rootRunId: effectiveRootRunId } : {}),
+                costMicros,
+                inputTokens: result.response.usage.inputTokens,
+                outputTokens: result.response.usage.outputTokens,
+              },
+            });
+          }
+          return { response: result.response, providerId: route.providerId, costMicros, fallbackUsed };
+        }
+
+        lastStatus = result.status;
+        // Strip any accidental key reflection from upstream error text (RT-03)
+        const rawErr = result.errorMessage ?? `Upstream status ${result.status}`;
+        lastReason = route.apiKey ? rawErr.split(route.apiKey).join('[REDACTED]') : rawErr;
+
+        // Only retry fallback chain on 429 or 5xx
+        if (result.status !== 429 && result.status < 500) {
+          break;
+        }
+      }
+
+      // Release full reservation on upstream failure (zero leaked reservation)
+      repository.settleBudgetAndLedger(reservedScopes, estMicros, 0);
+      throw new RakkoError(
+        lastStatus === 429 ? 'RATE_LIMITED' : 'NODE_OFFLINE',
+        `All providers failed for group "${input.modelGroup}": ${lastReason}`,
+        { traceId: ctx.traceId },
+      );
+    },
+
+    async recordPassthroughUsage(ctx, input) {
+      const scopes = buildBudgetScopes(ctx, input.rootRunId);
+      const entry = repository.settleBudgetAndLedger(scopes, 0, input.costMicros, {
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        actorUserId: ctx.actorUserId,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.rootRunId ? { rootRunId: input.rootRunId } : {}),
+        providerId: input.providerId,
+        modelId: input.modelId,
+        inputTokens: input.usage.inputTokens,
+        outputTokens: input.usage.outputTokens,
+        cacheReadTokens: input.usage.cacheReadTokens,
+        cacheWriteTokens: input.usage.cacheWriteTokens,
+        costMicros: input.costMicros,
+      });
+      return entry!;
+    },
+
+    async queryUsageLedger(ctx, input) {
+      return repository.queryUsageLedger({
+        workspaceId: ctx.workspaceId,
+        ...(input?.rootRunId ? { rootRunId: input.rootRunId } : {}),
+        ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+      });
+    },
+  };
+}
+
+export function registerModelGatewayEndpoints(registry: ServiceRegistry, service: ModelGatewayService): void {
+  registry.register('model-gateway', 'issueSessionToken', (ctx, i) =>
+    service.issueSessionToken(ctx, i as IssueSessionTokenInput),
+  );
+  registry.register('model-gateway', 'revokeSessionToken', (ctx, i) =>
+    service.revokeSessionToken(ctx, i as { sessionToken: string }),
+  );
+  registry.register('model-gateway', 'registerRunBudget', (ctx, i) =>
+    service.registerRunBudget(ctx, i as { rootRunId: string; limitMicros: number }),
+  );
+  registry.register('model-gateway', 'getBudgetStatus', (ctx, i) =>
+    service.getBudgetStatus(ctx, i as { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string }),
+  );
+  registry.register('model-gateway', 'listRoutes', () => service.listRoutes());
+  registry.register('model-gateway', 'complete', (ctx, i) => service.complete(ctx, i as CompleteInput));
+  registry.register('model-gateway', 'recordPassthroughUsage', (ctx, i) =>
+    service.recordPassthroughUsage(
+      ctx,
+      i as {
+        sessionId?: string;
+        rootRunId?: string;
+        providerId: string;
+        modelId: string;
+        usage: CanonicalUsage;
+        costMicros: number;
+      },
+    ),
+  );
+  registry.register('model-gateway', 'queryUsageLedger', (ctx, i) =>
+    service.queryUsageLedger(ctx, i as { rootRunId?: string; limit?: number } | undefined),
+  );
+}

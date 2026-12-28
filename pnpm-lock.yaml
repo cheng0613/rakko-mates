@@ -113,6 +113,15 @@ importers:
         specifier: workspace:*
         version: link:../../packages/service-kit
 
+  services/model-gateway:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+
   services/session-runtime:
     dependencies:
       '@rakko/contracts':

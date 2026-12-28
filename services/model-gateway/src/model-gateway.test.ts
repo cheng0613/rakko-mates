@@ -1,0 +1,279 @@
+import { describe, expect, it } from 'vitest';
+import { ID_PREFIXES, createPrefixedId, type RequestContext } from '@rakko/contracts';
+import { HttpRpcTransport } from '@rakko/service-kit';
+import {
+  ModelGatewayRepository,
+  createModelGatewayService,
+  decodeSseChunk,
+  encodeClientResponse,
+  encodeUpstreamRequest,
+  type CanonicalLlmRequest,
+  type ProviderRouteSpec,
+  type SemanticModelGroup,
+} from './index.js';
+import { startModelGatewayServer } from './server.js';
+
+function makeCtx(overrides?: Partial<RequestContext>): RequestContext {
+  return {
+    traceId: 'tr_mg_test',
+    orgId: createPrefixedId(ID_PREFIXES.organization),
+    workspaceId: createPrefixedId(ID_PREFIXES.workspace),
+    actorUserId: createPrefixedId(ID_PREFIXES.user),
+    actorRole: 'owner',
+    ...overrides,
+  };
+}
+
+describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 / SVC-07)', () => {
+  it('RT-03: isolates real API keys behind short-lived sessionTokens and enforces group & expiry checks', async () => {
+    const repo = new ModelGatewayRepository(':memory:');
+    const secretKey = 'sk-real-upstream-secret-999999';
+    const routes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+      fast: [{ providerId: 'p1', protocol: 'openai-chat', modelId: 'm-fast', apiKey: secretKey, inputMicrosPer1k: 100, outputMicrosPer1k: 200 }],
+      standard: [{ providerId: 'p1', protocol: 'openai-chat', modelId: 'm-std', apiKey: secretKey, inputMicrosPer1k: 500, outputMicrosPer1k: 1000 }],
+      expert: [],
+      'vision-cua': [],
+    };
+    const svc = createModelGatewayService({
+      repository: repo,
+      routes,
+      upstreamExecutor: async (route) => ({
+        status: 500,
+        errorMessage: `Upstream echoed key ${route.apiKey}`,
+      }),
+    });
+
+    const ctx = makeCtx();
+    try {
+      const publicRoutes = await svc.listRoutes();
+      expect(JSON.stringify(publicRoutes)).not.toContain(secretKey);
+
+      const { sessionToken } = await svc.issueSessionToken(ctx, {
+        sessionId: 'ses_1',
+        allowedGroups: ['fast'],
+        ttlMs: 5_000,
+      });
+
+      // Disallowed group rejected with FORBIDDEN (403)
+      await expect(
+        svc.complete(ctx, {
+          sessionToken,
+          modelGroup: 'standard',
+          request: { model: 'm-std', messages: [{ role: 'user', content: 'hi' }] },
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      // Upstream error reflecting apiKey must be scrubbed
+      const err: unknown = await svc
+        .complete(ctx, {
+          sessionToken,
+          modelGroup: 'fast',
+          request: { model: 'm-fast', messages: [{ role: 'user', content: 'hi' }] },
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).not.toContain(secretKey);
+      expect((err as Error).message).toContain('[REDACTED]');
+
+      // Revoked token rejected with UNAUTHORIZED (401)
+      await svc.revokeSessionToken(ctx, { sessionToken });
+      await expect(
+        svc.complete(ctx, {
+          sessionToken,
+          modelGroup: 'fast',
+          request: { model: 'm-fast', messages: [{ role: 'user', content: 'hi' }] },
+        }),
+      ).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('RT-04: translates requests, golden SSE chunks (thinking/tool/usage), and responses across OpenAI, Anthropic, Gemini', () => {
+    const req: CanonicalLlmRequest = {
+      model: 'demo-model',
+      system: 'Stay concise',
+      messages: [{ role: 'user', content: 'Check git status' }],
+      stream: true,
+    };
+
+    const oaReq = encodeUpstreamRequest('openai-chat', req);
+    expect((oaReq.messages as Array<{ role: string }>)[0]?.role).toBe('system');
+    expect(oaReq.stream_options).toEqual({ include_usage: true });
+
+    const anReq = encodeUpstreamRequest('anthropic-messages', req);
+    expect(anReq.system).toBe('Stay concise');
+
+    const gmReq = encodeUpstreamRequest('gemini-native', req);
+    expect(gmReq.systemInstruction).toEqual({ parts: [{ text: 'Stay concise' }] });
+
+    // Golden SSE chunks for all 3 protocols
+    expect(
+      decodeSseChunk('openai-chat', {
+        choices: [{ delta: { reasoning_content: 'plan', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 40 } },
+      }),
+    ).toEqual([
+      { kind: 'thinking_delta', text: 'plan' },
+      { kind: 'text_delta', text: 'ok' },
+      { kind: 'usage', usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 40, cacheWriteTokens: 0 } },
+      { kind: 'done', stopReason: 'stop' },
+    ]);
+
+    expect(
+      decodeSseChunk('anthropic-messages', {
+        type: 'content_block_start',
+        content_block: { type: 'tool_use', id: 'tu_1', name: 'bash', input: { cmd: 'ls' } },
+      }),
+    ).toEqual([{ kind: 'tool_call', toolCall: { id: 'tu_1', name: 'bash', argumentsJson: '{"cmd":"ls"}' } }]);
+
+    expect(
+      decodeSseChunk('gemini-native', {
+        candidates: [{ content: { parts: [{ thought: true, text: 'hmm' }, { functionCall: { name: 'read', args: { p: 'a' } } }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 10, cachedContentTokenCount: 5 },
+      }),
+    ).toEqual([
+      { kind: 'thinking_delta', text: 'hmm' },
+      { kind: 'tool_call', toolCall: { id: 'call_gemini_0', name: 'read', argumentsJson: '{"p":"a"}' } },
+      { kind: 'usage', usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 0 } },
+      { kind: 'done', stopReason: 'stop' },
+    ]);
+
+    const anthropicResp = encodeClientResponse('anthropic-messages', {
+      id: 'resp_1',
+      model: 'claude-sonnet',
+      text: 'done',
+      thinking: 'thought',
+      toolCalls: [],
+      usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 0 },
+      stopReason: 'stop',
+    });
+    expect(anthropicResp.stop_reason).toBe('end_turn');
+  });
+
+  it('RT-05: falls back on upstream 429/503 and records exact integer micro-USD in ledger & run counter', async () => {
+    const repo = new ModelGatewayRepository(':memory:');
+    const routes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+      fast: [],
+      standard: [
+        { providerId: 'primary-429', protocol: 'anthropic-messages', modelId: 'm1', inputMicrosPer1k: 1000, outputMicrosPer1k: 2000 },
+        { providerId: 'backup-ok', protocol: 'openai-chat', modelId: 'm2', inputMicrosPer1k: 1000, outputMicrosPer1k: 2000 },
+      ],
+      expert: [],
+      'vision-cua': [],
+    };
+    const svc = createModelGatewayService({
+      repository: repo,
+      routes,
+      upstreamExecutor: async (route) => {
+        if (route.providerId === 'primary-429') return { status: 429, errorMessage: 'Rate limited' };
+        return {
+          status: 200,
+          response: {
+            id: 'r_ok',
+            model: route.modelId,
+            text: 'hello',
+            toolCalls: [],
+            usage: { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            stopReason: 'stop',
+          },
+        };
+      },
+    });
+
+    const ctx = makeCtx();
+    const rootRunId = createPrefixedId(ID_PREFIXES.workflowRun);
+    try {
+      await svc.registerRunBudget(ctx, { rootRunId, limitMicros: 50_000 });
+      const res = await svc.complete(ctx, {
+        modelGroup: 'standard',
+        rootRunId,
+        estimatedMicros: 5_000,
+        request: { model: 'm1', messages: [{ role: 'user', content: 'hi' }] },
+      });
+      // 1000 input @ 1000/1k + 500 output @ 2000/1k = 2000 micros exact
+      expect(res.providerId).toBe('backup-ok');
+      expect(res.fallbackUsed).toBe(true);
+      expect(res.costMicros).toBe(2000);
+
+      const status = await svc.getBudgetStatus(ctx, { scopeKind: 'run', scopeId: rootRunId, periodKey: 'run' });
+      expect(status?.spentMicros).toBe(2000);
+      expect(status?.reservedMicros).toBe(0);
+
+      const ledger = await svc.queryUsageLedger(ctx, { rootRunId });
+      expect(ledger).toHaveLength(1);
+      expect(ledger[0]?.costMicros).toBe(2000);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('SVC-07: enforces atomic four-level budget cap under 200 concurrent racing requests with zero leakage', async () => {
+    const repo = new ModelGatewayRepository(':memory:');
+    const routes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+      fast: [{ providerId: 'sim', protocol: 'openai-chat', modelId: 'm', inputMicrosPer1k: 1000, outputMicrosPer1k: 0 }],
+      standard: [],
+      expert: [],
+      'vision-cua': [],
+    };
+    const svc = createModelGatewayService({
+      repository: repo,
+      routes,
+      upstreamExecutor: async (route) => ({
+        status: 200,
+        response: {
+          id: 'r_race',
+          model: route.modelId,
+          text: 'ok',
+          toolCalls: [],
+          usage: { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          stopReason: 'stop',
+        },
+      }),
+    });
+
+    const ctx = makeCtx();
+    const rootRunId = createPrefixedId(ID_PREFIXES.workflowRun);
+    try {
+      // Cap = 25_000 micros, each request estimates & costs 1_000 micros -> max 25 can succeed
+      await svc.registerRunBudget(ctx, { rootRunId, limitMicros: 25_000 });
+      const results = await Promise.allSettled(
+        Array.from({ length: 200 }, () =>
+          svc.complete(ctx, {
+            modelGroup: 'fast',
+            rootRunId,
+            estimatedMicros: 1_000,
+            request: { model: 'm', messages: [{ role: 'user', content: 'race' }] },
+          }),
+        ),
+      );
+      const succeeded = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+      expect(succeeded).toHaveLength(25);
+      expect(rejected).toHaveLength(175);
+
+      const status = await svc.getBudgetStatus(ctx, { scopeKind: 'run', scopeId: rootRunId, periodKey: 'run' });
+      expect(status?.spentMicros).toBe(25_000);
+      expect(status?.reservedMicros).toBe(0);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('SVC-05: boots independently via server.ts, passes /healthz, and serves HttpRpcTransport calls', async () => {
+    const handle = await startModelGatewayServer({ internalSecret: 'sec_mg_test' });
+    try {
+      const health = await fetch(`${handle.baseUrl}/healthz`).then((r) => r.json());
+      expect(health).toEqual({ ok: true, service: 'model-gateway' });
+
+      const rpc = new HttpRpcTransport({
+        baseUrls: { 'model-gateway': handle.baseUrl },
+        internalSecret: 'sec_mg_test',
+      });
+      const routes = await rpc.invoke<Array<{ group: string }>>('model-gateway', 'listRoutes', makeCtx(), {});
+      expect(routes.map((r) => r.group)).toEqual(['fast', 'standard', 'expert', 'vision-cua']);
+    } finally {
+      await handle.close();
+    }
+  });
+});
