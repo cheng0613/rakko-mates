@@ -66,6 +66,7 @@ const daemon = await createSoloDaemon({
 });
 
 console.log(`[rakko:solo-daemon] Listening on ${daemon.baseUrl}`);
+console.log(`[rakko:solo-daemon] Web App:   ${daemon.baseUrl}/?token=${daemon.localAccessToken}`);
 console.log(`[rakko:solo-daemon] Healthz:   ${daemon.baseUrl}/healthz`);
 console.log(`[rakko:solo-daemon] WebSocket: ${daemon.wsUrl}`);
 console.log(`[rakko:solo-daemon] TokenFile: ${path.join(dataDir, 'local_access_token')}`);

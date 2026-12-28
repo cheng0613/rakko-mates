@@ -75,6 +75,7 @@ export interface SoloDaemonOptions {
   port?: number;
   localAccessToken?: string;
   allowedOrigins?: string[];
+  webDistDir?: string;
   logger?: StructuredLogger;
   modelRoutes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
   upstreamExecutor?: UpstreamExecutor;
@@ -659,6 +660,35 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         res.end(JSON.stringify({ ok: true, mode: 'solo', tenant: db.tenant }));
         return;
       }
+    }
+
+    // Single-process production web UI static serving (apps/web/dist) with SEC-01 cookie bootstrap
+    const webDist = opts.webDistDir ?? path.join(process.cwd(), 'apps', 'web', 'dist');
+    if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/proxy/') && fs.existsSync(path.join(webDist, 'index.html'))) {
+      const urlToken = url.searchParams.get('token');
+      const reqRel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+      const resolvedFile = path.resolve(webDist, reqRel);
+      const safeFile =
+        resolvedFile.startsWith(path.resolve(webDist)) && fs.existsSync(resolvedFile) && fs.statSync(resolvedFile).isFile()
+          ? resolvedFile
+          : path.join(webDist, 'index.html');
+      const ext = path.extname(safeFile).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'application/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.ico': 'image/x-icon',
+      };
+      const headers: Record<string, string> = { 'content-type': mimeMap[ext] ?? 'application/octet-stream' };
+      if (urlToken && timingSafeTokenMatch(urlToken, localAccessToken)) {
+        headers['set-cookie'] = `rakko_solo_token=${encodeURIComponent(localAccessToken)}; HttpOnly; SameSite=Strict; Path=/`;
+      }
+      res.writeHead(200, headers);
+      res.end(fs.readFileSync(safeFile));
+      return;
     }
 
     res.writeHead(404, { 'content-type': 'application/json' });
