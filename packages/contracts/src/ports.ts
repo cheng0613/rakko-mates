@@ -38,8 +38,13 @@ export interface ModelGatewayPort {
   issueSessionToken: PortMethod;
   revokeSessionToken: PortMethod;
   registerRunBudget: PortMethod;
+  setBudgetLimit: PortMethod;
   getBudgetStatus: PortMethod;
   listRoutes: PortMethod;
+  saveProviderConfig: PortMethod;
+  listProviderConfigs: PortMethod;
+  deleteProviderConfig: PortMethod;
+  testProviderConnection: PortMethod;
   createProviderShare: PortMethod;
   revokeProviderShare: PortMethod;
   listReceivedShares: PortMethod;
@@ -78,8 +83,14 @@ export interface WorkspaceNodePort {
   createShareGrant: PortMethod;
   revokeShareGrant: PortMethod;
   resolveDelegatedRoute: PortMethod;
+  listProjects: PortMethod;
+  registerProject: PortMethod;
+  removeProject: PortMethod;
+  listDirectory: PortMethod;
+  readFilePreview: PortMethod;
   createWorktree: PortMethod;
   getWorktreeDiff: PortMethod;
+  revertFile: PortMethod;
   mergeWorktree: PortMethod;
   removeWorktree: PortMethod;
   openPty: PortMethod;
@@ -101,7 +112,12 @@ export interface CuaSandboxPort {
 export interface SessionRuntimePort {
   createSession: PortMethod;
   getSession: PortMethod;
+  updateSession: PortMethod;
+  deleteSession: PortMethod;
   listSessions: PortMethod;
+  getSessionRunState: PortMethod;
+  getSessionStats: PortMethod;
+  compactSession: PortMethod;
   sendTurn: PortMethod;
   steerTurn: PortMethod;
   interruptTurn: PortMethod;

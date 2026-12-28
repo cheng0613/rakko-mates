@@ -22,6 +22,7 @@ export interface SessionRecord {
   modelGroup: string;
   nodeId: string;
   workingDir: string;
+  worktreeId?: string;
   permissionMode: PermissionMode;
   status: SessionStatus;
   lastSeq: number;
@@ -104,6 +105,7 @@ export class SessionRuntimeRepository {
         model_group TEXT NOT NULL,
         node_id TEXT NOT NULL,
         working_dir TEXT NOT NULL,
+        worktree_id TEXT,
         permission_mode TEXT NOT NULL,
         status TEXT NOT NULL,
         last_seq INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +168,11 @@ export class SessionRuntimeRepository {
         last_error TEXT
       );
     `);
+    try {
+      this.db.exec('ALTER TABLE sr_sessions ADD COLUMN worktree_id TEXT');
+    } catch {
+      // Column already exists
+    }
   }
 
   insertSession(input: Omit<SessionRecord, 'id' | 'lastSeq' | 'createdAtMs' | 'updatedAtMs'>): SessionRecord {
@@ -181,8 +188,8 @@ export class SessionRuntimeRepository {
       .prepare(
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
-           model_group, node_id, working_dir, permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+           model_group, node_id, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -196,6 +203,7 @@ export class SessionRuntimeRepository {
         rec.modelGroup,
         rec.nodeId,
         rec.workingDir,
+        rec.worktreeId ?? null,
         rec.permissionMode,
         rec.status,
         rec.createdAtMs,
@@ -227,25 +235,70 @@ export class SessionRuntimeRepository {
 
   updateSession(
     sessionId: string,
-    patch: Partial<Pick<SessionRecord, 'status' | 'harness' | 'nativeSessionId' | 'modelGroup' | 'permissionMode'>>,
-  ): void {
+    patch: Partial<
+      Pick<
+        SessionRecord,
+        'title' | 'status' | 'harness' | 'nativeSessionId' | 'modelGroup' | 'workingDir' | 'worktreeId' | 'permissionMode'
+      >
+    >,
+  ): SessionRecord | undefined {
     const cur = this.getSession(sessionId);
-    if (!cur) return;
+    if (!cur) return undefined;
     this.db
       .prepare(
         `UPDATE sr_sessions
-         SET status = ?, harness = ?, native_session_id = ?, model_group = ?, permission_mode = ?, updated_at_ms = ?
+         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, working_dir = ?, worktree_id = ?, permission_mode = ?, updated_at_ms = ?
          WHERE id = ?`,
       )
       .run(
+        patch.title ?? cur.title,
         patch.status ?? cur.status,
         patch.harness ?? cur.harness,
-        patch.nativeSessionId ?? cur.nativeSessionId ?? null,
+        patch.nativeSessionId !== undefined ? patch.nativeSessionId || null : (cur.nativeSessionId ?? null),
         patch.modelGroup ?? cur.modelGroup,
+        patch.workingDir ?? cur.workingDir,
+        patch.worktreeId !== undefined ? patch.worktreeId || null : (cur.worktreeId ?? null),
         patch.permissionMode ?? cur.permissionMode,
         Date.now(),
         sessionId,
       );
+    return this.getSession(sessionId);
+  }
+
+  deleteSession(sessionId: string): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM sr_session_events WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_session_handovers WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_approvals WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_async_questions WHERE session_id = ?').run(sessionId);
+      const res = this.db.prepare('DELETE FROM sr_sessions WHERE id = ?').run(sessionId);
+      this.db.exec('COMMIT');
+      return Number(res.changes) > 0;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listPendingQuestions(sessionId?: string): AsyncQuestionRecord[] {
+    const rows = (
+      sessionId
+        ? this.db
+            .prepare('SELECT * FROM sr_async_questions WHERE session_id = ? AND status = ? ORDER BY created_at_ms ASC')
+            .all(sessionId, 'pending')
+        : this.db.prepare('SELECT * FROM sr_async_questions WHERE status = ? ORDER BY created_at_ms ASC').all('pending')
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      prompt: String(row.prompt),
+      options: JSON.parse(String(row.options_json)) as string[],
+      status: row.status as AsyncQuestionRecord['status'],
+      ...(row.answer ? { answer: String(row.answer) } : {}),
+      createdAtMs: Number(row.created_at_ms),
+      ...(row.answered_at_ms ? { answeredAtMs: Number(row.answered_at_ms) } : {}),
+    }));
   }
 
   appendEvent(sessionId: string, topic: string, data: unknown): SessionEventRecord {
@@ -400,6 +453,7 @@ export class SessionRuntimeRepository {
       modelGroup: String(row.model_group),
       nodeId: String(row.node_id),
       workingDir: String(row.working_dir),
+      ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
       permissionMode: row.permission_mode as PermissionMode,
       status: row.status as SessionStatus,
       lastSeq: Number(row.last_seq),

@@ -421,19 +421,39 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       const summary = await svc2.getActiveProviderSummary(ctx);
       expect(summary).toEqual({
         providerId: 'openai-custom',
+        modelGroup: 'standard',
         protocol: 'openai-chat',
         baseUrl: 'http://127.0.0.1:9999/v1',
         modelId: 'gpt-4o-mini',
         hasApiKey: true,
       });
 
+      // Group-specific override only changes 'expert' while preserving 'standard'
+      await svc2.saveProviderConfig(ctx, {
+        providerId: 'expert-claude',
+        modelGroup: 'expert',
+        protocol: 'anthropic-messages',
+        baseUrl: 'http://127.0.0.1:9998/v1',
+        apiKey: 'sk-expert-key',
+        modelId: 'claude-opus-4',
+      });
+      const list = await svc2.listProviderConfigs(ctx);
+      expect(list).toHaveLength(2);
+      expect(JSON.stringify(list)).not.toContain('sk-expert-key');
+
       const { sessionToken } = await svc2.issueSessionToken(ctx, {
         sessionId: 'ses_proxy_1',
-        allowedGroups: ['standard'],
+        allowedGroups: ['standard', 'expert'],
       });
-      const resolved = svc2.resolveRouteForProxy(sessionToken, 'standard');
-      expect(resolved.route.apiKey).toBe('sk-super-secret-encrypted-key');
-      expect(resolved.route.modelId).toBe('gpt-4o-mini');
+      const resolvedStd = svc2.resolveRouteForProxy(sessionToken, 'standard');
+      expect(resolvedStd.route.apiKey).toBe('sk-super-secret-encrypted-key');
+      expect(resolvedStd.route.modelId).toBe('gpt-4o-mini');
+      const resolvedExp = svc2.resolveRouteForProxy(sessionToken, 'expert');
+      expect(resolvedExp.route.modelId).toBe('claude-opus-4');
+      expect(resolvedExp.route.protocol).toBe('anthropic-messages');
+
+      await svc2.deleteProviderConfig(ctx, { providerId: 'expert-claude' });
+      expect(await svc2.listProviderConfigs(ctx)).toHaveLength(1);
     } finally {
       repo.close();
     }

@@ -52,6 +52,7 @@ export interface StoredProviderConfig {
   id: string;
   workspaceId: string;
   providerId: string;
+  modelGroup: 'all' | 'fast' | 'standard' | 'expert' | 'vision-cua';
   protocol: 'openai-chat' | 'anthropic-messages' | 'gemini-native';
   baseUrl: string;
   modelId: string;
@@ -132,6 +133,7 @@ export class ModelGatewayRepository {
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,
         provider_id TEXT NOT NULL,
+        model_group TEXT NOT NULL DEFAULT 'all',
         protocol TEXT NOT NULL,
         base_url TEXT NOT NULL,
         model_id TEXT NOT NULL,
@@ -153,6 +155,11 @@ export class ModelGatewayRepository {
         last_error TEXT
       );
     `);
+    try {
+      this.db.exec(`ALTER TABLE mg_providers ADD COLUMN model_group TEXT NOT NULL DEFAULT 'all'`);
+    } catch {
+      // Column already exists
+    }
   }
 
   saveSessionToken(record: SessionTokenRecord): void {
@@ -214,6 +221,13 @@ export class ModelGatewayRepository {
     const res = this.db
       .prepare('UPDATE mg_session_tokens SET revoked_at_ms = ? WHERE token_hash = ? AND revoked_at_ms IS NULL')
       .run(Date.now(), tokenHash);
+    return Number(res.changes) > 0;
+  }
+
+  extendSessionToken(tokenHash: string, newExpiresAtMs: number): boolean {
+    const res = this.db
+      .prepare('UPDATE mg_session_tokens SET expires_at_ms = ? WHERE token_hash = ? AND revoked_at_ms IS NULL')
+      .run(newExpiresAtMs, tokenHash);
     return Number(res.changes) > 0;
   }
 
@@ -422,10 +436,11 @@ export class ModelGatewayRepository {
     this.db
       .prepare(
         `INSERT INTO mg_providers(
-           id, workspace_id, provider_id, protocol, base_url, model_id, encrypted_api_key,
+           id, workspace_id, provider_id, model_group, protocol, base_url, model_id, encrypted_api_key,
            input_micros_per_1k, output_micros_per_1k, cache_read_micros_per_1k, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id, provider_id) DO UPDATE SET
+           model_group = excluded.model_group,
            protocol = excluded.protocol,
            base_url = excluded.base_url,
            model_id = excluded.model_id,
@@ -439,6 +454,7 @@ export class ModelGatewayRepository {
         id,
         input.workspaceId,
         input.providerId,
+        input.modelGroup,
         input.protocol,
         input.baseUrl,
         input.modelId,
@@ -449,6 +465,13 @@ export class ModelGatewayRepository {
         updatedAtMs,
       );
     return this.listProviderConfigs(input.workspaceId).find((p) => p.providerId === input.providerId)!;
+  }
+
+  deleteProviderConfig(workspaceId: string, providerId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM mg_providers WHERE workspace_id = ? AND provider_id = ?')
+      .run(workspaceId, providerId);
+    return Number(res.changes) > 0;
   }
 
   listProviderConfigs(workspaceId?: string): StoredProviderConfig[] {
@@ -463,6 +486,7 @@ export class ModelGatewayRepository {
       id: String(r.id),
       workspaceId: String(r.workspace_id),
       providerId: String(r.provider_id),
+      modelGroup: (r.model_group as StoredProviderConfig['modelGroup']) ?? 'all',
       protocol: r.protocol as StoredProviderConfig['protocol'],
       baseUrl: String(r.base_url),
       modelId: String(r.model_id),
