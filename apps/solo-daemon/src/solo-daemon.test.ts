@@ -386,4 +386,103 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('Phase 1A: enforces pre-call budget cap, 429 fallback, and Anthropic protocol bridging on /proxy/v1/chat/completions', async () => {
+    let primaryHits = 0;
+    let anthropicHits = 0;
+
+    // Primary route always returns 429
+    const server429 = http.createServer((_req, res) => {
+      primaryHits += 1;
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Rate limited' } }));
+    });
+    // Secondary route speaks native Anthropic Messages SSE
+    const serverAnthropic = http.createServer(async (req, res) => {
+      anthropicHits += 1;
+      expect(req.url).toBe('/v1/messages');
+      expect(req.headers['x-api-key']).toBe('sk-ant-isolated');
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        `data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 500, output_tokens: 0 } } })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello from Claude bridge!' } })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 100 } })}\n\n`,
+      );
+      res.end();
+    });
+
+    await Promise.all([
+      new Promise<void>((r) => server429.listen(0, '127.0.0.1', r)),
+      new Promise<void>((r) => serverAnthropic.listen(0, '127.0.0.1', r)),
+    ]);
+    const p429 = (server429.address() as AddressInfo).port;
+    const pAnt = (serverAnthropic.address() as AddressInfo).port;
+
+    const routes: ProviderRouteSpec[] = [
+      {
+        providerId: 'primary-429',
+        protocol: 'openai-chat',
+        baseUrl: `http://127.0.0.1:${p429}/v1`,
+        apiKey: 'sk-primary',
+        modelId: 'm1',
+        inputMicrosPer1k: 1000,
+        outputMicrosPer1k: 2000,
+      },
+      {
+        providerId: 'backup-anthropic',
+        protocol: 'anthropic-messages',
+        baseUrl: `http://127.0.0.1:${pAnt}/v1`,
+        apiKey: 'sk-ant-isolated',
+        modelId: 'claude-sonnet',
+        inputMicrosPer1k: 3000,
+        outputMicrosPer1k: 15000,
+      },
+    ];
+
+    const daemon = await createSoloDaemon({
+      modelRoutes: { fast: routes, standard: routes, expert: routes, 'vision-cua': routes },
+    });
+    const ctx = daemon.db.createRequestContext('tr_proxy_1a');
+    try {
+      const rootRunId = createPrefixedId(ID_PREFIXES.workflowRun);
+      await daemon.modelGateway.registerRunBudget(ctx, { rootRunId, limitMicros: 20_000 });
+      const { sessionToken } = await daemon.modelGateway.issueSessionToken(ctx, {
+        sessionId: 'ses_bridge_1',
+        rootRunId,
+        allowedGroups: ['standard'],
+      });
+
+      // 1. Streaming call falls back from 429 OpenAI to Anthropic Messages and emits valid OpenAI SSE!
+      const resp1 = await fetch(`${daemon.baseUrl}/proxy/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+        body: JSON.stringify({ model: 'standard', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(resp1.status).toBe(200);
+      const sseText = await resp1.text();
+      expect(primaryHits).toBe(1);
+      expect(anthropicHits).toBe(1);
+      expect(sseText).toContain('Hello from Claude bridge!');
+      expect(sseText).toContain('[DONE]');
+
+      // 2. Now tighten budget below reservation (5000) -> blocked BEFORE calling upstream!
+      await daemon.modelGateway.registerRunBudget(ctx, { rootRunId, limitMicros: 3_000 });
+      const resp2 = await fetch(`${daemon.baseUrl}/proxy/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+        body: JSON.stringify({ model: 'standard', stream: true, messages: [{ role: 'user', content: 'over budget' }] }),
+      });
+      expect(resp2.status).toBe(402);
+      expect(primaryHits).toBe(1); // Upstream was NEVER called!
+      expect(anthropicHits).toBe(1);
+    } finally {
+      await daemon.close();
+      await new Promise<void>((r) => server429.close(() => r()));
+      await new Promise<void>((r) => serverAnthropic.close(() => r()));
+    }
+  });
 });

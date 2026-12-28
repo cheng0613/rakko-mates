@@ -7,10 +7,11 @@ import {
   type RuntimeKind,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
-import { isBinaryOnPath } from '../adapters/multi-harness.js';
+import { probeBinaryDetails } from '../adapters/multi-harness.js';
 import type {
   AdapterCapabilities,
   AdapterSessionHandle,
+  AdapterSessionStats,
   AgentAdapter,
   CanonicalAgentEvent,
 } from '../adapters/types.js';
@@ -30,11 +31,21 @@ export interface RuntimeSessionBindings {
   policyEndpointUrl?: string;
 }
 
+export interface SessionAuditEvent {
+  action: string;
+  targetType: string;
+  targetId: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface SessionRuntimeServiceDeps {
   repository: SessionRuntimeRepository;
   adapters: Partial<Record<RuntimeKind, AgentAdapter>>;
   managedPiInstalled?: boolean;
+  managedPiVersion?: string;
+  idleHandleTtlMs?: number;
   resolveRuntimeBindings?: (ctx: RequestContext, session: SessionRecord) => Promise<RuntimeSessionBindings>;
+  onAuditLog?: (ctx: RequestContext, event: SessionAuditEvent) => Promise<void>;
   eventBus?: EventBus;
   onLiveDelta?: (sessionId: string, event: CanonicalAgentEvent) => void;
   onPersistedEvent?: (event: SessionEventRecord) => void;
@@ -49,14 +60,35 @@ export interface CreateSessionInput {
   modelGroup?: string;
   nodeId?: string;
   workingDir: string;
+  worktreeId?: string;
   permissionMode?: PermissionMode;
+}
+
+export interface UpdateSessionInput {
+  sessionId: string;
+  title?: string;
+  modelGroup?: string;
+  permissionMode?: PermissionMode;
+  workingDir?: string;
+  worktreeId?: string;
 }
 
 export interface HarnessAvailability {
   kind: RuntimeKind;
   installed: boolean;
   source: 'managed' | 'path' | 'unavailable';
+  version?: string;
+  binaryPath?: string;
   capabilities: AdapterCapabilities;
+}
+
+export interface SessionLiveRunState {
+  running: boolean;
+  turnId?: string;
+  startedAtMs?: number;
+  streamingText: string;
+  streamingThinking: string;
+  activeTools: Array<{ toolCallId: string; toolName: string; startedAtMs: number }>;
 }
 
 export interface SessionRuntimeService {
@@ -64,16 +96,31 @@ export interface SessionRuntimeService {
   listAvailableHarnesses(): HarnessAvailability[];
   createSession(ctx: RequestContext, input: CreateSessionInput): Promise<SessionRecord>;
   getSession(ctx: RequestContext, input: { sessionId: string }): Promise<SessionRecord>;
+  updateSession(ctx: RequestContext, input: UpdateSessionInput): Promise<SessionRecord>;
+  deleteSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ deleted: boolean }>;
   listSessions(ctx: RequestContext, input?: { limit?: number }): Promise<SessionRecord[]>;
+  getSessionRunState(ctx: RequestContext, input: { sessionId: string }): Promise<SessionLiveRunState>;
+  getSessionStats(ctx: RequestContext, input: { sessionId: string }): Promise<AdapterSessionStats>;
+  compactSession(
+    ctx: RequestContext,
+    input: { sessionId: string; customInstructions?: string },
+  ): Promise<{ compacted: boolean; summary?: string }>;
   sendTurn(
     ctx: RequestContext,
-    input: { sessionId: string; prompt: string; dispatchEpoch?: number; proxyAuth?: { baseUrl: string; sessionToken: string } },
+    input: {
+      sessionId: string;
+      prompt: string;
+      attachments?: Array<{ name: string; mimeType: string; dataUrl?: string; textExcerpt?: string }>;
+      dispatchEpoch?: number;
+      proxyAuth?: { baseUrl: string; sessionToken: string };
+    },
   ): Promise<{ turnId: string; text: string; seq: number }>;
   steerTurn(
     ctx: RequestContext,
     input: { sessionId: string; message: string },
   ): Promise<{ accepted: boolean; steerFallbackReason?: 'harness_steer_unsupported' | 'session_not_running' }>;
   interruptTurn(ctx: RequestContext, input: { sessionId: string }): Promise<{ interrupted: boolean }>;
+  idleReleaseSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ released: boolean }>;
   closeSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ closed: boolean }>;
   switchHarnessHandover(
     ctx: RequestContext,
@@ -94,7 +141,7 @@ export interface SessionRuntimeService {
   ): Promise<{ allow: boolean; reason?: string }>;
   resolveApproval(
     ctx: RequestContext,
-    input: { approvalId: string; decision: 'approved' | 'denied'; reason?: string },
+    input: { approvalId: string; decision: 'approved' | 'denied'; scope?: 'once' | 'session'; reason?: string },
   ): Promise<ApprovalRecord>;
   listPendingApprovals(ctx: RequestContext, input?: { sessionId?: string }): Promise<ApprovalRecord[]>;
   askAsyncQuestion(
@@ -105,6 +152,7 @@ export interface SessionRuntimeService {
     ctx: RequestContext,
     input: { questionId: string; answer: string },
   ): Promise<AsyncQuestionRecord>;
+  listPendingQuestions(ctx: RequestContext, input?: { sessionId?: string }): Promise<AsyncQuestionRecord[]>;
   /** Step 4 of the 6-step startup/crash reconciliation protocol (SEC-03). */
   reconcileOrphanSessions(aliveSessionIds: ReadonlySet<string>): Promise<string[]>;
   close(): Promise<void>;
@@ -115,19 +163,56 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     repository,
     adapters,
     managedPiInstalled,
+    managedPiVersion = '1.10.0',
+    idleHandleTtlMs = 15 * 60 * 1000,
     resolveRuntimeBindings,
+    onAuditLog,
     eventBus,
     onLiveDelta,
     onPersistedEvent,
     summarizeHandoverLayer2,
   } = deps;
-  const activeHandles = new Map<string, AdapterSessionHandle>();
+
+  const activeHandles = new Map<string, { handle: AdapterSessionHandle; lastUsedAtMs: number; modelGroup: string; permissionMode: PermissionMode; workingDir: string }>();
+  const activeRuns = new Map<
+    string,
+    {
+      turnId: string;
+      startedAtMs: number;
+      streamingText: string;
+      streamingThinking: string;
+      activeTools: Array<{ toolCallId: string; toolName: string; startedAtMs: number }>;
+    }
+  >();
   const pendingHandoverPrompts = new Map<string, string>();
   const loopGuards = new Map<string, ToolLoopGuard>();
+  const sessionAllowedTools = new Map<string, Set<string>>();
   const approvalWaiters = new Map<
     string,
     { resolve: (verdict: { allow: boolean; reason?: string }) => void; timer: ReturnType<typeof setTimeout> }
   >();
+
+  // Idle subprocess GC: prevents memory buildup & Windows folder handle locks on inactive sessions.
+  const idleGcTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [sid, entry] of activeHandles) {
+      if (activeRuns.has(sid)) continue;
+      if (now - entry.lastUsedAtMs > idleHandleTtlMs) {
+        activeHandles.delete(sid);
+        void entry.handle.close();
+      }
+    }
+  }, Math.min(60_000, Math.max(5_000, Math.floor(idleHandleTtlMs / 3))));
+  idleGcTimer.unref?.();
+
+  const auditSafe = async (ctx: RequestContext, ev: SessionAuditEvent) => {
+    if (!onAuditLog) return;
+    try {
+      await onAuditLog(ctx, ev);
+    } catch {
+      // Never block primary runtime flow on audit sink errors
+    }
+  };
 
   const persistEvent = async (
     ctx: RequestContext,
@@ -154,16 +239,32 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     return stored;
   };
 
+  const releaseHandle = async (sessionId: string): Promise<boolean> => {
+    const entry = activeHandles.get(sessionId);
+    if (!entry) return false;
+    activeHandles.delete(sessionId);
+    await entry.handle.close();
+    return true;
+  };
+
   const ensureHandle = async (
     ctx: RequestContext,
     session: SessionRecord,
     proxyAuth?: { baseUrl: string; sessionToken: string },
   ): Promise<AdapterSessionHandle> => {
     const existing = activeHandles.get(session.id);
-    if (existing && existing.harness === session.harness) return existing;
+    if (
+      existing &&
+      existing.handle.harness === session.harness &&
+      existing.modelGroup === session.modelGroup &&
+      existing.permissionMode === session.permissionMode &&
+      existing.workingDir === session.workingDir
+    ) {
+      existing.lastUsedAtMs = Date.now();
+      return existing.handle;
+    }
     if (existing) {
-      await existing.close();
-      activeHandles.delete(session.id);
+      await releaseHandle(session.id);
     }
     const adapter = adapters[session.harness];
     if (!adapter) {
@@ -180,7 +281,13 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(effectiveProxy ? { proxyAuth: effectiveProxy } : {}),
       ...(bindings.policyEndpointUrl ? { policyEndpointUrl: bindings.policyEndpointUrl } : {}),
     });
-    activeHandles.set(session.id, handle);
+    activeHandles.set(session.id, {
+      handle,
+      lastUsedAtMs: Date.now(),
+      modelGroup: session.modelGroup,
+      permissionMode: session.permissionMode,
+      workingDir: session.workingDir,
+    });
     if (handle.nativeSessionId && handle.nativeSessionId !== session.nativeSessionId) {
       repository.updateSession(session.id, { nativeSessionId: handle.nativeSessionId });
     }
@@ -194,6 +301,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       const cliBin: Partial<Record<RuntimeKind, string>> = {
         'claude-code': 'claude',
         codex: 'codex',
+        opencode: 'opencode',
         acp: 'acp-agent',
       };
       return (Object.values(adapters).filter(Boolean) as AgentAdapter[]).map((a) => {
@@ -203,15 +311,18 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
             kind: a.kind,
             installed: ready,
             source: ready ? ('managed' as const) : ('unavailable' as const),
+            ...(ready ? { version: managedPiVersion } : {}),
             capabilities: a.capabilities,
           };
         }
         const bin = cliBin[a.kind];
-        const onPath = bin ? isBinaryOnPath(bin) : false;
+        const probe = bin ? probeBinaryDetails(bin) : { installed: false };
         return {
           kind: a.kind,
-          installed: onPath,
-          source: onPath ? ('path' as const) : ('unavailable' as const),
+          installed: probe.installed,
+          source: probe.installed ? ('path' as const) : ('unavailable' as const),
+          ...(probe.version ? { version: probe.version } : {}),
+          ...(probe.binaryPath ? { binaryPath: probe.binaryPath } : {}),
           capabilities: a.capabilities,
         };
       });
@@ -222,7 +333,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       if (!adapters[harness]) {
         throw new RakkoError('NOT_FOUND', `Harness "${harness}" is not available`, { traceId: ctx.traceId });
       }
-      return repository.insertSession({
+      const created = repository.insertSession({
         orgId: ctx.orgId,
         workspaceId: ctx.workspaceId,
         actorUserId: ctx.actorUserId,
@@ -231,9 +342,17 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         modelGroup: input.modelGroup ?? 'standard',
         nodeId: input.nodeId ?? 'local',
         workingDir: input.workingDir,
+        ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
         status: 'idle',
       });
+      await auditSafe(ctx, {
+        action: 'session.created',
+        targetType: 'session',
+        targetId: created.id,
+        metadata: { harness, workingDir: created.workingDir, permissionMode: created.permissionMode },
+      });
+      return created;
     },
 
     async getSession(ctx, input) {
@@ -242,8 +361,126 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       return s;
     },
 
+    async updateSession(ctx, input) {
+      const existing = repository.getSession(input.sessionId);
+      if (!existing) {
+        throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      }
+      const needsHandleReset =
+        (input.modelGroup && input.modelGroup !== existing.modelGroup) ||
+        (input.permissionMode && input.permissionMode !== existing.permissionMode) ||
+        (input.workingDir && input.workingDir !== existing.workingDir);
+      if (needsHandleReset && activeRuns.has(input.sessionId)) {
+        throw new RakkoError('CONFLICT', 'Cannot change model/permission/workingDir while a turn is running', {
+          traceId: ctx.traceId,
+        });
+      }
+      const updated = repository.updateSession(input.sessionId, {
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.modelGroup !== undefined ? { modelGroup: input.modelGroup } : {}),
+        ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
+        ...(input.workingDir !== undefined ? { workingDir: input.workingDir } : {}),
+        ...(input.worktreeId !== undefined ? { worktreeId: input.worktreeId } : {}),
+      })!;
+      if (needsHandleReset) {
+        await releaseHandle(input.sessionId);
+      }
+      await auditSafe(ctx, {
+        action: 'session.updated',
+        targetType: 'session',
+        targetId: updated.id,
+        metadata: {
+          title: updated.title,
+          modelGroup: updated.modelGroup,
+          permissionMode: updated.permissionMode,
+        },
+      });
+      return updated;
+    },
+
+    async deleteSession(ctx, input) {
+      if (activeRuns.has(input.sessionId)) {
+        const entry = activeHandles.get(input.sessionId);
+        await entry?.handle.interrupt();
+        activeRuns.delete(input.sessionId);
+      }
+      await releaseHandle(input.sessionId);
+      sessionAllowedTools.delete(input.sessionId);
+      loopGuards.delete(input.sessionId);
+      pendingHandoverPrompts.delete(input.sessionId);
+      const deleted = repository.deleteSession(input.sessionId);
+      if (deleted) {
+        await auditSafe(ctx, { action: 'session.deleted', targetType: 'session', targetId: input.sessionId });
+      }
+      return { deleted };
+    },
+
     async listSessions(ctx, input) {
       return repository.listSessions(ctx.workspaceId, input?.limit ?? 50);
+    },
+
+    async getSessionRunState(_ctx, input) {
+      const run = activeRuns.get(input.sessionId);
+      if (!run) {
+        return { running: false, streamingText: '', streamingThinking: '', activeTools: [] };
+      }
+      return {
+        running: true,
+        turnId: run.turnId,
+        startedAtMs: run.startedAtMs,
+        streamingText: run.streamingText,
+        streamingThinking: run.streamingThinking,
+        activeTools: [...run.activeTools],
+      };
+    },
+
+    async getSessionStats(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      const entry = activeHandles.get(input.sessionId);
+      if (entry?.handle.getStats) {
+        try {
+          return await entry.handle.getStats();
+        } catch {
+          // Fall back to event-based estimate
+        }
+      }
+      const events = repository.listEventsAfter(input.sessionId, 0);
+      const charCount = events.reduce((sum, e) => sum + JSON.stringify(e.data).length, 0);
+      const estTokens = Math.ceil(charCount / 4);
+      return {
+        inputTokens: estTokens,
+        outputTokens: 0,
+        contextTokens: estTokens,
+        contextWindow: 128_000,
+        messageCount: events.filter((e) => e.topic === 'session.event.appended').length,
+      };
+    },
+
+    async compactSession(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      if (activeRuns.has(input.sessionId)) {
+        throw new RakkoError('CONFLICT', 'Cannot compact while a turn is running', { traceId: ctx.traceId });
+      }
+      const handle = await ensureHandle(ctx, session);
+      if (!handle.compact) {
+        return { compacted: false, summary: `Harness "${session.harness}" does not support native compaction` };
+      }
+      const res = await handle.compact(input.customInstructions);
+      if (res.compacted) {
+        await persistEvent(
+          ctx,
+          session.id,
+          'session.event.appended',
+          {
+            role: 'system',
+            text: res.summary ? `上下文已压缩：${res.summary.slice(0, 240)}` : '会话上下文已压缩。',
+          },
+          'system',
+        );
+      }
+      return res;
     },
 
     async sendTurn(ctx, input) {
@@ -254,16 +491,68 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           traceId: ctx.traceId,
         });
       }
+      if (activeRuns.has(session.id)) {
+        throw new RakkoError(
+          'CONFLICT',
+          `Session "${input.sessionId}" already has an active turn; use steerTurn or interruptTurn first`,
+          { traceId: ctx.traceId },
+        );
+      }
 
       const turnId = createPrefixedId(ID_PREFIXES.sessionEvent);
-      await persistEvent(ctx, session.id, 'session.event.appended', { role: 'user', text: input.prompt, turnId }, 'user');
-
+      const runState = {
+        turnId,
+        startedAtMs: Date.now(),
+        streamingText: '',
+        streamingThinking: '',
+        activeTools: [] as Array<{ toolCallId: string; toolName: string; startedAtMs: number }>,
+      };
+      // Claim per-session mutex synchronously before the first await so zero-tick races cannot double-enter.
+      activeRuns.set(session.id, runState);
       repository.updateSession(session.id, { status: 'running' });
-      const handle = await ensureHandle(ctx, session, input.proxyAuth);
+
+      try {
+        await persistEvent(
+          ctx,
+          session.id,
+          'session.event.appended',
+          {
+            role: 'user',
+            text: input.prompt,
+            ...(input.attachments?.length ? { attachments: input.attachments.map((a) => ({ name: a.name, mimeType: a.mimeType })) } : {}),
+            turnId,
+          },
+          'user',
+        );
+      } catch (err) {
+        activeRuns.delete(session.id);
+        repository.updateSession(session.id, { status: 'error' });
+        throw err;
+      }
+
+      // Build attachment appendix so text/code excerpts or image filenames are visible to every harness
+      let promptWithAttachments = input.prompt;
+      if (input.attachments?.length) {
+        const blocks = input.attachments.map((att) =>
+          att.textExcerpt
+            ? `[Attached file: ${att.name} (${att.mimeType})]\n${att.textExcerpt}`
+            : `[Attached media: ${att.name} (${att.mimeType})]`,
+        );
+        promptWithAttachments = `${input.prompt}\n\n${blocks.join('\n\n')}`;
+      }
+
+      let handle: AdapterSessionHandle;
+      try {
+        handle = await ensureHandle(ctx, session, input.proxyAuth);
+      } catch (err) {
+        activeRuns.delete(session.id);
+        repository.updateSession(session.id, { status: 'error' });
+        throw err;
+      }
 
       // Prepend pending cross-harness handover snapshot on the first turn after switch (RT-08)
       const handoverPreface = pendingHandoverPrompts.get(session.id);
-      const effectivePrompt = handoverPreface ? `${handoverPreface}\n\n${input.prompt}` : input.prompt;
+      const effectivePrompt = handoverPreface ? `${handoverPreface}\n\n${promptWithAttachments}` : promptWithAttachments;
       if (handoverPreface) pendingHandoverPrompts.delete(session.id);
 
       let guard = loopGuards.get(session.id);
@@ -274,6 +563,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
 
       let finalText = '';
       let finalThinking = '';
+      let failureMessage = '';
       const turnState: { outcome: 'ok' | 'aborted' | 'failed'; loopTripped: boolean } = {
         outcome: 'ok',
         loopTripped: false,
@@ -285,11 +575,17 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           effectivePrompt,
           (ev) => {
             onLiveDelta?.(session.id, ev);
-            if (ev.type === 'assistant.text.delta') finalText += ev.text;
-            else if (ev.type === 'assistant.thinking.delta') finalThinking += ev.text;
-            else if (ev.type === 'tool.call.started') {
+            if (ev.type === 'assistant.text.delta') {
+              finalText += ev.text;
+              runState.streamingText += ev.text;
+            } else if (ev.type === 'assistant.thinking.delta') {
+              finalThinking += ev.text;
+              runState.streamingThinking += ev.text;
+            } else if (ev.type === 'tool.call.started') {
+              runState.activeTools.push({ toolCallId: ev.toolCallId, toolName: ev.toolName, startedAtMs: Date.now() });
               void persistEvent(ctx, session.id, 'tool.call.started', ev, 'tool');
             } else if (ev.type === 'tool.call.completed') {
+              runState.activeTools = runState.activeTools.filter((t) => t.toolCallId !== ev.toolCallId);
               void persistEvent(ctx, session.id, 'tool.call.completed', ev, 'tool');
               const check = guard!.record(ev.toolName, ev.output ?? null, ev.ok, ev.errorCode);
               if (check.tripped) {
@@ -303,12 +599,14 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
               turnState.outcome = 'aborted';
             } else if (ev.type === 'turn.failed') {
               turnState.outcome = 'failed';
+              failureMessage = ev.message;
             }
           },
           ...(input.dispatchEpoch !== undefined ? [{ dispatchEpoch: input.dispatchEpoch }] : []),
         );
       } catch (err) {
         turnState.outcome = 'failed';
+        activeRuns.delete(session.id);
         repository.updateSession(session.id, { status: 'error' });
         await persistEvent(
           ctx,
@@ -318,6 +616,13 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           'system',
         );
         throw err;
+      } finally {
+        activeRuns.delete(session.id);
+        const entry = activeHandles.get(session.id);
+        if (entry) entry.lastUsedAtMs = Date.now();
+        if (handle.nativeSessionId) {
+          repository.updateSession(session.id, { nativeSessionId: handle.nativeSessionId });
+        }
       }
 
       repository.updateSession(session.id, { status: turnState.outcome === 'failed' ? 'error' : 'idle' });
@@ -326,8 +631,9 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         session.id,
         'session.event.appended',
         {
-          role: 'assistant',
+          role: turnState.outcome === 'failed' && !finalText ? 'system' : 'assistant',
           harness: session.harness,
+          ...(turnState.outcome === 'failed' && failureMessage ? { error: failureMessage } : {}),
           text: turnState.loopTripped
             ? `${finalText}\n[Tool Loop Guard interrupted repeated failing tool calls]`
             : finalText,
@@ -364,33 +670,36 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     async steerTurn(ctx, input) {
       const session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
-      const handle = activeHandles.get(session.id);
-      if (!handle || session.status !== 'running') {
+      const entry = activeHandles.get(session.id);
+      if (!entry || !activeRuns.has(session.id)) {
         return { accepted: false, steerFallbackReason: 'session_not_running' };
       }
       const adapter = adapters[session.harness];
-      if (!adapter?.capabilities.supportsSteer || !handle.steer) {
+      if (!adapter?.capabilities.supportsSteer || !entry.handle.steer) {
         return { accepted: false, steerFallbackReason: 'harness_steer_unsupported' };
       }
-      const res = await handle.steer(input.message);
+      const res = await entry.handle.steer(input.message);
       return { accepted: res.accepted };
     },
 
     async interruptTurn(ctx, input) {
-      const handle = activeHandles.get(input.sessionId);
-      if (!handle) return { interrupted: false };
-      await handle.interrupt();
+      const entry = activeHandles.get(input.sessionId);
+      if (!entry) return { interrupted: false };
+      await entry.handle.interrupt();
       repository.updateSession(input.sessionId, { status: 'idle' });
       await persistEvent(ctx, input.sessionId, 'turn.interrupted', { reason: 'user_interrupt' }, 'system');
       return { interrupted: true };
     },
 
+    async idleReleaseSession(_ctx, input) {
+      if (activeRuns.has(input.sessionId)) return { released: false };
+      const released = await releaseHandle(input.sessionId);
+      return { released };
+    },
+
     async closeSession(_ctx, input) {
-      const handle = activeHandles.get(input.sessionId);
-      if (handle) {
-        await handle.close();
-        activeHandles.delete(input.sessionId);
-      }
+      await releaseHandle(input.sessionId);
+      activeRuns.delete(input.sessionId);
       repository.updateSession(input.sessionId, { status: 'closed' });
       return { closed: true };
     },
@@ -398,7 +707,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     async switchHarnessHandover(ctx, input) {
       const session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
-      if (session.status === 'running') {
+      if (activeRuns.has(session.id) || session.status === 'running') {
         throw new RakkoError('CONFLICT', 'Cannot switch harness while a turn is running; interrupt first', {
           traceId: ctx.traceId,
         });
@@ -430,12 +739,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         layer2Degraded: snapshot.layer2Degraded,
       });
 
-      const oldHandle = activeHandles.get(session.id);
-      if (oldHandle) {
-        await oldHandle.close();
-        activeHandles.delete(session.id);
-      }
-
+      await releaseHandle(session.id);
       repository.updateSession(session.id, { harness: input.toHarness, nativeSessionId: '' });
       pendingHandoverPrompts.set(session.id, snapshot.renderedContextPrompt);
       await persistEvent(
@@ -452,6 +756,12 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       );
 
       const updated = repository.getSession(session.id)!;
+      await auditSafe(ctx, {
+        action: 'session.handover',
+        targetType: 'session',
+        targetId: session.id,
+        metadata: { fromHarness: session.harness, toHarness: input.toHarness },
+      });
       return { session: updated, handover, renderedContextPrompt: snapshot.renderedContextPrompt };
     },
 
@@ -466,16 +776,32 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     async evaluateAndRecordToolCall(ctx, input) {
       const session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      const allowSet = sessionAllowedTools.get(session.id);
       const verdict = evaluateToolPermission({
         permissionMode: session.permissionMode,
         workingDir: session.workingDir,
         toolName: input.toolName,
         input: input.toolInput,
+        ...(allowSet ? { sessionAllowedTools: allowSet } : {}),
       });
       if (verdict.decision === 'allow') {
+        if (verdict.audit) {
+          await auditSafe(ctx, {
+            action: 'tool.allowed',
+            targetType: 'session',
+            targetId: session.id,
+            metadata: { toolName: input.toolName, permissionMode: session.permissionMode },
+          });
+        }
         return { allow: true };
       }
       if (verdict.decision === 'deny') {
+        await auditSafe(ctx, {
+          action: 'tool.denied_by_policy',
+          targetType: 'session',
+          targetId: session.id,
+          metadata: { toolName: input.toolName, reason: verdict.reason },
+        });
         return { allow: false, reason: verdict.reason };
       }
       const approval = repository.insertApproval({
@@ -507,7 +833,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       return { allow: false, approval, reason: verdict.reason };
     },
 
-    async waitForApprovalDecision(approvalId, timeoutMs = 120_000) {
+    async waitForApprovalDecision(approvalId, timeoutMs = 180_000) {
       return new Promise<{ allow: boolean; reason?: string }>((resolve) => {
         const timer = setTimeout(() => {
           approvalWaiters.delete(approvalId);
@@ -523,7 +849,26 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       if (!rec) {
         throw new RakkoError('NOT_FOUND', `Approval "${input.approvalId}" not found`, { traceId: ctx.traceId });
       }
-      await persistEvent(ctx, rec.sessionId, 'approval.resolved', rec, 'system');
+      if (input.decision === 'approved' && input.scope === 'session') {
+        let allowSet = sessionAllowedTools.get(rec.sessionId);
+        if (!allowSet) {
+          allowSet = new Set();
+          sessionAllowedTools.set(rec.sessionId, allowSet);
+        }
+        allowSet.add(rec.toolName.toLowerCase());
+      }
+      await persistEvent(ctx, rec.sessionId, 'approval.resolved', { ...rec, scope: input.scope ?? 'once' }, 'system');
+      await auditSafe(ctx, {
+        action: `approval.${input.decision}`,
+        targetType: 'approval',
+        targetId: rec.id,
+        metadata: {
+          sessionId: rec.sessionId,
+          toolName: rec.toolName,
+          scope: input.scope ?? 'once',
+          ...(input.reason ? { reason: input.reason } : {}),
+        },
+      });
       const waiter = approvalWaiters.get(input.approvalId);
       if (waiter) {
         clearTimeout(waiter.timer);
@@ -553,6 +898,10 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       return q;
     },
 
+    async listPendingQuestions(_ctx, input) {
+      return repository.listPendingQuestions(input?.sessionId);
+    },
+
     async reconcileOrphanSessions(aliveSessionIds) {
       const running = repository.listRunningSessions();
       const orphaned: string[] = [];
@@ -570,12 +919,14 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     },
 
     async close() {
+      clearInterval(idleGcTimer);
       for (const [, w] of approvalWaiters) {
         clearTimeout(w.timer);
         w.resolve({ allow: false, reason: 'Session runtime shutting down' });
       }
       approvalWaiters.clear();
-      await Promise.all([...activeHandles.values()].map((h) => h.close()));
+      activeRuns.clear();
+      await Promise.all([...activeHandles.values()].map((e) => e.handle.close()));
       activeHandles.clear();
       repository.close();
     },
@@ -586,17 +937,41 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   registry.register('session-runtime', 'listAvailableHarnesses', async () => service.listAvailableHarnesses());
   registry.register('session-runtime', 'createSession', (ctx, i) => service.createSession(ctx, i as CreateSessionInput));
   registry.register('session-runtime', 'getSession', (ctx, i) => service.getSession(ctx, i as { sessionId: string }));
+  registry.register('session-runtime', 'updateSession', (ctx, i) => service.updateSession(ctx, i as UpdateSessionInput));
+  registry.register('session-runtime', 'deleteSession', (ctx, i) =>
+    service.deleteSession(ctx, i as { sessionId: string }),
+  );
   registry.register('session-runtime', 'listSessions', (ctx, i) =>
     service.listSessions(ctx, i as { limit?: number } | undefined),
   );
+  registry.register('session-runtime', 'getSessionRunState', (ctx, i) =>
+    service.getSessionRunState(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'getSessionStats', (ctx, i) =>
+    service.getSessionStats(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'compactSession', (ctx, i) =>
+    service.compactSession(ctx, i as { sessionId: string; customInstructions?: string }),
+  );
   registry.register('session-runtime', 'sendTurn', (ctx, i) =>
-    service.sendTurn(ctx, i as { sessionId: string; prompt: string; dispatchEpoch?: number }),
+    service.sendTurn(
+      ctx,
+      i as {
+        sessionId: string;
+        prompt: string;
+        attachments?: Array<{ name: string; mimeType: string; dataUrl?: string; textExcerpt?: string }>;
+        dispatchEpoch?: number;
+      },
+    ),
   );
   registry.register('session-runtime', 'steerTurn', (ctx, i) =>
     service.steerTurn(ctx, i as { sessionId: string; message: string }),
   );
   registry.register('session-runtime', 'interruptTurn', (ctx, i) =>
     service.interruptTurn(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'idleReleaseSession', (ctx, i) =>
+    service.idleReleaseSession(ctx, i as { sessionId: string }),
   );
   registry.register('session-runtime', 'closeSession', (ctx, i) =>
     service.closeSession(ctx, i as { sessionId: string }),
@@ -611,7 +986,10 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
     service.listEvents(ctx, i as { sessionId: string; afterSeq?: number }),
   );
   registry.register('session-runtime', 'resolveApproval', (ctx, i) =>
-    service.resolveApproval(ctx, i as { approvalId: string; decision: 'approved' | 'denied'; reason?: string }),
+    service.resolveApproval(
+      ctx,
+      i as { approvalId: string; decision: 'approved' | 'denied'; scope?: 'once' | 'session'; reason?: string },
+    ),
   );
   registry.register('session-runtime', 'listPendingApprovals', (ctx, i) =>
     service.listPendingApprovals(ctx, i as { sessionId?: string } | undefined),
@@ -621,5 +999,8 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   );
   registry.register('session-runtime', 'answerAsyncQuestion', (ctx, i) =>
     service.answerAsyncQuestion(ctx, i as { questionId: string; answer: string }),
+  );
+  registry.register('session-runtime', 'listPendingQuestions', (ctx, i) =>
+    service.listPendingQuestions(ctx, i as { sessionId?: string } | undefined),
   );
 }

@@ -8,8 +8,12 @@ export type PermissionVerdict =
   | { decision: 'require_approval'; reason: string; riskLevel: 'high' | 'critical' };
 
 const READ_ONLY_TOOLS = new Set(['read', 'read_file', 'grep', 'glob', 'find', 'ls', 'list_files', 'search']);
-const SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh|\.aws|\.kube|\.env(?:\.[^\\/\s]+)?|master\.key(?:\.dpapi)?|local_access_token|solo\.sqlite)(?:$|[\\/])/i;
-const EXTERNAL_WRITE_CMD_RE = /\b(?:git\s+push|gh\s+pr\s+create|rm\s+-rf\s+\/|drop\s+table)\b/i;
+const SENSITIVE_PATH_RE =
+  /(?:^|[\\/\s"'`])(?:\.ssh|\.aws|\.kube|\.gnupg|\.env(?:\.[^\\/\s"'`]+)?|master\.key(?:\.dpapi)?|local_access_token|solo\.sqlite|\/etc\/(?:passwd|shadow|sudoers)|id_rsa|id_ed25519)(?:$|[\\/\s"'`])/i;
+const EXTERNAL_WRITE_CMD_RE =
+  /\b(?:git\s+push(?:\s+--force|\s+-f)?|git\s+reset\s+--hard|gh\s+pr\s+(?:create|merge)|rm\s+-[a-z]*r[a-z]*f|remove-item\b[^\n]*-recurse|del\s+\/[sfq]|format\s+[a-z]:|mkfs\b|dd\s+if=|chmod\s+777|shutdown\b|drop\s+table|truncate\s+table)\b|(?:curl|wget|irm|invoke-webrequest)\b[^\n|]*\|\s*(?:sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b/i;
+const SHELL_TRAVERSAL_RE = /(?:^|[\s"'`])(?:\.\.[\\/]){2,}|(?:^|[\s"'`])~[\\/]\.(?:ssh|aws|kube|config)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%/i;
+const SHELL_ABS_WRITE_RE = /(?:>>?|\b(?:Set-Content|Out-File|Add-Content|tee)\b)\s+["']?(?:[A-Za-z]:[\\/]|\/(?:etc|usr|var|root|home)\/)/i;
 
 function isInsideWorkingDir(workingDir: string, targetPath: string): boolean {
   const rel = path.relative(path.resolve(workingDir), path.resolve(workingDir, targetPath));
@@ -32,15 +36,16 @@ export function evaluateToolPermission(opts: {
   workingDir: string;
   toolName: string;
   input: unknown;
+  sessionAllowedTools?: ReadonlySet<string>;
 }): PermissionVerdict {
-  const { permissionMode, workingDir, toolName, input } = opts;
+  const { permissionMode, workingDir, toolName, input, sessionAllowedTools } = opts;
   const paths = extractCandidatePaths(input);
   const cmdText =
     input && typeof input === 'object' && typeof (input as { command?: unknown }).command === 'string'
       ? (input as { command: string }).command
       : '';
 
-  // 1. Sensitive credential paths are hard-protected across ALL permission tiers.
+  // 1. Sensitive credential paths are hard-protected across ALL permission tiers (never bypassed by session allowlist).
   for (const p of paths) {
     if (SENSITIVE_PATH_RE.test(p)) {
       if (permissionMode === 'read-only') {
@@ -53,10 +58,10 @@ export function evaluateToolPermission(opts: {
       };
     }
   }
-  if (cmdText && SENSITIVE_PATH_RE.test(cmdText)) {
+  if (cmdText && (SENSITIVE_PATH_RE.test(cmdText) || SHELL_TRAVERSAL_RE.test(cmdText))) {
     return permissionMode === 'read-only'
-      ? { decision: 'deny', reason: 'Command references sensitive credential path in read-only mode', riskLevel: 'critical' }
-      : { decision: 'require_approval', reason: 'Command references sensitive credential path', riskLevel: 'critical' };
+      ? { decision: 'deny', reason: 'Command references sensitive or out-of-scope credential path in read-only mode', riskLevel: 'critical' }
+      : { decision: 'require_approval', reason: 'Command references sensitive or parent-traversal path', riskLevel: 'critical' };
   }
 
   // 2. read-only mode blocks all write/execution tools
@@ -72,9 +77,11 @@ export function evaluateToolPermission(opts: {
     return { decision: 'allow', audit: true };
   }
 
-  // 4. workspace-write: allow inside workingDir, require approval outside or on external writes
+  // 4. workspace-write: allow inside workingDir, require approval outside or on external/destructive writes
+  const sessionAllow = sessionAllowedTools?.has(toolName.toLowerCase()) ?? false;
   for (const p of paths) {
     if (!isInsideWorkingDir(workingDir, p)) {
+      if (sessionAllow) return { decision: 'allow', audit: true };
       return {
         decision: 'require_approval',
         reason: `Path "${p}" escapes workspace boundary "${workingDir}"`,
@@ -82,10 +89,10 @@ export function evaluateToolPermission(opts: {
       };
     }
   }
-  if (cmdText && EXTERNAL_WRITE_CMD_RE.test(cmdText)) {
+  if (cmdText && (EXTERNAL_WRITE_CMD_RE.test(cmdText) || SHELL_ABS_WRITE_RE.test(cmdText))) {
     return {
       decision: 'require_approval',
-      reason: `External/destructive command "${cmdText.slice(0, 80)}" requires approval`,
+      reason: `External or destructive command "${cmdText.slice(0, 80)}" requires approval`,
       riskLevel: 'high',
     };
   }

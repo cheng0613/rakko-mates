@@ -5,6 +5,15 @@ export interface AdapterCapabilities {
   supportsResume: boolean;
   supportsNativeMcp: boolean;
   supportsPolicyHook: boolean;
+  supportsCompact?: boolean;
+}
+
+export interface AdapterSessionStats {
+  inputTokens: number;
+  outputTokens: number;
+  contextTokens: number;
+  contextWindow: number;
+  messageCount: number;
 }
 
 export interface McpEndpointSpec {
@@ -56,6 +65,8 @@ export interface AdapterSessionHandle {
     opts?: { dispatchEpoch?: number },
   ): Promise<void>;
   steer?(message: string): Promise<{ accepted: boolean; reason?: string }>;
+  compact?(customInstructions?: string): Promise<{ compacted: boolean; summary?: string }>;
+  getStats?(): Promise<AdapterSessionStats>;
   interrupt(): Promise<void>;
   close(): Promise<void>;
 }

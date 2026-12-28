@@ -38,7 +38,9 @@ import {
   createOpenAiHttpExecutor,
   createOpenAiHttpStreamExecutor,
   decodeSseChunk,
+  encodeOpenAiSseChunk,
   registerModelGatewayEndpoints,
+  translateOpenAiChatRequestForProtocol,
   type CanonicalUsage,
   type ModelGatewayService,
   type ProviderRouteSpec,
@@ -53,6 +55,7 @@ import {
   createAcpAdapter,
   createClaudeCodeAdapter,
   createCodexAdapter,
+  createOpenCodeAdapter,
   createSessionRuntimeService,
   registerSessionRuntimeEndpoints,
   type AgentAdapter,
@@ -240,6 +243,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
 
   const sessionAdapters: Partial<Record<RuntimeKind, AgentAdapter>> = {
     pi: piAdapter,
+    opencode: createOpenCodeAdapter(),
     'claude-code': createClaudeCodeAdapter(),
     codex: createCodexAdapter(),
     acp: createAcpAdapter(),
@@ -256,11 +260,20 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       const { sessionToken } = await modelGateway.issueSessionToken(ctx, {
         sessionId: session.id,
         allowedGroups: ['fast', 'standard', 'expert', 'vision-cua'],
+        ttlMs: 60 * 60 * 1000,
       });
       return {
         proxyAuth: { baseUrl: `${activeBaseUrl}/proxy/v1`, sessionToken },
         policyEndpointUrl: `${activeBaseUrl}/policy/check`,
       };
+    },
+    onAuditLog: async (ctx, ev) => {
+      await identityTeam.appendAuditLog(ctx, {
+        action: ev.action,
+        resourceType: ev.targetType,
+        resourceId: ev.targetId,
+        ...(ev.metadata ? { metadata: ev.metadata } : {}),
+      });
     },
     eventBus,
     onLiveDelta: (sid, ev) => emitEphemeralSessionDelta(sid, ev),
@@ -350,9 +363,12 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
-    // Transparent zero-key OpenAI-compatible streaming proxy for managed Pi & external harnesses (RT-03).
+    // Transparent zero-key multi-protocol streaming proxy with pre-call budget cap & 429/5xx fallback (RT-03 / RT-04 / RT-05 / SVC-07).
     if (req.method === 'POST' && url.pathname === '/proxy/v1/chat/completions') {
       void (async () => {
+        const proxyCtx = db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent));
+        let budgetReservation: { reservedScopes: Array<{ scopeKind: 'org' | 'workspace' | 'user' | 'run'; scopeId: string; periodKey: string }>; estimatedMicros: number } | null = null;
+        let settled = false;
         try {
           const rawSessionToken =
             typeof req.headers['x-rakko-session-token'] === 'string'
@@ -363,108 +379,212 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const chunks: Buffer[] = [];
           for await (const c of req) chunks.push(c as Buffer);
           const reqBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-          const { token, route } = modelGateway.resolveRouteForProxy(
+          const { token, candidates } = modelGateway.resolveRoutesForProxy(
             rawSessionToken,
             typeof reqBody.model === 'string' ? reqBody.model : undefined,
           );
 
-          const isStream = reqBody.stream === true;
-          const forwardBody: Record<string, unknown> = {
-            ...reqBody,
-            model: route.modelId,
-            ...(isStream ? { stream_options: { include_usage: true } } : {}),
-          };
-          const upstreamHeaders: Record<string, string> = {
-            'content-type': 'application/json',
-            ...(isStream ? { accept: 'text/event-stream' } : {}),
-            ...(route.apiKey ? { authorization: `Bearer ${route.apiKey}` } : {}),
-          };
-
-          const upstreamResp = await fetch(`${route.baseUrl!.replace(/\/$/, '')}/chat/completions`, {
-            method: 'POST',
-            headers: upstreamHeaders,
-            body: JSON.stringify(forwardBody),
+          // Pre-call atomic 4-level budget reservation (hard cap BEFORE calling upstream)
+          budgetReservation = modelGateway.reserveProxyBudget(proxyCtx, {
+            ...(token.rootRunId ? { rootRunId: token.rootRunId } : {}),
+            estimatedMicros: 5_000,
           });
 
-          if (!upstreamResp.ok || !upstreamResp.body) {
-            const errText = await upstreamResp.text().catch(() => '');
-            const safeErr = route.apiKey ? errText.split(route.apiKey).join('[REDACTED]') : errText;
-            res.writeHead(upstreamResp.status || 502, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ error: { message: safeErr || `Upstream HTTP ${upstreamResp.status}` } }));
+          const isStream = reqBody.stream === true;
+          let lastStatus = 502;
+          let lastError = 'All upstream providers failed';
+
+          for (const route of candidates) {
+            const forwardBody = translateOpenAiChatRequestForProtocol(route.protocol, route.modelId, reqBody, isStream);
+            const base = route.baseUrl!.replace(/\/$/, '');
+            const upstreamHeaders: Record<string, string> = {
+              'content-type': 'application/json',
+              ...(isStream ? { accept: 'text/event-stream' } : {}),
+            };
+            let upstreamUrl: string;
+            if (route.protocol === 'anthropic-messages') {
+              upstreamUrl = `${base}/messages`;
+              if (route.apiKey) upstreamHeaders['x-api-key'] = route.apiKey;
+              upstreamHeaders['anthropic-version'] = '2023-06-01';
+            } else if (route.protocol === 'gemini-native') {
+              const method = isStream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+              const keySuffix = route.apiKey ? `${method.includes('?') ? '&' : '?'}key=${encodeURIComponent(route.apiKey)}` : '';
+              upstreamUrl = `${base}/models/${encodeURIComponent(route.modelId)}:${method}${keySuffix}`;
+            } else {
+              upstreamUrl = `${base}/chat/completions`;
+              if (route.apiKey) upstreamHeaders.authorization = `Bearer ${route.apiKey}`;
+            }
+
+            let upstreamResp: Response;
+            try {
+              upstreamResp = await fetch(upstreamUrl, {
+                method: 'POST',
+                headers: upstreamHeaders,
+                body: JSON.stringify(forwardBody),
+              });
+            } catch (fetchErr) {
+              lastStatus = 503;
+              lastError = fetchErr instanceof Error ? fetchErr.message : 'Upstream unreachable';
+              continue;
+            }
+
+            if (!upstreamResp.ok || !upstreamResp.body) {
+              const errText = await upstreamResp.text().catch(() => '');
+              lastStatus = upstreamResp.status || 502;
+              lastError = route.apiKey ? errText.split(route.apiKey).join('[REDACTED]') : errText;
+              if (lastStatus === 429 || lastStatus >= 500) {
+                continue; // Fallback to next candidate route
+              }
+              break;
+            }
+
+            let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+            if (isStream) {
+              res.writeHead(200, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-cache',
+                connection: 'keep-alive',
+              });
+              const reader = upstreamResp.body.getReader();
+              const decoder = new TextDecoder('utf-8');
+              let sseBuf = '';
+              let toolIdx = 0;
+              const synthId = `chatcmpl_${Date.now()}`;
+
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (route.protocol === 'openai-chat') {
+                  res.write(Buffer.from(value));
+                }
+                sseBuf += decoder.decode(value, { stream: true });
+                let nl: number;
+                while ((nl = sseBuf.indexOf('\n')) !== -1) {
+                  const line = sseBuf.slice(0, nl).replace(/\r$/, '');
+                  sseBuf = sseBuf.slice(nl + 1);
+                  if (!line.startsWith('data:')) continue;
+                  const payload = line.slice(5).trim();
+                  if (!payload || payload === '[DONE]') continue;
+                  try {
+                    const parsed = JSON.parse(payload) as Record<string, unknown>;
+                    for (const c of decodeSseChunk(route.protocol, parsed)) {
+                      if (c.kind === 'usage') {
+                        usage = {
+                          inputTokens: c.usage.inputTokens || usage.inputTokens,
+                          outputTokens: c.usage.outputTokens || usage.outputTokens,
+                          cacheReadTokens: c.usage.cacheReadTokens || usage.cacheReadTokens,
+                          cacheWriteTokens: c.usage.cacheWriteTokens || usage.cacheWriteTokens,
+                        };
+                      }
+                      if (route.protocol !== 'openai-chat') {
+                        const frame = encodeOpenAiSseChunk(synthId, route.modelId, c, c.kind === 'tool_call' ? toolIdx++ : 0);
+                        if (frame) res.write(frame);
+                      }
+                    }
+                  } catch {
+                    // Ignore non-JSON SSE keepalives
+                  }
+                }
+              }
+              if (route.protocol !== 'openai-chat') {
+                res.write('data: [DONE]\n\n');
+              }
+              res.end();
+            } else {
+              const rawRespText = await upstreamResp.text();
+              if (route.protocol === 'openai-chat') {
+                try {
+                  const parsed = JSON.parse(rawRespText) as {
+                    usage?: {
+                      prompt_tokens?: number;
+                      completion_tokens?: number;
+                      prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+                    };
+                  };
+                  if (parsed.usage) {
+                    usage = {
+                      inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
+                      outputTokens: Number(parsed.usage.completion_tokens ?? 0),
+                      cacheReadTokens: Number(parsed.usage.prompt_tokens_details?.cached_tokens ?? 0),
+                      cacheWriteTokens: Number(parsed.usage.prompt_tokens_details?.cache_write_tokens ?? 0),
+                    };
+                  }
+                } catch {
+                  // Pass through raw response
+                }
+                res.writeHead(upstreamResp.status, { 'content-type': 'application/json' });
+                res.end(rawRespText);
+              } else {
+                // Non-stream Anthropic / Gemini -> OpenAI JSON
+                let text = '';
+                const parsed = JSON.parse(rawRespText) as Record<string, unknown>;
+                for (const c of decodeSseChunk(route.protocol, parsed)) {
+                  if (c.kind === 'text_delta') text += c.text;
+                  else if (c.kind === 'usage') usage = c.usage;
+                }
+                if (route.protocol === 'anthropic-messages' && Array.isArray(parsed.content)) {
+                  for (const blk of parsed.content as Array<Record<string, unknown>>) {
+                    if (blk.type === 'text' && typeof blk.text === 'string') text += blk.text;
+                  }
+                  const u = parsed.usage as Record<string, unknown> | undefined;
+                  if (u) {
+                    usage = {
+                      inputTokens: Number(u.input_tokens ?? 0),
+                      outputTokens: Number(u.output_tokens ?? 0),
+                      cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
+                      cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
+                    };
+                  }
+                }
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    id: `chatcmpl_${Date.now()}`,
+                    object: 'chat.completion',
+                    model: route.modelId,
+                    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: usage.inputTokens, completion_tokens: usage.outputTokens },
+                  }),
+                );
+              }
+            }
+
+            const costMicros = calculateCostMicros(route, usage);
+            await modelGateway.settleProxyBudget(proxyCtx, {
+              reservedScopes: budgetReservation.reservedScopes,
+              estimatedMicros: budgetReservation.estimatedMicros,
+              actualMicros: costMicros,
+              ledger: {
+                sessionId: token.sessionId,
+                ...(token.rootRunId ? { rootRunId: token.rootRunId } : {}),
+                providerId: route.providerId,
+                modelId: route.modelId,
+                usage,
+              },
+            });
+            settled = true;
             return;
           }
 
-          let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-          if (isStream) {
-            res.writeHead(200, {
-              'content-type': 'text/event-stream; charset=utf-8',
-              'cache-control': 'no-cache',
-              connection: 'keep-alive',
-            });
-            const reader = upstreamResp.body.getReader();
-            const decoder = new TextDecoder('utf-8');
-            let sseBuf = '';
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              res.write(Buffer.from(value));
-              sseBuf += decoder.decode(value, { stream: true });
-              let nl: number;
-              while ((nl = sseBuf.indexOf('\n')) !== -1) {
-                const line = sseBuf.slice(0, nl).replace(/\r$/, '');
-                sseBuf = sseBuf.slice(nl + 1);
-                if (!line.startsWith('data:')) continue;
-                const payload = line.slice(5).trim();
-                if (!payload || payload === '[DONE]') continue;
-                try {
-                  const parsed = JSON.parse(payload) as Record<string, unknown>;
-                  for (const c of decodeSseChunk('openai-chat', parsed)) {
-                    if (c.kind === 'usage') usage = c.usage;
-                  }
-                } catch {
-                  // Ignore non-JSON SSE keepalives
-                }
-              }
-            }
-            res.end();
-          } else {
-            const rawRespText = await upstreamResp.text();
-            try {
-              const parsed = JSON.parse(rawRespText) as {
-                usage?: {
-                  prompt_tokens?: number;
-                  completion_tokens?: number;
-                  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
-                };
-              };
-              if (parsed.usage) {
-                usage = {
-                  inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
-                  outputTokens: Number(parsed.usage.completion_tokens ?? 0),
-                  cacheReadTokens: Number(parsed.usage.prompt_tokens_details?.cached_tokens ?? 0),
-                  cacheWriteTokens: Number(parsed.usage.prompt_tokens_details?.cache_write_tokens ?? 0),
-                };
-              }
-            } catch {
-              // Pass through raw response
-            }
-            res.writeHead(upstreamResp.status, { 'content-type': 'application/json' });
-            res.end(rawRespText);
-          }
-
-          const costMicros = calculateCostMicros(route, usage);
-          await modelGateway.recordPassthroughUsage(
-            db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)),
-            {
-              sessionId: token.sessionId,
-              ...(token.rootRunId ? { rootRunId: token.rootRunId } : {}),
-              providerId: route.providerId,
-              modelId: route.modelId,
-              usage,
-              costMicros,
-            },
-          );
+          // All routes failed -> release full budget reservation
+          await modelGateway.settleProxyBudget(proxyCtx, {
+            reservedScopes: budgetReservation.reservedScopes,
+            estimatedMicros: budgetReservation.estimatedMicros,
+            actualMicros: 0,
+          });
+          settled = true;
+          res.writeHead(lastStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: lastError || `Upstream HTTP ${lastStatus}` } }));
         } catch (err) {
+          if (budgetReservation && !settled) {
+            await modelGateway
+              .settleProxyBudget(proxyCtx, {
+                reservedScopes: budgetReservation.reservedScopes,
+                estimatedMicros: budgetReservation.estimatedMicros,
+                actualMicros: 0,
+              })
+              .catch(() => {});
+          }
           const rk = toRakkoError(err);
           if (!res.headersSent) {
             res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });

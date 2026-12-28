@@ -353,3 +353,229 @@ export function encodeClientResponse(protocol: ModelProtocol, resp: CanonicalLlm
     },
   };
 }
+
+function flattenContentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+        return (part as { text: string }).text;
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Translates an incoming OpenAI Chat Completions payload (including tools & tool_calls)
+ * into the target upstream wire payload for OpenAI / Anthropic / Gemini proxy bridging.
+ */
+export function translateOpenAiChatRequestForProtocol(
+  protocol: ModelProtocol,
+  modelId: string,
+  reqBody: Record<string, unknown>,
+  stream: boolean,
+): Record<string, unknown> {
+  if (protocol === 'openai-chat') {
+    return {
+      ...reqBody,
+      model: modelId,
+      ...(stream ? { stream: true, stream_options: { include_usage: true } } : { stream: false }),
+    };
+  }
+
+  const rawMessages = (Array.isArray(reqBody.messages) ? reqBody.messages : []) as Array<Record<string, unknown>>;
+  const systemParts: string[] = [];
+  const nonSystem: Array<Record<string, unknown>> = [];
+  for (const m of rawMessages) {
+    if (m.role === 'system' || m.role === 'developer') {
+      const t = flattenContentText(m.content);
+      if (t) systemParts.push(t);
+    } else {
+      nonSystem.push(m);
+    }
+  }
+  const systemText = systemParts.join('\n\n');
+  const rawTools = (Array.isArray(reqBody.tools) ? reqBody.tools : []) as Array<{
+    function?: { name?: string; description?: string; parameters?: Record<string, unknown> };
+  }>;
+
+  if (protocol === 'anthropic-messages') {
+    const messages = nonSystem.map((m) => {
+      if (m.role === 'tool') {
+        return {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: String(m.tool_call_id ?? 'call_0'),
+              content: flattenContentText(m.content),
+            },
+          ],
+        };
+      }
+      const blocks: Array<Record<string, unknown>> = [];
+      const text = flattenContentText(m.content);
+      if (text) blocks.push({ type: 'text', text });
+      const toolCalls = Array.isArray(m.tool_calls) ? (m.tool_calls as Array<Record<string, unknown>>) : [];
+      for (const tc of toolCalls) {
+        const fn = (tc.function ?? {}) as Record<string, unknown>;
+        let parsedInput: Record<string, unknown> = {};
+        try {
+          parsedInput = JSON.parse(String(fn.arguments ?? '{}')) as Record<string, unknown>;
+        } catch {
+          parsedInput = {};
+        }
+        blocks.push({
+          type: 'tool_use',
+          id: String(tc.id ?? 'call_0'),
+          name: String(fn.name ?? ''),
+          input: parsedInput,
+        });
+      }
+      return {
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: blocks.length > 0 ? blocks : [{ type: 'text', text: '' }],
+      };
+    });
+    const tools = rawTools
+      .filter((t) => Boolean(t.function?.name))
+      .map((t) => ({
+        name: t.function!.name!,
+        description: t.function?.description ?? '',
+        input_schema: t.function?.parameters ?? { type: 'object', properties: {} },
+      }));
+    return {
+      model: modelId,
+      max_tokens: typeof reqBody.max_tokens === 'number' ? reqBody.max_tokens : 4096,
+      ...(systemText ? { system: systemText } : {}),
+      messages,
+      ...(tools.length > 0 ? { tools } : {}),
+      ...(typeof reqBody.temperature === 'number' ? { temperature: reqBody.temperature } : {}),
+      stream,
+    };
+  }
+
+  // gemini-native
+  const contents = nonSystem.map((m) => {
+    const parts: Array<Record<string, unknown>> = [];
+    if (m.role === 'tool') {
+      parts.push({
+        functionResponse: {
+          name: String(m.name ?? 'tool'),
+          response: { output: flattenContentText(m.content) },
+        },
+      });
+      return { role: 'user', parts };
+    }
+    const text = flattenContentText(m.content);
+    if (text) parts.push({ text });
+    const toolCalls = Array.isArray(m.tool_calls) ? (m.tool_calls as Array<Record<string, unknown>>) : [];
+    for (const tc of toolCalls) {
+      const fn = (tc.function ?? {}) as Record<string, unknown>;
+      let args: Record<string, unknown> = {};
+      try {
+        args = JSON.parse(String(fn.arguments ?? '{}')) as Record<string, unknown>;
+      } catch {
+        args = {};
+      }
+      parts.push({ functionCall: { name: String(fn.name ?? ''), args } });
+    }
+    return { role: m.role === 'assistant' ? 'model' : 'user', parts: parts.length ? parts : [{ text: '' }] };
+  });
+  const functionDeclarations = rawTools
+    .filter((t) => Boolean(t.function?.name))
+    .map((t) => ({
+      name: t.function!.name!,
+      description: t.function?.description ?? '',
+      ...(t.function?.parameters ? { parameters: t.function.parameters } : {}),
+    }));
+  return {
+    ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+    contents,
+    ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+    generationConfig: {
+      ...(typeof reqBody.max_tokens === 'number' ? { maxOutputTokens: reqBody.max_tokens } : {}),
+      ...(typeof reqBody.temperature === 'number' ? { temperature: reqBody.temperature } : {}),
+    },
+  };
+}
+
+/** Re-encodes a canonical stream chunk into an OpenAI `chat.completion.chunk` SSE frame. */
+export function encodeOpenAiSseChunk(
+  id: string,
+  model: string,
+  chunk: CanonicalStreamChunk,
+  toolCallIdx = 0,
+): string | null {
+  if (chunk.kind === 'text_delta') {
+    return `data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      model,
+      choices: [{ index: 0, delta: { content: chunk.text }, finish_reason: null }],
+    })}\n\n`;
+  }
+  if (chunk.kind === 'thinking_delta') {
+    return `data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      model,
+      choices: [{ index: 0, delta: { reasoning_content: chunk.text }, finish_reason: null }],
+    })}\n\n`;
+  }
+  if (chunk.kind === 'tool_call') {
+    return `data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: toolCallIdx,
+                id: chunk.toolCall.id,
+                type: 'function',
+                function: { name: chunk.toolCall.name, arguments: chunk.toolCall.argumentsJson },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    })}\n\n`;
+  }
+  if (chunk.kind === 'usage') {
+    return `data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      model,
+      choices: [],
+      usage: {
+        prompt_tokens: chunk.usage.inputTokens,
+        completion_tokens: chunk.usage.outputTokens,
+        prompt_tokens_details: { cached_tokens: chunk.usage.cacheReadTokens },
+      },
+    })}\n\n`;
+  }
+  if (chunk.kind === 'done') {
+    return `data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {},
+          finish_reason: chunk.stopReason === 'max_tokens' ? 'length' : chunk.stopReason,
+        },
+      ],
+    })}\n\n`;
+  }
+  return null;
+}
