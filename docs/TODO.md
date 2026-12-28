@@ -44,7 +44,7 @@
 
 ## M1 · Pi 单会话闭环 + Model Gateway + 本机工作区（2 ~ 3 周）
 
-- [ ] **M1-01 · `services/identity-team`（Solo 模式）**：实现固定本地租户、基础 `audit_logs`、AES-256-GCM 静态凭据加密（Windows DPAPI / macOS Keychain / Linux libsecret）（**SEC-02、SEC-04**）
+- [x] **M1-01 · `services/identity-team`（Solo 模式）**：实现固定本地租户、基础 `audit_logs`、AES-256-GCM 静态凭据加密（Windows DPAPI / macOS Keychain / Linux libsecret）（**SEC-02、SEC-04**）
 - [ ] **M1-02 · Solo 本机安全回环防线**：强制监听 `127.0.0.1` + `local_access_token`（`0600` 文件）+ `Host` / WS `Origin` 白名单阻断跨站与 DNS Rebinding（**SEC-01**）
 - [ ] **M1-03 · `services/model-gateway`（单机 TS 实现）**：
   - 短期 `sessionToken` 签发与校验（子进程零真实 Key，**RT-03**）
