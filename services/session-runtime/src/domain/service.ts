@@ -29,6 +29,7 @@ import { ToolLoopGuard, evaluateToolPermission } from '../policy/guards.js';
 export interface RuntimeSessionBindings {
   proxyAuth?: { baseUrl: string; sessionToken: string };
   policyEndpointUrl?: string;
+  forgeEndpointUrl?: string;
 }
 
 export interface SessionAuditEvent {
@@ -280,6 +281,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(session.nativeSessionId ? { resumeNativeSessionId: session.nativeSessionId } : {}),
       ...(effectiveProxy ? { proxyAuth: effectiveProxy } : {}),
       ...(bindings.policyEndpointUrl ? { policyEndpointUrl: bindings.policyEndpointUrl } : {}),
+      ...(bindings.forgeEndpointUrl ? { forgeEndpointUrl: bindings.forgeEndpointUrl } : {}),
     });
     activeHandles.set(session.id, {
       handle,

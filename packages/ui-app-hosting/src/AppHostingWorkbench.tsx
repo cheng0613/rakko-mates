@@ -3,7 +3,13 @@ import {
   microsToUsd,
   usdToMicros,
   type AppChannel,
+  type AppGitBindingSummary,
+  type AppGitProviderSummary,
   type AppPreflightReport,
+  type AppSpaceSummary,
+  type AppTemplateKind,
+  type GitProviderKind,
+  type GitRepoVisibility,
   type HostedAppInstallSummary,
   type HostedAppReleaseSummary,
   type HostedAppShareLinkSummary,
@@ -52,14 +58,40 @@ export function AppHostingWorkbench({
   onInstallsChanged,
   invokeRpc,
 }: AppHostingWorkbenchProps) {
-  const [tab, setTab] = useState<'market' | 'publish' | 'manage'>('market');
+  const [tab, setTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [apps, setApps] = useState<HostedAppSummary[]>([]);
   const [installs, setInstalls] = useState<HostedAppInstallSummary[]>([]);
+  const [spaces, setSpaces] = useState<AppSpaceSummary[]>([]);
+  const [gitProviders, setGitProviders] = useState<AppGitProviderSummary[]>([]);
+  const [gitBindings, setGitBindings] = useState<AppGitBindingSummary[]>([]);
   const [selectedAppId, setSelectedAppId] = useState<string>('');
   const [releases, setReleases] = useState<HostedAppReleaseSummary[]>([]);
   const [shareLinks, setShareLinks] = useState<HostedAppShareLinkSummary[]>([]);
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Space & GitHub/GitLab provider configuration state (APP-11)
+  const [spaceName, setSpaceName] = useState('默认应用空间');
+  const [spaceSlug, setSpaceSlug] = useState('personal');
+  const [spaceProviderId, setSpaceProviderId] = useState('');
+  const [spaceNamespace, setSpaceNamespace] = useState('');
+  const [spaceVisibility, setSpaceVisibility] = useState<GitRepoVisibility>('private');
+  const [spaceAutoSyncDefault, setSpaceAutoSyncDefault] = useState(true);
+
+  const [gpKind, setGpKind] = useState<GitProviderKind>('github');
+  const [gpName, setGpName] = useState('');
+  const [gpBaseUrl, setGpBaseUrl] = useState('');
+  const [gpNamespace, setGpNamespace] = useState('');
+  const [gpVisibility, setGpVisibility] = useState<GitRepoVisibility>('private');
+  const [gpToken, setGpToken] = useState('');
+
+  // Create Space App form
+  const [newAppName, setNewAppName] = useState('');
+  const [newAppSlug, setNewAppSlug] = useState('');
+  const [newAppDesc, setNewAppDesc] = useState('');
+  const [newAppTemplate, setNewAppTemplate] = useState<AppTemplateKind>('ai-app');
+  const [newAppCreateRemote, setNewAppCreateRemote] = useState(true);
+  const [newAppAutoSync, setNewAppAutoSync] = useState(true);
 
   // Active running app preview mode (sidebar full stage vs chat-card adaptive height preview)
   const [previewSurface, setPreviewSurface] = useState<'sidebar' | 'chat-card'>('sidebar');
@@ -91,12 +123,27 @@ export function AppHostingWorkbench({
   const refreshCore = useCallback(async () => {
     if (!connected) return;
     try {
-      const [appList, installList] = await Promise.all([
+      const [appList, installList, spaceList, providerList, bindingList] = await Promise.all([
         invokeRpc<HostedAppSummary[]>('app-hosting.listApps', {}),
         invokeRpc<HostedAppInstallSummary[]>('app-hosting.listInstalls', {}),
+        invokeRpc<AppSpaceSummary[]>('app-hosting.listSpaces', {}).catch(() => []),
+        invokeRpc<AppGitProviderSummary[]>('app-hosting.listGitProviders', {}).catch(() => []),
+        invokeRpc<AppGitBindingSummary[]>('app-hosting.listGitBindings', {}).catch(() => []),
       ]);
       setApps(appList);
       setInstalls(installList);
+      setSpaces(spaceList);
+      setGitProviders(providerList);
+      setGitBindings(bindingList);
+      const firstSpace = spaceList[0];
+      if (firstSpace) {
+        setSpaceSlug(firstSpace.slug);
+        setSpaceName(firstSpace.name);
+        setSpaceProviderId(firstSpace.gitProviderId ?? '');
+        setSpaceNamespace(firstSpace.gitNamespace ?? '');
+        setSpaceVisibility(firstSpace.defaultRepoVisibility);
+        setSpaceAutoSyncDefault(firstSpace.autoSyncDefault);
+      }
       onInstallsChanged?.(installList);
       setSelectedAppId((prev) => prev || appList[0]?.id || '');
     } catch (err) {
@@ -390,6 +437,131 @@ export function AppHostingWorkbench({
     }
   };
 
+  const handleSaveSpace = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const current = spaces[0];
+      await invokeRpc('app-hosting.saveSpace', {
+        ...(current ? { id: current.id } : {}),
+        slug: spaceSlug.trim() || 'personal',
+        name: spaceName.trim() || '默认应用空间',
+        gitProviderId: spaceProviderId || null,
+        gitNamespace: spaceNamespace.trim() || null,
+        defaultRepoVisibility: spaceVisibility,
+        autoSyncDefault: spaceAutoSyncDefault,
+      });
+      await refreshCore();
+      setNotice({ kind: 'info', text: `已保存托管空间「${spaceName.trim() || spaceSlug}」配置` });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveGitProvider = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const saved = await invokeRpc<AppGitProviderSummary>('app-hosting.saveGitProvider', {
+        kind: gpKind,
+        name: gpName.trim() || `${gpKind.toUpperCase()} 托管源`,
+        baseUrl: gpBaseUrl.trim() || undefined,
+        defaultNamespace: gpNamespace.trim(),
+        defaultVisibility: gpVisibility,
+        token: gpToken.trim() || undefined,
+      });
+      setGpToken('');
+      setSpaceProviderId((prev) => prev || saved.id);
+      await refreshCore();
+      setNotice({ kind: 'info', text: `已加密保存 Git 托管连接「${saved.name}」(${saved.webBaseUrl})` });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestGitProvider = async (providerId?: string) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await invokeRpc<{ ok: boolean; latencyMs: number; message: string }>('app-hosting.testGitProvider', {
+        ...(providerId ? { providerId } : { kind: gpKind, baseUrl: gpBaseUrl.trim() || undefined, defaultNamespace: gpNamespace.trim(), token: gpToken.trim() }),
+      });
+      setNotice({ kind: res.ok ? 'info' : 'error', text: `${res.message} (${res.latencyMs}ms)` });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateSpaceApp = async () => {
+    if (!newAppSlug.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await invokeRpc<{
+        app: HostedAppSummary;
+        binding: AppGitBindingSummary;
+      }>('app-hosting.createSpaceApp', {
+        ...(spaces[0] ? { spaceId: spaces[0].id } : {}),
+        slug: newAppSlug.trim(),
+        name: newAppName.trim() || newAppSlug.trim(),
+        description: newAppDesc.trim() || undefined,
+        templateKind: newAppTemplate,
+        ...(spaceProviderId ? { gitProviderId: spaceProviderId } : {}),
+        ...(spaceNamespace.trim() ? { gitNamespace: spaceNamespace.trim() } : {}),
+        repoVisibility: spaceVisibility,
+        createRemoteRepo: newAppCreateRemote && Boolean(spaceProviderId),
+        autoSync: newAppAutoSync,
+        installAndPin: true,
+      });
+      setNewAppName('');
+      setNewAppSlug('');
+      setNewAppDesc('');
+      await refreshCore();
+      setSelectedAppId(res.app.id);
+      setNotice({
+        kind: 'info',
+        text: `已创建应用「${res.app.name}」→ ${res.binding.repoFullName} (${res.binding.syncStatus === 'synced' ? '已首次推送 draft' : '本地 Space 已初始化'})`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncAppNow = async (appId: string, direction: 'push' | 'pull') => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await invokeRpc<{ binding: AppGitBindingSummary }>('app-hosting.syncAppNow', { appId, direction });
+      await refreshCore();
+      setNotice({
+        kind: 'info',
+        text: `${direction === 'push' ? '推送' : '拉取'}完成 · ${res.binding.draftBranch} @ ${res.binding.lastCommitSha?.slice(0, 8) ?? ''}`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+      await refreshCore();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleAutoSync = async (binding: AppGitBindingSummary) => {
+    try {
+      await invokeRpc('app-hosting.toggleAutoSync', { appId: binding.appId, enabled: !binding.autoSync });
+      await refreshCore();
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
   // ---- View 1: Sandboxed Active Hosted App Stage ----
   if (activeApp && activeInstall && activeRelease && sandboxOrigin) {
     const latestOnChannel = activeApp.channels[activeInstall.channelFollow];
@@ -487,6 +659,14 @@ export function AppHostingWorkbench({
             onClick={() => setTab('market')}
           >
             市场与已装 ({apps.length})
+          </button>
+          <button
+            type="button"
+            className="rk-capsule"
+            data-accent={tab === 'space' ? 'true' : undefined}
+            onClick={() => setTab('space')}
+          >
+            Space 与 GitHub/GitLab ({gitBindings.length})
           </button>
           <button
             type="button"
@@ -637,6 +817,259 @@ export function AppHostingWorkbench({
         </div>
       )}
 
+      {tab === 'space' && (
+        <div className="rk-app-grid-col">
+          <div className="rk-card">
+            <div className="rk-section-head">
+              <strong>当前用户托管空间 (App Space)</strong>
+              <span className="rk-badge font-mono">每应用独立建仓 · draft 实时推送 · stable 打 Tag</span>
+            </div>
+            <div className="rk-form-row">
+              <input
+                className="rk-input"
+                value={spaceName}
+                onChange={(e) => setSpaceName(e.target.value)}
+                placeholder="空间显示名称"
+              />
+              <input
+                className="rk-input font-mono"
+                value={spaceSlug}
+                onChange={(e) => setSpaceSlug(e.target.value)}
+                placeholder="space-slug"
+              />
+              <select
+                className="rk-select"
+                value={spaceProviderId}
+                onChange={(e) => setSpaceProviderId(e.target.value)}
+              >
+                <option value="">暂不绑定远端（仅本地 Space）</option>
+                {gitProviders.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.kind})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="rk-form-row">
+              <input
+                className="rk-input font-mono"
+                value={spaceNamespace}
+                onChange={(e) => setSpaceNamespace(e.target.value)}
+                placeholder="默认 GitHub Org / GitLab Group（留空用账号名）"
+              />
+              <select
+                className="rk-select"
+                value={spaceVisibility}
+                onChange={(e) => setSpaceVisibility(e.target.value as GitRepoVisibility)}
+              >
+                <option value="private">仓库默认私有 (private)</option>
+                <option value="internal">组织内部 (internal)</option>
+                <option value="public">公开 (public)</option>
+              </select>
+              <label className="rk-section-label">
+                <input
+                  type="checkbox"
+                  checked={spaceAutoSyncDefault}
+                  onChange={(e) => setSpaceAutoSyncDefault(e.target.checked)}
+                />{' '}
+                默认开启变更实时推送
+              </label>
+              <button type="button" className="rk-capsule" data-accent="true" disabled={busy} onClick={() => void handleSaveSpace()}>
+                保存空间配置
+              </button>
+            </div>
+          </div>
+
+          <div className="rk-card">
+            <strong>GitHub / GitLab 托管连接配置（凭据静态加密）</strong>
+            <div className="rk-form-row">
+              <select className="rk-select" value={gpKind} onChange={(e) => setGpKind(e.target.value as GitProviderKind)}>
+                <option value="github">GitHub / GitHub Enterprise</option>
+                <option value="gitlab">GitLab.com / 自建私有 GitLab</option>
+              </select>
+              <input
+                className="rk-input"
+                value={gpName}
+                onChange={(e) => setGpName(e.target.value)}
+                placeholder="连接名（如 公司自建 GitLab）"
+              />
+              <input
+                className="rk-input font-mono"
+                value={gpBaseUrl}
+                onChange={(e) => setGpBaseUrl(e.target.value)}
+                placeholder={gpKind === 'github' ? '留空默认 github.com，或填企业地址' : '留空默认 gitlab.com，或填自建地址如 https://gitlab.internal'}
+              />
+            </div>
+            <div className="rk-form-row">
+              <input
+                className="rk-input font-mono"
+                value={gpNamespace}
+                onChange={(e) => setGpNamespace(e.target.value)}
+                placeholder="默认 Org / Group 命名空间"
+              />
+              <input
+                className="rk-input font-mono"
+                type="password"
+                value={gpToken}
+                onChange={(e) => setGpToken(e.target.value)}
+                placeholder="Personal Access Token（DPAPI + AES-256-GCM 加密，不落 .git/config）"
+              />
+              <select
+                className="rk-select"
+                value={gpVisibility}
+                onChange={(e) => setGpVisibility(e.target.value as GitRepoVisibility)}
+              >
+                <option value="private">private</option>
+                <option value="internal">internal</option>
+                <option value="public">public</option>
+              </select>
+            </div>
+            <div className="rk-capsules">
+              <button type="button" className="rk-capsule" disabled={busy || !gpToken.trim()} onClick={() => void handleTestGitProvider()}>
+                测试连通性
+              </button>
+              <button type="button" className="rk-capsule" data-accent="true" disabled={busy} onClick={() => void handleSaveGitProvider()}>
+                保存托管连接
+              </button>
+            </div>
+
+            {gitProviders.length > 0 && (
+              <div className="rk-app-list">
+                {gitProviders.map((prov) => (
+                  <div key={prov.id} className="rk-app-row">
+                    <div>
+                      <strong>{prov.name}</strong>{' '}
+                      <span className="rk-badge font-mono">{prov.kind}</span>{' '}
+                      <span className="rk-section-label font-mono">
+                        {prov.webBaseUrl} · ns:{prov.defaultNamespace || '(account)'} · {prov.hasToken ? 'Token 已加密' : '未设 Token'}
+                      </span>
+                    </div>
+                    <div className="rk-capsules">
+                      <button type="button" className="rk-capsule" disabled={busy} onClick={() => void handleTestGitProvider(prov.id)}>
+                        测试连接
+                      </button>
+                      <button
+                        type="button"
+                        className="rk-capsule rk-capsule-danger"
+                        disabled={busy}
+                        onClick={() =>
+                          void invokeRpc('app-hosting.deleteGitProvider', { providerId: prov.id }).then(() => refreshCore())
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rk-card">
+            <strong>在当前 Space 新建页面 / AI 应用（自动建仓 + 初始化代码 + 实时推送）</strong>
+            <div className="rk-form-row">
+              <input
+                className="rk-input"
+                value={newAppName}
+                onChange={(e) => setNewAppName(e.target.value)}
+                placeholder="应用名称（如 发票核验助手）"
+              />
+              <input
+                className="rk-input font-mono"
+                value={newAppSlug}
+                onChange={(e) => setNewAppSlug(e.target.value)}
+                placeholder="应用 slug（如 invoice-helper，也是仓库名）"
+              />
+              <select
+                className="rk-select"
+                value={newAppTemplate}
+                onChange={(e) => setNewAppTemplate(e.target.value as AppTemplateKind)}
+              >
+                <option value="ai-app">AI 交互微应用模板</option>
+                <option value="web-page">轻量页面应用模板</option>
+              </select>
+            </div>
+            <div className="rk-form-row">
+              <input
+                className="rk-input"
+                value={newAppDesc}
+                onChange={(e) => setNewAppDesc(e.target.value)}
+                placeholder="可选：应用简介"
+              />
+              <label className="rk-section-label">
+                <input
+                  type="checkbox"
+                  checked={newAppCreateRemote}
+                  onChange={(e) => setNewAppCreateRemote(e.target.checked)}
+                />{' '}
+                自动在 GitHub/GitLab 建仓
+              </label>
+              <label className="rk-section-label">
+                <input
+                  type="checkbox"
+                  checked={newAppAutoSync}
+                  onChange={(e) => setNewAppAutoSync(e.target.checked)}
+                />{' '}
+                开启文件变更防抖实时推送 (draft)
+              </label>
+              <button
+                type="button"
+                className="rk-capsule"
+                data-accent="true"
+                disabled={busy || !connected || !newAppSlug.trim()}
+                onClick={() => void handleCreateSpaceApp()}
+              >
+                一键创建并托管
+              </button>
+            </div>
+          </div>
+
+          <div className="rk-card">
+            <strong>Space 应用源码与实时推送状态 ({gitBindings.length})</strong>
+            {gitBindings.length === 0 ? (
+              <div className="rk-section-label">暂无 Space 绑定应用。请在上方一键创建页面/AI 应用。</div>
+            ) : (
+              <div className="rk-app-list">
+                {gitBindings.map((b) => (
+                  <div key={b.id} className="rk-app-row">
+                    <div>
+                      <strong className="font-mono">{b.repoFullName}</strong>{' '}
+                      <span className="rk-badge font-mono">{b.syncStatus}</span>{' '}
+                      <span className="rk-badge font-mono">
+                        {b.draftBranch} → {b.defaultBranch}
+                      </span>
+                      {b.lastCommitSha && <span className="rk-badge font-mono">@{b.lastCommitSha.slice(0, 7)}</span>}
+                      {b.lastTag && <span className="rk-badge font-mono">{b.lastTag}</span>}
+                      <div className="rk-section-label font-mono">
+                        本地目录: {b.localDir}
+                        {b.repoWebUrl ? ` · 远端: ${b.repoWebUrl}` : ''}
+                      </div>
+                      {b.lastError && <div className="rk-notice rk-notice-error">{b.lastError}</div>}
+                    </div>
+                    <div className="rk-capsules">
+                      <button type="button" className="rk-capsule" data-accent="true" onClick={() => onSelectActiveApp?.(b.appId)}>
+                        打开运行
+                      </button>
+                      <button type="button" className="rk-capsule" disabled={busy} onClick={() => void handleSyncAppNow(b.appId, 'push')}>
+                        立即推送 draft
+                      </button>
+                      {b.repoCloneUrl && (
+                        <button type="button" className="rk-capsule" disabled={busy} onClick={() => void handleSyncAppNow(b.appId, 'pull')}>
+                          拉取远端
+                        </button>
+                      )}
+                      <button type="button" className="rk-capsule" onClick={() => void handleToggleAutoSync(b)}>
+                        实时监听: {b.autoSync ? '开' : '关'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {tab === 'publish' && (
         <div className="rk-app-grid-col">
           <div className="rk-card">
@@ -743,6 +1176,12 @@ export function AppHostingWorkbench({
                         <strong className="font-mono">v{rel.version}</strong>{' '}
                         <span className="rk-badge">{rel.approvalStatus}</span>{' '}
                         <span className="rk-section-label font-mono">sha256:{rel.packageSha256.slice(0, 10)}</span>
+                        {rel.gitCommitSha && (
+                          <>
+                            {' '}
+                            <span className="rk-badge font-mono">git:{rel.gitCommitSha.slice(0, 7)}</span>
+                          </>
+                        )}
                       </div>
                       <div className="rk-capsules">
                         <button
@@ -753,10 +1192,16 @@ export function AppHostingWorkbench({
                               appId: selectedApp.id,
                               version: rel.version,
                               channel: 'stable',
-                            }).then(() => refreshCore())
+                            }).then(() => {
+                              setNotice({
+                                kind: 'info',
+                                text: `已将 v${rel.version} 设为 stable（如已绑定仓库已同步推送 main 并打 v${rel.version} Tag）`,
+                              });
+                              return Promise.all([refreshCore(), refreshAppDetails(selectedApp.id)]);
+                            })
                           }
                         >
-                          设为 stable
+                          设为 stable + 打 Tag
                         </button>
                         <button type="button" className="rk-capsule" onClick={() => void handleExportBundle(rel.id)}>
                           导出 .rakko

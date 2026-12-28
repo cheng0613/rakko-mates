@@ -29,6 +29,7 @@ export default function (pi: ExtensionAPI) {
   const proxyUrl = process.env.RAKKO_PROXY_URL;
   const sessionToken = process.env.RAKKO_SESSION_TOKEN ?? "";
   const policyUrl = process.env.RAKKO_POLICY_URL;
+  const forgeUrl = process.env.RAKKO_FORGE_URL;
 
   if (proxyUrl) {
     pi.registerProvider("rakko-proxy", {
@@ -74,6 +75,64 @@ export default function (pi: ExtensionAPI) {
           reason: "Host policy check failed (fail-closed): " + (err instanceof Error ? err.message : String(err)),
         };
       }
+    });
+  }
+
+  // rakko_app_forge tools (APP-04): Agent can validate manifests & pack draft/beta previews only (never stable/auto-approve)
+  if (forgeUrl && typeof (pi as any).registerTool === "function") {
+    const callForge = async (endpoint: string, body: Record<string, unknown>) => {
+      const resp = await fetch(forgeUrl + endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { code?: string; message?: string } };
+      if (!resp.ok || !json.ok) {
+        throw new Error((json.error && json.error.message) || ("Forge error HTTP " + resp.status));
+      }
+      return json.result;
+    };
+
+    (pi as any).registerTool({
+      name: "app_validate_manifest",
+      label: "Validate Rakko App Manifest",
+      description: "Run pre-flight validation on a local Rakko micro-app directory (rakko.app.json, MIME whitelist, size/file limits, and 8-dimension capability diff).",
+      promptSnippet: "app_validate_manifest(sourceDir): validate rakko.app.json and static files before packaging.",
+      parameters: {
+        type: "object",
+        properties: {
+          sourceDir: { type: "string", description: "Absolute or workspace-relative directory containing rakko.app.json" },
+        },
+        required: ["sourceDir"],
+      },
+      async execute(_id: string, params: { sourceDir: string }) {
+        const result = await callForge("/validate", { sourceDir: params.sourceDir });
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+      },
+    });
+
+    (pi as any).registerTool({
+      name: "app_pack_draft",
+      label: "Pack Rakko App Draft Preview",
+      description: "Pack a local micro-app directory into an isolated draft or beta preview release. Cannot promote to stable or auto-approve permissions (APP-04).",
+      promptSnippet: "app_pack_draft(sourceDir, targetChannel?, changelog?, devDraftReload?): pack & publish micro-app preview to draft/beta.",
+      parameters: {
+        type: "object",
+        properties: {
+          sourceDir: { type: "string", description: "Directory containing rakko.app.json and app files" },
+          targetChannel: { type: "string", enum: ["draft", "beta"], description: "Preview channel (draft or beta only)" },
+          changelog: { type: "string", description: "Optional release notes" },
+          devDraftReload: { type: "boolean", description: "Allow refreshing an existing draft version in place" },
+        },
+        required: ["sourceDir"],
+      },
+      async execute(_id: string, params: Record<string, unknown>) {
+        const result = await callForge("/pack-draft", params);
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+      },
     });
   }
 }
@@ -146,6 +205,9 @@ export class PiAdapter implements AgentAdapter {
     }
     if (input.policyEndpointUrl) {
       childEnv.RAKKO_POLICY_URL = input.policyEndpointUrl;
+    }
+    if (input.forgeEndpointUrl) {
+      childEnv.RAKKO_FORGE_URL = input.forgeEndpointUrl;
     }
     childEnv.RAKKO_PERMISSION_MODE = input.permissionMode;
 
