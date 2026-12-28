@@ -27,6 +27,12 @@ import {
   registerIdentityTeamEndpoints,
   type IdentityTeamService,
 } from '@rakko/service-identity-team';
+import {
+  ModelGatewayRepository,
+  createModelGatewayService,
+  registerModelGatewayEndpoints,
+  type ModelGatewayService,
+} from '@rakko/service-model-gateway';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
 
 export interface SoloDaemonOptions {
@@ -46,6 +52,7 @@ export interface SoloDaemonHandle {
   readonly localAccessToken: string;
   readonly db: SoloDatabase;
   readonly identityTeam: IdentityTeamService;
+  readonly modelGateway: ModelGatewayService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
   readonly eventBus: InMemoryEventBus;
@@ -122,6 +129,10 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const identityRepo = new IdentityTeamRepository(db.db);
   const identityTeam = createIdentityTeamService({ repository: identityRepo, eventBus });
   registerIdentityTeamEndpoints(registry, identityTeam);
+
+  const modelGatewayRepo = new ModelGatewayRepository(db.db);
+  const modelGateway = createModelGatewayService({ repository: modelGatewayRepo, eventBus });
+  registerModelGatewayEndpoints(registry, modelGateway);
 
   const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
 
@@ -370,6 +381,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     localAccessToken,
     db,
     identityTeam,
+    modelGateway,
     registry,
     transport,
     eventBus,

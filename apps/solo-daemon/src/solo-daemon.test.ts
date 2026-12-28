@@ -113,6 +113,11 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       const [rpcRes] = await rpcPromise;
       expect(rpcRes).toMatchObject({ type: 'rpc.res', id: 'r1', ok: true });
 
+      const routesPromise = collectFrames(ws1, 1);
+      ws1.send(JSON.stringify({ type: 'rpc.req', id: 'r2', method: 'model-gateway.listRoutes' }));
+      const [routesRes] = await routesPromise;
+      expect(routesRes).toMatchObject({ type: 'rpc.res', id: 'r2', ok: true });
+
       // Subscribe and receive initial 3 live events
       ws1.send(
         JSON.stringify({
