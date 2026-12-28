@@ -21,6 +21,12 @@ import {
   createLogger,
   type StructuredLogger,
 } from '@rakko/service-kit';
+import {
+  IdentityTeamRepository,
+  createIdentityTeamService,
+  registerIdentityTeamEndpoints,
+  type IdentityTeamService,
+} from '@rakko/service-identity-team';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
 
 export interface SoloDaemonOptions {
@@ -39,6 +45,7 @@ export interface SoloDaemonHandle {
   readonly wsUrl: string;
   readonly localAccessToken: string;
   readonly db: SoloDatabase;
+  readonly identityTeam: IdentityTeamService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
   readonly eventBus: InMemoryEventBus;
@@ -68,6 +75,31 @@ function isOriginAllowed(origin: string | undefined, allowlist?: string[]): bool
   return LOOPBACK_ORIGIN_RE.test(origin);
 }
 
+function timingSafeTokenMatch(provided: string | null | undefined, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractCookieToken(cookieHeader: string | undefined): string | undefined {
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === 'rakko_solo_token') return decodeURIComponent(rest.join('='));
+  }
+  return undefined;
+}
+
+function extractRequestToken(req: http.IncomingMessage, url: URL): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) return authHeader.slice('Bearer '.length);
+  const queryToken = url.searchParams.get('token');
+  if (queryToken) return queryToken;
+  return extractCookieToken(req.headers.cookie) ?? null;
+}
+
 function sendFrame(ws: WebSocket, frame: ServerWsFrame): void {
   if (ws.readyState === ws.OPEN) {
     ws.send(JSON.stringify(frame));
@@ -86,6 +118,10 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const registry = new ServiceRegistry();
   const transport = new InProcessTransport({ registry, strictBoundary: true });
   const eventBus = new InMemoryEventBus();
+
+  const identityRepo = new IdentityTeamRepository(db.db);
+  const identityTeam = createIdentityTeamService({ repository: identityRepo, eventBus });
+  registerIdentityTeamEndpoints(registry, identityTeam);
 
   const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
 
@@ -123,13 +159,6 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return appendSessionEvent(input.sessionId, input.topic, input.data);
     },
   );
-
-  registry.register('identity-team', 'resolveContext', async (ctx) => ({
-    mode: 'solo',
-    tenant: db.tenant,
-    actorRole: ctx.actorRole,
-    fts5Available: db.fts5Available,
-  }));
 
   const server = http.createServer((req, res) => {
     const reqHost = req.headers.host ?? '';
@@ -171,6 +200,29 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
+    // All /api/* routes require local_access_token (SEC-01)
+    if (url.pathname.startsWith('/api/')) {
+      const token = extractRequestToken(req, url);
+      if (!timingSafeTokenMatch(token, localAccessToken)) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid local access token' } }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/auth/cookie') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'set-cookie': `rakko_solo_token=${encodeURIComponent(localAccessToken)}; HttpOnly; SameSite=Strict; Path=/`,
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/context') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, mode: 'solo', tenant: db.tenant }));
+        return;
+      }
+    }
+
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }));
   });
@@ -188,12 +240,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
-    const authHeader = req.headers.authorization;
-    const queryToken = url.searchParams.get('token');
-    const providedToken =
-      authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length) : queryToken;
-
-    if (providedToken !== localAccessToken) {
+    const providedToken = extractRequestToken(req, url);
+    if (!timingSafeTokenMatch(providedToken, localAccessToken)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -321,6 +369,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     wsUrl: `ws://${host}:${port}/ws`,
     localAccessToken,
     db,
+    identityTeam,
     registry,
     transport,
     eventBus,
