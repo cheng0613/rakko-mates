@@ -13,5 +13,8 @@
   },
   "dependencies": {
     "@rakko/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "fast-check": "^5.0.1"
   }
 }

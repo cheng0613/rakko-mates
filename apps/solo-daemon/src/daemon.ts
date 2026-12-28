@@ -1,0 +1,337 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  ClientWsFrameSchema,
+  ID_PREFIXES,
+  RakkoError,
+  createPrefixedId,
+  toRakkoError,
+  type ServerWsFrame,
+  type ServiceName,
+  type StreamChannel,
+} from '@rakko/contracts';
+import {
+  InMemoryEventBus,
+  InProcessTransport,
+  ServiceRegistry,
+  createLogger,
+  type StructuredLogger,
+} from '@rakko/service-kit';
+import { SoloDatabase, type StoredSessionEvent } from './db.js';
+
+export interface SoloDaemonOptions {
+  dataDir?: string;
+  dbPath?: string;
+  port?: number;
+  localAccessToken?: string;
+  allowedOrigins?: string[];
+  logger?: StructuredLogger;
+}
+
+export interface SoloDaemonHandle {
+  readonly port: number;
+  readonly host: '127.0.0.1';
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly localAccessToken: string;
+  readonly db: SoloDatabase;
+  readonly registry: ServiceRegistry;
+  readonly transport: InProcessTransport;
+  readonly eventBus: InMemoryEventBus;
+  appendSessionEvent(sessionId: string, topic: string, data: unknown): StoredSessionEvent;
+  close(): Promise<void>;
+}
+
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+
+function loadOrCreateLocalToken(dataDir: string): string {
+  const tokenPath = path.join(dataDir, 'local_access_token');
+  if (fs.existsSync(tokenPath)) {
+    const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+    if (existing.length >= 16) return existing;
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const token = `rk_local_${crypto.randomBytes(24).toString('hex')}`;
+  fs.writeFileSync(tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  return token;
+}
+
+function isOriginAllowed(origin: string | undefined, allowlist?: string[]): boolean {
+  // Non-browser local CLI/test clients omit Origin; browser requests must match loopback or explicit allowlist.
+  if (!origin) return true;
+  if (allowlist && allowlist.includes(origin)) return true;
+  return LOOPBACK_ORIGIN_RE.test(origin);
+}
+
+function sendFrame(ws: WebSocket, frame: ServerWsFrame): void {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(frame));
+  }
+}
+
+export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<SoloDaemonHandle> {
+  const host = '127.0.0.1' as const;
+  const logger = opts.logger ?? createLogger('solo-daemon', () => {});
+  const dbPath = opts.dbPath ?? (opts.dataDir ? path.join(opts.dataDir, 'solo.sqlite') : ':memory:');
+  const localAccessToken =
+    opts.localAccessToken ??
+    (opts.dataDir ? loadOrCreateLocalToken(opts.dataDir) : `rk_local_${crypto.randomBytes(24).toString('hex')}`);
+
+  const db = new SoloDatabase(dbPath);
+  const registry = new ServiceRegistry();
+  const transport = new InProcessTransport({ registry, strictBoundary: true });
+  const eventBus = new InMemoryEventBus();
+
+  const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
+
+  const emitSessionEventToSubscribers = (stored: StoredSessionEvent) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'session' && channel.sessionId === stored.sessionId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic: stored.topic,
+            seq: stored.seq,
+            data: stored.data,
+          });
+        }
+      }
+    }
+  };
+
+  const appendSessionEvent = (sessionId: string, topic: string, data: unknown): StoredSessionEvent => {
+    const stored = db.appendSessionEvent(sessionId, topic, data);
+    emitSessionEventToSubscribers(stored);
+    return stored;
+  };
+
+  // Built-in M0 core RPC handlers so M0-07 web shell can verify RPC + seq replay end-to-end.
+  registry.register('session-runtime', 'listEvents', async (_ctx, input: { sessionId: string; afterSeq?: number }) => {
+    return db.listSessionEventsAfter(input.sessionId, input.afterSeq ?? 0);
+  });
+
+  registry.register(
+    'session-runtime',
+    'appendEvent',
+    async (_ctx, input: { sessionId: string; topic: string; data: unknown }) => {
+      return appendSessionEvent(input.sessionId, input.topic, input.data);
+    },
+  );
+
+  registry.register('identity-team', 'resolveContext', async (ctx) => ({
+    mode: 'solo',
+    tenant: db.tenant,
+    actorRole: ctx.actorRole,
+    fts5Available: db.fts5Available,
+  }));
+
+  const server = http.createServer((req, res) => {
+    const reqHost = req.headers.host ?? '';
+    if (!LOOPBACK_HOST_RE.test(reqHost)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: 'Invalid Host header' } }));
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (origin && isOriginAllowed(origin, opts.allowedOrigins)) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('vary', 'Origin');
+    } else if (origin) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: 'Origin rejected' } }));
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', `http://${reqHost}`);
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          mode: 'solo',
+          db: 'sqlite-wal',
+          fts5: db.fts5Available,
+          tenant: db.tenant,
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }));
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    const reqHost = req.headers.host ?? '';
+    const origin = req.headers.origin;
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+    if (url.pathname !== '/ws' || !LOOPBACK_HOST_RE.test(reqHost) || !isOriginAllowed(origin, opts.allowedOrigins)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    const queryToken = url.searchParams.get('token');
+    const providedToken =
+      authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length) : queryToken;
+
+    if (providedToken !== localAccessToken) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
+    const subs = new Map<string, StreamChannel>();
+    clientSubs.set(ws, subs);
+
+    ws.on('close', () => {
+      clientSubs.delete(ws);
+    });
+
+    ws.on('message', async (raw) => {
+      let json: unknown;
+      try {
+        json = JSON.parse(raw.toString('utf8'));
+      } catch {
+        sendFrame(ws, {
+          type: 'rpc.res',
+          id: 'parse',
+          ok: false,
+          error: new RakkoError('INVALID_PARAMS', 'Invalid JSON frame').toPayload(),
+        });
+        return;
+      }
+
+      const parsed = ClientWsFrameSchema.safeParse(json);
+      if (!parsed.success) {
+        const frameId =
+          json && typeof json === 'object' && 'id' in json && typeof (json as { id: unknown }).id === 'string'
+            ? (json as { id: string }).id
+            : 'unknown';
+        sendFrame(ws, {
+          type: 'rpc.res',
+          id: frameId,
+          ok: false,
+          error: new RakkoError('INVALID_PARAMS', 'Invalid WebSocket frame', {
+            details: parsed.error.flatten(),
+          }).toPayload(),
+        });
+        return;
+      }
+
+      const frame = parsed.data;
+      if (frame.type === 'ping') {
+        sendFrame(ws, { type: 'pong', ts: frame.ts });
+        return;
+      }
+
+      if (frame.type === 'stream.subscribe') {
+        subs.set(frame.subscriptionId, frame.channel);
+        if (frame.channel.kind === 'session') {
+          const missed = db.listSessionEventsAfter(frame.channel.sessionId, frame.channel.afterSeq);
+          for (const ev of missed) {
+            sendFrame(ws, {
+              type: 'stream.event',
+              subscriptionId: frame.subscriptionId,
+              topic: ev.topic,
+              seq: ev.seq,
+              data: ev.data,
+            });
+          }
+        }
+        return;
+      }
+
+      if (frame.type === 'stream.unsubscribe') {
+        subs.delete(frame.subscriptionId);
+        return;
+      }
+
+      if (frame.type === 'rpc.req') {
+        const traceId = createPrefixedId(ID_PREFIXES.sessionEvent);
+        const dotIdx = frame.method.indexOf('.');
+        if (dotIdx <= 0 || dotIdx === frame.method.length - 1) {
+          sendFrame(ws, {
+            type: 'rpc.res',
+            id: frame.id,
+            ok: false,
+            error: new RakkoError('INVALID_PARAMS', `Method must be "<service>.<method>": "${frame.method}"`, {
+              traceId,
+            }).toPayload(),
+          });
+          return;
+        }
+        const service = frame.method.slice(0, dotIdx) as ServiceName;
+        const method = frame.method.slice(dotIdx + 1);
+        const ctx = db.createRequestContext(traceId, frame.idempotencyKey);
+        try {
+          const result = await transport.invoke(service, method, ctx, frame.params);
+          sendFrame(ws, { type: 'rpc.res', id: frame.id, ok: true, result });
+        } catch (err) {
+          sendFrame(ws, {
+            type: 'rpc.res',
+            id: frame.id,
+            ok: false,
+            error: toRakkoError(err, traceId).toPayload(),
+          });
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(opts.port ?? 0, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const { port } = server.address() as AddressInfo;
+  logger.info('Solo daemon started', { host, port, dbPath });
+
+  return {
+    port,
+    host,
+    baseUrl: `http://${host}:${port}`,
+    wsUrl: `ws://${host}:${port}/ws`,
+    localAccessToken,
+    db,
+    registry,
+    transport,
+    eventBus,
+    appendSessionEvent,
+    async close() {
+      for (const ws of wss.clients) {
+        ws.terminate();
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    },
+  };
+}

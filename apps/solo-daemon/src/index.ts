@@ -8,3 +8,6 @@ export function createDefaultSoloPiRuntimeManager(repoRoot: string, dataDir: str
     userRuntimeRoot: path.join(dataDir, 'runtimes', 'pi'),
   });
 }
+
+export * from './db.js';
+export * from './daemon.js';
