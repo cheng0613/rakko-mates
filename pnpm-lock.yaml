@@ -29,6 +29,9 @@ importers:
       '@rakko/service-kit':
         specifier: workspace:*
         version: link:../../packages/service-kit
+      '@rakko/service-model-gateway':
+        specifier: workspace:*
+        version: link:../../services/model-gateway
       '@rakko/service-session-runtime':
         specifier: workspace:*
         version: link:../../services/session-runtime

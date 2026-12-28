@@ -1,7 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AttentionInboxItem } from '@rakko/contracts';
+import { microsToUsd, type AttentionInboxItem } from '@rakko/contracts';
 import type { ThemeMode } from '@rakko/design-system';
 import { RakkoWsClient, type StreamEventMessage, type WsConnectionState } from '@rakko/ui-host-sdk';
+
+interface RouteSummary {
+  group: string;
+  targets: Array<{ providerId: string; protocol: string; modelId: string }>;
+}
+
+interface LedgerSummary {
+  id: string;
+  providerId: string;
+  modelId: string;
+  costMicros: number;
+  inputTokens: number;
+  outputTokens: number;
+}
 
 const BUSINESS_NAV = [
   { id: 'teammates', label: '伙伴' },
@@ -31,8 +45,11 @@ const INITIAL_INBOX: AttentionInboxItem[] = [
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [drawerTab, setDrawerTab] = useState<'inbox' | 'diff' | 'terminal' | null>(null);
+  const [drawerTab, setDrawerTab] = useState<'inbox' | 'gateway' | 'diff' | null>(null);
   const [activeNav, setActiveNav] = useState<string>('tasks');
+  const [modelGroup, setModelGroup] = useState<string>('standard');
+  const [routes, setRoutes] = useState<RouteSummary[]>([]);
+  const [ledger, setLedger] = useState<LedgerSummary[]>([]);
   const [orcaEnabled, setOrcaEnabled] = useState(false);
   const [draft, setDraft] = useState('');
 
@@ -58,7 +75,17 @@ export function App() {
     client.subscribeSession('ses_m0_demo', 0, (ev) => {
       setEvents((prev) => [...prev, ev]);
     });
-    client.connect().catch(() => {});
+    client
+      .connect()
+      .then(async () => {
+        const [r, l] = await Promise.all([
+          client.rpc<RouteSummary[]>('model-gateway.listRoutes'),
+          client.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', { limit: 20 }),
+        ]);
+        setRoutes(r);
+        setLedger(l);
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -88,7 +115,7 @@ export function App() {
       await clientRef.current.rpc('session-runtime.appendEvent', {
         sessionId: 'ses_m0_demo',
         topic: 'session.event.appended',
-        data: { text, orcaEnabled },
+        data: { text, modelGroup, orcaEnabled },
       });
     } else {
       setEvents((prev) => [
@@ -97,7 +124,7 @@ export function App() {
           subscriptionId: 'local_preview',
           topic: 'session.event.appended',
           seq: prev.length + 1,
-          data: { text, orcaEnabled, localOnly: true },
+          data: { text, modelGroup, orcaEnabled, localOnly: true },
         },
       ]);
     }
@@ -187,6 +214,14 @@ export function App() {
             </button>
             <button
               type="button"
+              className="rk-btn-icon tabular-nums"
+              data-active={drawerTab === 'gateway'}
+              onClick={() => setDrawerTab(drawerTab === 'gateway' ? null : 'gateway')}
+            >
+              模型与账本 (${microsToUsd(ledger.reduce((s, e) => s + e.costMicros, 0)).toFixed(4)})
+            </button>
+            <button
+              type="button"
               className="rk-btn-icon"
               data-active={drawerTab === 'diff'}
               onClick={() => setDrawerTab(drawerTab === 'diff' ? null : 'diff')}
@@ -268,9 +303,20 @@ export function App() {
             />
             <div className="rk-composer-bar">
               <div className="rk-capsules">
-                <button type="button" className="rk-capsule">
-                  Pi · standard ▾
-                </button>
+                <select
+                  className="rk-capsule"
+                  aria-label="模型组选择"
+                  value={modelGroup}
+                  onChange={(e) => setModelGroup(e.target.value)}
+                >
+                  {(routes.length > 0 ? routes.map((r) => r.group) : ['fast', 'standard', 'expert', 'vision-cua']).map(
+                    (g) => (
+                      <option key={g} value={g}>
+                        Pi · {g}
+                      </option>
+                    ),
+                  )}
+                </select>
                 <button type="button" className="rk-capsule">
                   本机节点 ▾
                 </button>
@@ -297,7 +343,13 @@ export function App() {
       {drawerTab && (
         <aside className="rk-drawer">
           <div className="rk-sidebar-header">
-            <span>{drawerTab === 'inbox' ? 'Attention Inbox' : 'Diff / 终端抽屉'}</span>
+            <span>
+              {drawerTab === 'inbox'
+                ? 'Attention Inbox'
+                : drawerTab === 'gateway'
+                  ? '模型路由与微美元账本'
+                  : 'Diff / 终端抽屉'}
+            </span>
             <button type="button" className="rk-btn-icon" onClick={() => setDrawerTab(null)}>
               关闭
             </button>
@@ -313,8 +365,31 @@ export function App() {
                   <div className="rk-drawer-body">{item.title}</div>
                 </div>
               ))
+            ) : drawerTab === 'gateway' ? (
+              <>
+                <div className="rk-section-label">语义模型组（密钥隔离，零 Key 透传）</div>
+                {routes.length === 0 ? (
+                  <span>连接 Solo Daemon 后自动加载实时路由与用量账本。</span>
+                ) : (
+                  routes.map((r) => (
+                    <div key={r.group} className="rk-stream-panel">
+                      <div className="rk-stream-header">
+                        <strong>{r.group}</strong>
+                        <span className="tabular-nums">{r.targets.length} route(s)</span>
+                      </div>
+                      <div className="rk-drawer-body font-mono">
+                        {r.targets.map((t) => `${t.providerId}/${t.modelId} (${t.protocol})`).join(', ')}
+                      </div>
+                    </div>
+                  ))
+                )}
+                <div className="rk-section-label tabular-nums">
+                  近期账本记录：{ledger.length} 条 · 累计 $
+                  {microsToUsd(ledger.reduce((s, e) => s + e.costMicros, 0)).toFixed(6)}
+                </div>
+              </>
             ) : (
-              <span>按需滑出右侧抽屉（M1 接入 Worktree Diff 与 xterm.js 终端）。</span>
+              <span>按需滑出右侧抽屉（M1-04 接入 Worktree Diff 与 xterm.js 终端）。</span>
             )}
           </div>
         </aside>
