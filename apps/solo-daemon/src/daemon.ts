@@ -62,17 +62,31 @@ import {
   type SessionRuntimeService,
 } from '@rakko/service-session-runtime';
 import {
+  AppHostingRepository,
+  createAppHostingService,
+  createDemoNotesAppBundle,
+  registerAppHostingEndpoints,
+  type AppHostingService,
+} from '@rakko/service-app-hosting';
+import {
   WorkspaceNodeRepository,
   createWorkspaceNodeService,
   registerWorkspaceNodeEndpoints,
   type WorkspaceNodeService,
 } from '@rakko/service-workspace-node';
+import {
+  executeAppBridgeMethod,
+  handleAppBridgeHttp,
+  startAppSandboxServer,
+  type SandboxServerHandle,
+} from './app-sandbox-server.js';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
 
 export interface SoloDaemonOptions {
   dataDir?: string;
   dbPath?: string;
   port?: number;
+  sandboxPort?: number;
   localAccessToken?: string;
   allowedOrigins?: string[];
   webDistDir?: string;
@@ -84,8 +98,10 @@ export interface SoloDaemonOptions {
 
 export interface SoloDaemonHandle {
   readonly port: number;
+  readonly sandboxPort: number;
   readonly host: '127.0.0.1';
   readonly baseUrl: string;
+  readonly sandboxOrigin: string;
   readonly wsUrl: string;
   readonly localAccessToken: string;
   readonly db: SoloDatabase;
@@ -93,6 +109,7 @@ export interface SoloDaemonHandle {
   readonly modelGateway: ModelGatewayService;
   readonly workspaceNode: WorkspaceNodeService;
   readonly sessionRuntime: SessionRuntimeService;
+  readonly appHosting: AppHostingService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
   readonly eventBus: InMemoryEventBus;
@@ -189,6 +206,111 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const workspaceNode = createWorkspaceNodeService({ repository: workspaceNodeRepo, worktreesRoot });
   registerWorkspaceNodeEndpoints(registry, workspaceNode);
 
+  const appArtifactsRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'artifacts')
+    : path.join(os.tmpdir(), `rakko-artifacts-${process.pid}-${Date.now()}`);
+  const appDataRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'app-data')
+    : path.join(os.tmpdir(), `rakko-appdata-${process.pid}-${Date.now()}`);
+  const appHostingRepo = new AppHostingRepository(db.db);
+  const appHosting = createAppHostingService({
+    repository: appHostingRepo,
+    artifactsRoot: appArtifactsRoot,
+    appDataRoot,
+    eventBus,
+  });
+  registerAppHostingEndpoints(registry, appHosting);
+
+  let sandboxHandle: SandboxServerHandle | null = null;
+  let activeBaseUrl = '';
+
+  registry.register('app-hosting', 'getRuntimeConfig', async () => ({
+    sandboxOrigin: sandboxHandle?.origin ?? '',
+    sandboxPort: sandboxHandle?.port ?? 0,
+    bridgeOrigin: activeBaseUrl,
+  }));
+
+  registry.register('app-hosting', 'installDemoApp', async (ctx, raw) => {
+    const input = (raw ?? {}) as { version?: string; escalatePermissions?: boolean; channel?: 'draft' | 'beta' | 'stable' };
+    const version = input.version ?? '1.0.0';
+    const demo = createDemoNotesAppBundle(version, Boolean(input.escalatePermissions));
+    const existingApp = appHosting.repository.getAppBySlug(ctx.workspaceId, demo.manifest.slug);
+    const existingRel = existingApp ? appHosting.repository.getReleaseByVersion(existingApp.id, version) : null;
+    const packed = existingRel
+      ? { app: existingApp!, release: existingRel }
+      : await appHosting.packRelease(ctx, {
+          manifest: demo.manifest,
+          files: demo.files,
+          channel: input.channel ?? 'stable',
+          changelog: input.escalatePermissions
+            ? 'v1.1.0: 新增 expert 模型档位与 api.github.com 外网权限（用于演示 8 维权限扩容复审）'
+            : '内置零构建示范微应用初始版本',
+        });
+    const install =
+      !input.escalatePermissions
+        ? await appHosting.installApp(ctx, {
+            appId: packed.app.id,
+            version: packed.release.version,
+            channel: input.channel ?? 'stable',
+            pinnedToSidebar: true,
+          })
+        : appHosting.repository.getInstallForUserApp(ctx.workspaceId, ctx.actorUserId, packed.app.id);
+    return { app: packed.app, release: packed.release, install };
+  });
+
+  registry.register('app-hosting', 'bridgeInvoke', async (ctx, raw) => {
+    const input = raw as {
+      appId: string;
+      releaseId: string;
+      surface?: 'sidebar' | 'chat-card';
+      method: string;
+      payload?: Record<string, unknown>;
+    };
+    const install = appHosting.repository.getInstallForUserApp(ctx.workspaceId, ctx.actorUserId, input.appId);
+    if (!install) {
+      throw new RakkoError('FORBIDDEN', `App "${input.appId}" is not installed for current user`);
+    }
+    const app = appHosting.repository.getAppById(input.appId);
+    if (!app || app.status === 'suspended') {
+      throw new RakkoError('FORBIDDEN', 'Hosted app is suspended');
+    }
+    const { payload } = appHosting.issueCapabilityToken({
+      appId: input.appId,
+      releaseId: input.releaseId,
+      orgId: ctx.orgId,
+      workspaceId: ctx.workspaceId,
+      userId: ctx.actorUserId,
+      surface: input.surface ?? 'sidebar',
+      approvedCapabilities: install.approvedCapabilities,
+      ttlMs: 30_000,
+    });
+    return executeAppBridgeMethod(
+      { appHosting, modelGateway },
+      ctx,
+      payload,
+      input.method,
+      input.payload ?? {},
+    );
+  });
+
+  // Automatically mirror app lifecycle events into immutable audit logs via EventBus
+  eventBus.subscribe('app.release.published', async (ev) => {
+    await identityTeam.appendAuditLog(db.createRequestContext(ev.traceId), {
+      action: 'app.release.published',
+      resourceType: 'hosted_app',
+      resourceId: ev.aggregateId,
+      metadata: ev.payload as Record<string, unknown>,
+    });
+  });
+  eventBus.subscribe('app.suspended', async (ev) => {
+    await identityTeam.appendAuditLog(db.createRequestContext(ev.traceId), {
+      action: 'app.suspended',
+      resourceType: 'hosted_app',
+      resourceId: ev.aggregateId,
+      metadata: ev.payload as Record<string, unknown>,
+    });
+  });
+
   const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
 
   const emitSessionEventToSubscribers = (stored: StoredSessionEvent) => {
@@ -249,8 +371,6 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     codex: createCodexAdapter(),
     acp: createAcpAdapter(),
   };
-
-  let activeBaseUrl = '';
 
   const sessionRuntimeRepo = new SessionRuntimeRepository(db.db);
   const sessionRuntime = createSessionRuntimeService({
@@ -639,6 +759,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
+    // Standalone hosted micro-app capability bridge (/api/app-bridge/v1/*) authenticated via app_capability_token (APP-08/09)
+    if (
+      sandboxHandle &&
+      handleAppBridgeHttp(req, res, url, {
+        appHosting,
+        modelGateway,
+        sandboxOrigin: sandboxHandle.origin,
+      })
+    ) {
+      return;
+    }
+
     // All /api/* routes require local_access_token (SEC-01)
     if (url.pathname.startsWith('/api/')) {
       const token = extractRequestToken(req, url);
@@ -900,12 +1032,21 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
 
   const { port } = server.address() as AddressInfo;
   activeBaseUrl = `http://${host}:${port}`;
-  logger.info('Solo daemon started', { host, port, dbPath });
+  sandboxHandle = await startAppSandboxServer({
+    appHosting,
+    mainWorkbenchOrigin: activeBaseUrl,
+    appBridgeOrigin: activeBaseUrl,
+    port: opts.sandboxPort ?? (opts.port === 0 || opts.port === undefined ? 0 : port + 1),
+    host,
+  });
+  logger.info('Solo daemon started', { host, port, sandboxPort: sandboxHandle.port, dbPath });
 
   return {
     port,
+    sandboxPort: sandboxHandle.port,
     host,
     baseUrl: `http://${host}:${port}`,
+    sandboxOrigin: sandboxHandle.origin,
     wsUrl: `ws://${host}:${port}/ws`,
     localAccessToken,
     db,
@@ -913,6 +1054,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     modelGateway,
     workspaceNode,
     sessionRuntime,
+    appHosting,
     registry,
     transport,
     eventBus,
@@ -923,8 +1065,10 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (sandboxHandle) await sandboxHandle.close();
       await sessionRuntime.close();
       await workspaceNode.close();
+      await appHosting.close();
       db.close();
     },
   };
