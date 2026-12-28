@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const RuntimeKindSchema = z.enum(['pi', 'claude-code', 'codex', 'acp', 'cua-external']);
+export const RuntimeKindSchema = z.enum(['pi', 'claude-code', 'codex', 'opencode', 'acp', 'cua-external']);
 export type RuntimeKind = z.infer<typeof RuntimeKindSchema>;
 
 export const ManagedRuntimeManifestSchema = z.object({

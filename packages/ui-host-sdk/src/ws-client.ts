@@ -362,6 +362,12 @@ export class RakkoWsClient {
     });
   }
 
+  resizePty(ptyId: string, cols: number, rows: number): void {
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendFrame({ type: 'pty.resize', ptyId, cols, rows });
+    }
+  }
+
   closePty(ptyId: string): void {
     this.ptySubs.delete(ptyId);
     if (this.ws && this.ws.readyState === WS_OPEN) {

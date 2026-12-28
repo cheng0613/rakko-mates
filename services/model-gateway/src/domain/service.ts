@@ -80,6 +80,15 @@ export interface CompleteInput {
   rootRunId?: string;
 }
 
+export interface ProviderSummary {
+  providerId: string;
+  modelGroup: SemanticModelGroup | 'all';
+  protocol: ModelProtocol;
+  baseUrl: string;
+  modelId: string;
+  hasApiKey: boolean;
+}
+
 export interface ModelGatewayService {
   readonly repository: ModelGatewayRepository;
   issueSessionToken(
@@ -87,6 +96,7 @@ export interface ModelGatewayService {
     input: IssueSessionTokenInput,
   ): Promise<{ sessionToken: string; expiresAtMs: number }>;
   validateSessionToken(rawToken: string, requestedGroup?: string): SessionTokenRecord;
+  renewSessionToken(rawToken: string, ttlMs?: number): { renewed: boolean; expiresAtMs: number };
   revokeSessionToken(ctx: RequestContext, input: { sessionToken: string }): Promise<{ revoked: boolean }>;
   registerRunBudget(
     ctx: RequestContext,
@@ -105,22 +115,50 @@ export interface ModelGatewayService {
     ctx: RequestContext,
     input: {
       providerId?: string;
+      modelGroup?: SemanticModelGroup | 'all';
       protocol?: ModelProtocol;
       baseUrl: string;
-      apiKey: string;
+      apiKey?: string;
       modelId: string;
       inputMicrosPer1k?: number;
       outputMicrosPer1k?: number;
       cacheReadMicrosPer1k?: number;
     },
-  ): Promise<{ providerId: string; protocol: ModelProtocol; baseUrl: string; modelId: string; hasApiKey: boolean }>;
-  getActiveProviderSummary(
+  ): Promise<ProviderSummary>;
+  listProviderConfigs(ctx: RequestContext): Promise<ProviderSummary[]>;
+  deleteProviderConfig(ctx: RequestContext, input: { providerId: string }): Promise<{ deleted: boolean }>;
+  testProviderConnection(
     ctx: RequestContext,
-  ): Promise<{ providerId: string; protocol: ModelProtocol; baseUrl: string; modelId: string; hasApiKey: boolean } | null>;
+    input: { providerId?: string; protocol?: ModelProtocol; baseUrl: string; modelId: string; apiKey?: string },
+  ): Promise<{ ok: boolean; status: number; latencyMs: number; message: string }>;
+  getActiveProviderSummary(ctx: RequestContext): Promise<ProviderSummary | null>;
   resolveRouteForProxy(
     rawSessionToken: string,
     requestedGroupOrModel?: string,
   ): { token: SessionTokenRecord; route: ProviderRouteSpec };
+  resolveRoutesForProxy(
+    rawSessionToken: string,
+    requestedGroupOrModel?: string,
+  ): { token: SessionTokenRecord; candidates: ProviderRouteSpec[]; modelGroup: SemanticModelGroup };
+  reserveProxyBudget(
+    ctx: RequestContext,
+    input: { rootRunId?: string; estimatedMicros?: number },
+  ): { reservedScopes: BudgetScopeRef[]; estimatedMicros: number };
+  settleProxyBudget(
+    ctx: RequestContext,
+    input: {
+      reservedScopes: readonly BudgetScopeRef[];
+      estimatedMicros: number;
+      actualMicros: number;
+      ledger?: {
+        sessionId?: string;
+        rootRunId?: string;
+        providerId: string;
+        modelId: string;
+        usage: CanonicalUsage;
+      };
+    },
+  ): Promise<UsageLedgerEntry | undefined>;
   complete(
     ctx: RequestContext,
     input: CompleteInput,
@@ -347,40 +385,53 @@ export function createOpenAiHttpStreamExecutor(timeoutMs = 120_000): UpstreamStr
 
 export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelGatewayService {
   const { repository, eventBus, secretCipher } = deps;
-  const routes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+  const baseRoutes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
     fast: [...(deps.routes?.fast ?? DEFAULT_ROUTES.fast)],
     standard: [...(deps.routes?.standard ?? DEFAULT_ROUTES.standard)],
     expert: [...(deps.routes?.expert ?? DEFAULT_ROUTES.expert)],
     'vision-cua': [...(deps.routes?.['vision-cua'] ?? DEFAULT_ROUTES['vision-cua'])],
   };
-
-  // Hydrate any persisted DPAPI/AES-256-GCM encrypted provider config on startup.
-  const applyRouteToAllGroups = (route: ProviderRouteSpec) => {
-    routes.fast = [route];
-    routes.standard = [route];
-    routes.expert = [route];
-    routes['vision-cua'] = [route];
+  const routes: Record<SemanticModelGroup, ProviderRouteSpec[]> = {
+    fast: [...baseRoutes.fast],
+    standard: [...baseRoutes.standard],
+    expert: [...baseRoutes.expert],
+    'vision-cua': [...baseRoutes['vision-cua']],
   };
 
-  const persistedProviders = repository.listProviderConfigs();
-  if (persistedProviders.length > 0 && secretCipher) {
-    const p = persistedProviders[0]!;
-    try {
-      const apiKey = p.encryptedApiKey ? secretCipher.decrypt(p.encryptedApiKey) : undefined;
-      applyRouteToAllGroups({
-        providerId: p.providerId,
-        protocol: p.protocol,
-        baseUrl: p.baseUrl,
-        modelId: p.modelId,
-        ...(apiKey ? { apiKey } : {}),
-        inputMicrosPer1k: p.inputMicrosPer1k,
-        outputMicrosPer1k: p.outputMicrosPer1k,
-        cacheReadMicrosPer1k: p.cacheReadMicrosPer1k,
-      });
-    } catch {
-      // Ignore undecryptable legacy record; fallback to env/defaults
+  const GROUPS: SemanticModelGroup[] = ['fast', 'standard', 'expert', 'vision-cua'];
+
+  const rebuildRoutesFromDb = () => {
+    for (const g of GROUPS) {
+      routes[g] = [...baseRoutes[g]];
     }
-  }
+    if (!secretCipher) return;
+    const stored = repository.listProviderConfigs();
+    // Apply older first so most recently saved has highest priority; keep fallback chain!
+    for (const p of [...stored].reverse()) {
+      try {
+        const apiKey = p.encryptedApiKey ? secretCipher.decrypt(p.encryptedApiKey) : undefined;
+        const spec: ProviderRouteSpec = {
+          providerId: p.providerId,
+          protocol: p.protocol,
+          baseUrl: p.baseUrl,
+          modelId: p.modelId,
+          ...(apiKey ? { apiKey } : {}),
+          inputMicrosPer1k: p.inputMicrosPer1k,
+          outputMicrosPer1k: p.outputMicrosPer1k,
+          cacheReadMicrosPer1k: p.cacheReadMicrosPer1k,
+        };
+        const targetGroups = p.modelGroup === 'all' ? GROUPS : [p.modelGroup];
+        for (const g of targetGroups) {
+          const rest = routes[g].filter((r) => r.providerId !== p.providerId && r.providerId !== 'default-local');
+          routes[g] = [spec, ...rest];
+        }
+      } catch {
+        // Ignore undecryptable legacy record; fallback to env/defaults
+      }
+    }
+  };
+
+  rebuildRoutesFromDb();
   const executor: UpstreamExecutor =
     deps.upstreamExecutor ??
     (async () => ({
@@ -440,6 +491,17 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
 
     validateSessionToken,
 
+    renewSessionToken(rawToken, ttlMs = 30 * 60 * 1000) {
+      const hash = hashSessionToken(rawToken);
+      const rec = repository.getSessionToken(hash);
+      if (!rec || rec.revokedAtMs !== null) {
+        throw new RakkoError('UNAUTHORIZED', 'Session token is missing or revoked');
+      }
+      const nextExp = Date.now() + ttlMs;
+      const renewed = repository.extendSessionToken(hash, nextExp);
+      return { renewed, expiresAtMs: nextExp };
+    },
+
     async revokeSessionToken(_ctx, input) {
       return { revoked: repository.revokeSessionToken(hashSessionToken(input.sessionToken)) };
     },
@@ -483,6 +545,7 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
         });
       }
       const providerId = input.providerId?.trim() || 'custom-openai';
+      const modelGroup = input.modelGroup ?? 'all';
       const protocol: ModelProtocol = input.protocol ?? 'openai-chat';
       const baseUrl = input.baseUrl.trim();
       const modelId = input.modelId.trim();
@@ -494,25 +557,116 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
         ...(input.outputMicrosPer1k !== undefined ? { outputMicrosPer1k: input.outputMicrosPer1k } : {}),
         ...(input.cacheReadMicrosPer1k !== undefined ? { cacheReadMicrosPer1k: input.cacheReadMicrosPer1k } : {}),
       });
-      const encryptedApiKey = input.apiKey ? secretCipher.encrypt(input.apiKey) : '';
+      const existing = repository.listProviderConfigs(ctx.workspaceId).find((p) => p.providerId === providerId);
+      const encryptedApiKey =
+        input.apiKey !== undefined && input.apiKey.trim() !== ''
+          ? secretCipher.encrypt(input.apiKey.trim())
+          : (existing?.encryptedApiKey ?? '');
       repository.upsertProviderConfig({
         workspaceId: ctx.workspaceId,
         providerId,
+        modelGroup,
         protocol,
         baseUrl,
         modelId,
         encryptedApiKey,
         ...pricing,
       });
-      applyRouteToAllGroups({
-        providerId,
-        protocol,
-        baseUrl,
-        modelId,
-        ...(input.apiKey ? { apiKey: input.apiKey } : {}),
-        ...pricing,
-      });
-      return { providerId, protocol, baseUrl, modelId, hasApiKey: Boolean(input.apiKey) };
+      rebuildRoutesFromDb();
+      return { providerId, modelGroup, protocol, baseUrl, modelId, hasApiKey: Boolean(encryptedApiKey) };
+    },
+
+    async listProviderConfigs(ctx) {
+      return repository.listProviderConfigs(ctx.workspaceId).map((p) => ({
+        providerId: p.providerId,
+        modelGroup: p.modelGroup,
+        protocol: p.protocol,
+        baseUrl: p.baseUrl,
+        modelId: p.modelId,
+        hasApiKey: Boolean(p.encryptedApiKey),
+      }));
+    },
+
+    async deleteProviderConfig(ctx, input) {
+      const deleted = repository.deleteProviderConfig(ctx.workspaceId, input.providerId);
+      rebuildRoutesFromDb();
+      return { deleted };
+    },
+
+    async testProviderConnection(ctx, input) {
+      const protocol: ModelProtocol = input.protocol ?? 'openai-chat';
+      const baseUrl = input.baseUrl.trim().replace(/\/$/, '');
+      const modelId = input.modelId.trim();
+      if (!baseUrl || !modelId) {
+        return { ok: false, status: 400, latencyMs: 0, message: 'baseUrl and modelId are required' };
+      }
+      let apiKey = input.apiKey?.trim() || '';
+      if (!apiKey && input.providerId && secretCipher) {
+        const stored = repository.listProviderConfigs(ctx.workspaceId).find((p) => p.providerId === input.providerId);
+        if (stored?.encryptedApiKey) {
+          try {
+            apiKey = secretCipher.decrypt(stored.encryptedApiKey);
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      if (!apiKey) {
+        const active = routes.standard[0] ?? routes.fast[0];
+        if (active && active.baseUrl?.replace(/\/$/, '') === baseUrl && active.apiKey) {
+          apiKey = active.apiKey;
+        }
+      }
+
+      const start = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      try {
+        let url: string;
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        let body: Record<string, unknown>;
+        if (protocol === 'anthropic-messages') {
+          url = `${baseUrl}/messages`;
+          if (apiKey) headers['x-api-key'] = apiKey;
+          headers['anthropic-version'] = '2023-06-01';
+          body = { model: modelId, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] };
+        } else if (protocol === 'gemini-native') {
+          url = `${baseUrl}/models/${encodeURIComponent(modelId)}:generateContent${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
+          body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 8 } };
+        } else {
+          url = `${baseUrl}/chat/completions`;
+          if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+          body = { model: modelId, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] };
+        }
+
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        const latencyMs = Date.now() - start;
+        if (resp.ok) {
+          return { ok: true, status: resp.status, latencyMs, message: `Connected (${latencyMs}ms)` };
+        }
+        const errText = await resp.text().catch(() => '');
+        const safeErr = apiKey ? errText.split(apiKey).join('[REDACTED]') : errText;
+        return {
+          ok: false,
+          status: resp.status,
+          latencyMs,
+          message: safeErr.slice(0, 200) || `HTTP ${resp.status}`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 503,
+          latencyMs: Date.now() - start,
+          message: err instanceof Error ? err.message : 'Connection failed',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
     },
 
     async getActiveProviderSummary() {
@@ -520,6 +674,7 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
       if (!primary) return null;
       return {
         providerId: primary.providerId,
+        modelGroup: 'standard',
         protocol: primary.protocol,
         baseUrl: primary.baseUrl ?? '',
         modelId: primary.modelId,
@@ -527,18 +682,80 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
       };
     },
 
-    resolveRouteForProxy(rawSessionToken, requestedGroupOrModel) {
+    resolveRoutesForProxy(rawSessionToken, requestedGroupOrModel) {
       const groupCandidate = (
         ['fast', 'standard', 'expert', 'vision-cua'].includes(requestedGroupOrModel ?? '')
           ? requestedGroupOrModel
           : 'standard'
       ) as SemanticModelGroup;
       const token = validateSessionToken(rawSessionToken, groupCandidate);
-      const route = routes[groupCandidate]?.[0] ?? routes.standard[0] ?? routes.fast[0];
-      if (!route || !route.baseUrl) {
+      // Auto-renew sliding window when active session token has < 15 min remaining
+      if (token.expiresAtMs - Date.now() < 15 * 60 * 1000) {
+        repository.extendSessionToken(token.tokenHash, Date.now() + 60 * 60 * 1000);
+      }
+      const candidates = (routes[groupCandidate]?.length ? routes[groupCandidate] : routes.standard).filter(
+        (r) => Boolean(r.baseUrl),
+      );
+      if (candidates.length === 0) {
         throw new RakkoError('NODE_OFFLINE', `No active upstream provider configured for "${groupCandidate}"`);
       }
-      return { token, route };
+      return { token, candidates, modelGroup: groupCandidate };
+    },
+
+    resolveRouteForProxy(rawSessionToken, requestedGroupOrModel) {
+      const { token, candidates } = this.resolveRoutesForProxy(rawSessionToken, requestedGroupOrModel);
+      return { token, route: candidates[0]! };
+    },
+
+    reserveProxyBudget(ctx, input) {
+      const estimatedMicros = input.estimatedMicros ?? 5_000;
+      const scopes = buildBudgetScopes(ctx, input.rootRunId);
+      const reservedScopes = repository.reserveBudgetAtomic(scopes, estimatedMicros);
+      return { reservedScopes, estimatedMicros };
+    },
+
+    async settleProxyBudget(ctx, input) {
+      const entry = repository.settleBudgetAndLedger(
+        input.reservedScopes,
+        input.estimatedMicros,
+        input.actualMicros,
+        input.ledger
+          ? {
+              orgId: ctx.orgId,
+              workspaceId: ctx.workspaceId,
+              actorUserId: ctx.actorUserId,
+              ...(input.ledger.sessionId ? { sessionId: input.ledger.sessionId } : {}),
+              ...(input.ledger.rootRunId ? { rootRunId: input.ledger.rootRunId } : {}),
+              providerId: input.ledger.providerId,
+              modelId: input.ledger.modelId,
+              inputTokens: input.ledger.usage.inputTokens,
+              outputTokens: input.ledger.usage.outputTokens,
+              cacheReadTokens: input.ledger.usage.cacheReadTokens,
+              cacheWriteTokens: input.ledger.usage.cacheWriteTokens,
+              costMicros: input.actualMicros,
+            }
+          : undefined,
+      );
+      if (entry && eventBus) {
+        await eventBus.publish({
+          eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+          topic: 'model.usage.incurred',
+          aggregateId: input.ledger?.rootRunId ?? input.ledger?.sessionId ?? ctx.workspaceId,
+          aggregateVersion: Date.now(),
+          orgId: ctx.orgId,
+          workspaceId: ctx.workspaceId,
+          traceId: ctx.traceId,
+          occurredAt: Date.now(),
+          payload: {
+            ...(input.ledger?.sessionId ? { sessionId: input.ledger.sessionId } : {}),
+            ...(input.ledger?.rootRunId ? { rootRunId: input.ledger.rootRunId } : {}),
+            costMicros: input.actualMicros,
+            inputTokens: entry.inputTokens,
+            outputTokens: entry.outputTokens,
+          },
+        });
+      }
+      return entry;
     },
 
     async complete(ctx, input) {
@@ -760,6 +977,12 @@ export function registerModelGatewayEndpoints(registry: ServiceRegistry, service
   registry.register('model-gateway', 'registerRunBudget', (ctx, i) =>
     service.registerRunBudget(ctx, i as { rootRunId: string; limitMicros: number }),
   );
+  registry.register('model-gateway', 'setBudgetLimit', (ctx, i) =>
+    service.setBudgetLimit(
+      ctx,
+      i as { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string; limitMicros: number },
+    ),
+  );
   registry.register('model-gateway', 'getBudgetStatus', (ctx, i) =>
     service.getBudgetStatus(ctx, i as { scopeKind: BudgetScopeKind; scopeId: string; periodKey: string }),
   );
@@ -769,14 +992,25 @@ export function registerModelGatewayEndpoints(registry: ServiceRegistry, service
       ctx,
       i as {
         providerId?: string;
+        modelGroup?: SemanticModelGroup | 'all';
         protocol?: ModelProtocol;
         baseUrl: string;
-        apiKey: string;
+        apiKey?: string;
         modelId: string;
         inputMicrosPer1k?: number;
         outputMicrosPer1k?: number;
         cacheReadMicrosPer1k?: number;
       },
+    ),
+  );
+  registry.register('model-gateway', 'listProviderConfigs', (ctx) => service.listProviderConfigs(ctx));
+  registry.register('model-gateway', 'deleteProviderConfig', (ctx, i) =>
+    service.deleteProviderConfig(ctx, i as { providerId: string }),
+  );
+  registry.register('model-gateway', 'testProviderConnection', (ctx, i) =>
+    service.testProviderConnection(
+      ctx,
+      i as { providerId?: string; protocol?: ModelProtocol; baseUrl: string; modelId: string; apiKey?: string },
     ),
   );
   registry.register('model-gateway', 'getActiveProviderSummary', (ctx) => service.getActiveProviderSummary(ctx));

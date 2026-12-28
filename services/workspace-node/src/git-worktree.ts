@@ -288,3 +288,143 @@ export async function removeGitWorktree(opts: {
   }
   return { removed: true };
 }
+
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', '.runtime-cache', '.rakko-data', '.next', 'target', '__pycache__']);
+const SENSITIVE_PREVIEW_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|master\.key(?:\.dpapi)?|local_access_token|solo\.sqlite|id_rsa|id_ed25519|\.ssh)(?:$|[\\/])/i;
+
+function resolveStrictlyInside(rootDir: string, relPath: string): string {
+  const absRoot = path.resolve(rootDir);
+  const absTarget = path.resolve(absRoot, relPath);
+  const rel = path.relative(absRoot, absTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new RakkoError('FORBIDDEN', `Path "${relPath}" escapes project root`);
+  }
+  return absTarget;
+}
+
+export function probeGitRepo(dir: string): { isGit: boolean; defaultBranch?: string; repoRoot?: string } {
+  const abs = path.resolve(dir);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+    throw new RakkoError('NOT_FOUND', `Directory "${dir}" does not exist`);
+  }
+  try {
+    const repoRoot = resolveMainRepoRoot(abs);
+    const branch = runGit(abs, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    return { isGit: true, repoRoot, ...(branch ? { defaultBranch: branch } : {}) };
+  } catch {
+    return { isGit: false };
+  }
+}
+
+export interface DirectoryEntry {
+  name: string;
+  relPath: string;
+  kind: 'dir' | 'file';
+  sizeBytes?: number;
+}
+
+export function listWorkspaceDirectory(
+  rootDir: string,
+  relSubdir = '',
+  maxEntries = 200,
+): { rootDir: string; currentDir: string; entries: DirectoryEntry[] } {
+  const absRoot = path.resolve(rootDir);
+  const absDir = resolveStrictlyInside(absRoot, relSubdir);
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    throw new RakkoError('NOT_FOUND', `Directory "${relSubdir || '.'}" not found`);
+  }
+  const dirents = fs.readdirSync(absDir, { withFileTypes: true });
+  const entries: DirectoryEntry[] = [];
+  for (const d of dirents) {
+    if (SKIP_DIRS.has(d.name)) continue;
+    const full = path.join(absDir, d.name);
+    const rel = path.relative(absRoot, full).replaceAll('\\', '/');
+    if (d.isDirectory()) {
+      entries.push({ name: d.name, relPath: rel, kind: 'dir' });
+    } else if (d.isFile()) {
+      let sizeBytes = 0;
+      try {
+        sizeBytes = fs.statSync(full).size;
+      } catch {
+        // Ignore stat error
+      }
+      entries.push({ name: d.name, relPath: rel, kind: 'file', sizeBytes });
+    }
+    if (entries.length >= maxEntries) break;
+  }
+  entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1));
+  return { rootDir: normalizePosixPath(absRoot), currentDir: path.relative(absRoot, absDir).replaceAll('\\', '/'), entries };
+}
+
+export function searchWorkspaceFiles(rootDir: string, query: string, limit = 30): string[] {
+  const absRoot = path.resolve(rootDir);
+  if (!fs.existsSync(absRoot)) return [];
+  const q = query.trim().toLowerCase();
+  const out: string[] = [];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: absRoot, depth: 0 }];
+  while (stack.length > 0 && out.length < limit) {
+    const cur = stack.pop()!;
+    if (cur.depth > 5) continue;
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(cur.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const d of items) {
+      if (SKIP_DIRS.has(d.name)) continue;
+      const full = path.join(cur.dir, d.name);
+      if (d.isDirectory()) {
+        stack.push({ dir: full, depth: cur.depth + 1 });
+      } else if (d.isFile()) {
+        const rel = path.relative(absRoot, full).replaceAll('\\', '/');
+        if (!q || rel.toLowerCase().includes(q)) {
+          out.push(rel);
+          if (out.length >= limit) break;
+        }
+      }
+    }
+  }
+  return out.sort();
+}
+
+export function readWorkspaceFilePreview(
+  rootDir: string,
+  relPath: string,
+  maxBytes = 64 * 1024,
+): { path: string; content: string; truncated: boolean; bytes: number } {
+  const absFile = resolveStrictlyInside(rootDir, relPath);
+  if (SENSITIVE_PREVIEW_RE.test(relPath) || SENSITIVE_PREVIEW_RE.test(absFile)) {
+    throw new RakkoError('FORBIDDEN', `Previewing sensitive file "${relPath}" is blocked`);
+  }
+  if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
+    throw new RakkoError('NOT_FOUND', `File "${relPath}" not found`);
+  }
+  const buf = fs.readFileSync(absFile);
+  const truncated = buf.byteLength > maxBytes;
+  const slice = truncated ? buf.subarray(0, maxBytes) : buf;
+  return {
+    path: relPath.replaceAll('\\', '/'),
+    content: slice.toString('utf8'),
+    truncated,
+    bytes: buf.byteLength,
+  };
+}
+
+/** Reverts a single modified tracked file or removes an untracked file strictly inside the repo root. */
+export function revertGitFile(dir: string, relPath: string): { reverted: boolean; action: 'checkout' | 'deleted' } {
+  const absDir = path.resolve(dir);
+  const absFile = resolveStrictlyInside(absDir, relPath);
+  const posixRel = path.relative(absDir, absFile).replaceAll('\\', '/');
+  try {
+    runGit(absDir, ['ls-files', '--error-unmatch', '--', posixRel]);
+    runGit(absDir, ['checkout', '--', posixRel]);
+    return { reverted: true, action: 'checkout' };
+  } catch {
+    if (fs.existsSync(absFile)) {
+      fs.rmSync(absFile, { force: true });
+      return { reverted: true, action: 'deleted' };
+    }
+    return { reverted: false, action: 'checkout' };
+  }
+}

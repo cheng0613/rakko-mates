@@ -1,7 +1,13 @@
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { InMemoryEventBus, ServiceRegistry, createHttpRpcServer } from '@rakko/service-kit';
-import { FakeHarnessAdapter, createAcpAdapter, createClaudeCodeAdapter, createCodexAdapter } from './adapters/multi-harness.js';
+import {
+  FakeHarnessAdapter,
+  createAcpAdapter,
+  createClaudeCodeAdapter,
+  createCodexAdapter,
+  createOpenCodeAdapter,
+} from './adapters/multi-harness.js';
 import type { AgentAdapter } from './adapters/types.js';
 import type { RuntimeKind } from '@rakko/contracts';
 import { SessionRuntimeRepository } from './db/repository.js';
@@ -21,6 +27,7 @@ export async function startSessionRuntimeServer(opts: SessionRuntimeServerOption
   const eventBus = new InMemoryEventBus();
   const adapters: Partial<Record<RuntimeKind, AgentAdapter>> = opts.adapters ?? {
     pi: new FakeHarnessAdapter({ kind: 'pi' }),
+    opencode: createOpenCodeAdapter(),
     'claude-code': createClaudeCodeAdapter(),
     codex: createCodexAdapter(),
     acp: createAcpAdapter(),

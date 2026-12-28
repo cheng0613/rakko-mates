@@ -110,6 +110,7 @@ export class PiAdapter implements AgentAdapter {
     supportsResume: true,
     supportsNativeMcp: true,
     supportsPolicyHook: true,
+    supportsCompact: true,
   };
 
   private readonly resolveCliPath: () => string;
@@ -146,6 +147,7 @@ export class PiAdapter implements AgentAdapter {
     if (input.policyEndpointUrl) {
       childEnv.RAKKO_POLICY_URL = input.policyEndpointUrl;
     }
+    childEnv.RAKKO_PERMISSION_MODE = input.permissionMode;
 
     // Persistent --session JSONL enables native multi-turn continuity across restarts & idle release.
     const args = [
@@ -166,7 +168,7 @@ export class PiAdapter implements AgentAdapter {
     ];
 
     const child: ChildProcess = spawn(process.execPath, args, {
-      cwd: input.workingDir,
+      cwd: path.resolve(input.workingDir),
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -174,6 +176,7 @@ export class PiAdapter implements AgentAdapter {
 
     const framer = new StrictLfJsonlFramer();
     const listeners = new Set<(rec: Record<string, unknown>) => void>();
+    let stderrTail = '';
 
     child.stdout?.on('data', (chunk: Buffer) => {
       for (const frame of framer.push(chunk)) {
@@ -186,7 +189,9 @@ export class PiAdapter implements AgentAdapter {
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
-      this.onStderr?.(redactString(chunk.toString('utf8')));
+      const safe = redactString(chunk.toString('utf8'));
+      stderrTail = (stderrTail + safe).slice(-2048);
+      this.onStderr?.(safe);
     });
 
     const sendCmd = (cmd: Record<string, unknown>) => {
@@ -250,14 +255,15 @@ export class PiAdapter implements AgentAdapter {
         await new Promise<void>((resolve, reject) => {
           const onExit = (code: number | null) => {
             listeners.delete(onRec);
+            const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-300)}` : '';
             onEvent({
               type: 'turn.failed',
               turnId,
               ...(opts?.dispatchEpoch !== undefined ? { dispatchEpoch: opts.dispatchEpoch } : {}),
               errorCode: 'INTERNAL_ERROR',
-              message: `Pi process exited unexpectedly (code=${code ?? -1})`,
+              message: `Pi process exited unexpectedly (code=${code ?? -1})${detail}`,
             });
-            reject(new Error(`Pi process exited unexpectedly (code=${code ?? -1})`));
+            reject(new Error(`Pi process exited unexpectedly (code=${code ?? -1})${detail}`));
           };
 
           const onRec = (rec: Record<string, unknown>) => {
@@ -344,6 +350,46 @@ export class PiAdapter implements AgentAdapter {
         sendCmd({ id, type: 'steer', message });
         const reply = await replyPromise;
         return { accepted: reply.success === true };
+      },
+
+      async compact(customInstructions) {
+        const id = `cmp_${cmdSeq++}`;
+        const replyPromise = waitForRecord((r) => r.id === id, 45_000);
+        sendCmd({
+          id,
+          type: 'compact',
+          ...(customInstructions ? { customInstructions } : {}),
+        });
+        const reply = await replyPromise;
+        const data = (reply.data ?? {}) as { summary?: string };
+        return {
+          compacted: reply.success === true,
+          ...(typeof data.summary === 'string' ? { summary: data.summary } : {}),
+        };
+      },
+
+      async getStats() {
+        const id = `stats_${cmdSeq++}`;
+        const replyPromise = waitForRecord((r) => r.id === id, 5_000);
+        sendCmd({ id, type: 'get_session_stats' });
+        const reply = await replyPromise;
+        const d = (reply.data ?? {}) as {
+          tokens?: { input?: number; output?: number; total?: number; context?: number };
+          contextWindow?: number;
+          totalMessages?: number;
+          userMessages?: number;
+          assistantMessages?: number;
+        };
+        const inputTokens = Number(d.tokens?.input ?? 0);
+        const outputTokens = Number(d.tokens?.output ?? 0);
+        const contextTokens = Number(d.tokens?.context ?? d.tokens?.total ?? inputTokens + outputTokens);
+        return {
+          inputTokens,
+          outputTokens,
+          contextTokens,
+          contextWindow: Number(d.contextWindow ?? 128_000),
+          messageCount: Number(d.totalMessages ?? (d.userMessages ?? 0) + (d.assistantMessages ?? 0)),
+        };
       },
 
       async interrupt() {
