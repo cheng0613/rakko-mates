@@ -138,18 +138,70 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
     expect(validateGitAskpassUrl('https://github.com.evil.com/org/repo.git', ['github.com'])).toBe(false);
 
     const pty = new PtyManager(16);
-    const info = pty.open({ cwd: os.tmpdir() });
+    const info = pty.open({ cwd: os.tmpdir(), cols: 100, rows: 30 });
     try {
       const chunks: string[] = [];
       pty.subscribe(info.ptyId, (c) => chunks.push(c));
-      pty.write(info.ptyId, 'echo RAKKO_PTY_ALIVE\n');
-      const deadline = Date.now() + 4000;
+      pty.resize(info.ptyId, 120, 40);
+      pty.write(info.ptyId, 'echo RAKKO_PTY_ALIVE\r\n');
+      const deadline = Date.now() + 5000;
       while (!pty.getReplayBuffer(info.ptyId).includes('RAKKO_PTY_ALIVE') && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 40));
       }
       expect(pty.getReplayBuffer(info.ptyId)).toContain('RAKKO_PTY_ALIVE');
     } finally {
       await pty.closeAll();
+    }
+  });
+
+  it('Phase 1B: manages projects, safe directory/file preview (blocking .env & traversal), and single-file git revert', async () => {
+    const repoRoot = initTempGitRepo();
+    fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, '.env.local'), 'SECRET=123\n', 'utf8');
+    execFileSync('git', ['add', 'src/app.ts'], { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add app'], { cwd: repoRoot, stdio: 'ignore' });
+
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: path.join(repoRoot, '.wt') });
+    const ctx = makeCtx();
+    try {
+      const proj = await svc.registerProject(ctx, { rootPath: repoRoot, name: 'demo-proj' });
+      expect(proj.isGit).toBe(true);
+      expect(await svc.listProjects(ctx)).toHaveLength(1);
+
+      const dir = await svc.listDirectory(ctx, { rootDir: repoRoot });
+      expect(dir.entries.some((e) => e.name === 'src' && e.kind === 'dir')).toBe(true);
+
+      const matches = await svc.searchFiles(ctx, { rootDir: repoRoot, query: 'app.ts' });
+      expect(matches).toContain('src/app.ts');
+
+      const preview = await svc.readFilePreview(ctx, { rootDir: repoRoot, relPath: 'src/app.ts' });
+      expect(preview.content).toContain('export const v = 1;');
+
+      // Sensitive file & traversal must be blocked with FORBIDDEN
+      await expect(svc.readFilePreview(ctx, { rootDir: repoRoot, relPath: '.env.local' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      await expect(svc.readFilePreview(ctx, { rootDir: repoRoot, relPath: '../../etc/passwd' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+
+      // Modify tracked file + create untracked file -> revert both cleanly
+      fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const v = 999;\n', 'utf8');
+      fs.writeFileSync(path.join(repoRoot, 'scratch.tmp'), 'temp\n', 'utf8');
+      const revTracked = await svc.revertFile(ctx, { path: repoRoot, relPath: 'src/app.ts' });
+      expect(revTracked).toEqual({ reverted: true, action: 'checkout' });
+      expect(fs.readFileSync(path.join(repoRoot, 'src', 'app.ts'), 'utf8')).toContain('v = 1');
+
+      const revUntracked = await svc.revertFile(ctx, { path: repoRoot, relPath: 'scratch.tmp' });
+      expect(revUntracked).toEqual({ reverted: true, action: 'deleted' });
+      expect(fs.existsSync(path.join(repoRoot, 'scratch.tmp'))).toBe(false);
+
+      expect(await svc.removeProject(ctx, { projectId: proj.id })).toEqual({ removed: true });
+    } finally {
+      await svc.close();
+      fs.rmSync(repoRoot, { recursive: true, force: true });
     }
   });
 

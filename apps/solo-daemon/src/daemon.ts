@@ -764,7 +764,11 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
 
       if (frame.type === 'pty.open') {
         try {
-          const info = workspaceNode.ptyManager.open({ cwd: frame.cwd });
+          const info = workspaceNode.ptyManager.open({
+            cwd: frame.cwd,
+            cols: frame.cols,
+            rows: frame.rows,
+          });
           const unsub = workspaceNode.ptyManager.subscribe(
             info.ptyId,
             (chunk) => {
@@ -792,6 +796,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             exitCode: 1,
           });
           logger.warn('PTY open failed', { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (frame.type === 'pty.resize') {
+        const realId = ptyClientToServer.get(frame.ptyId);
+        if (realId) {
+          workspaceNode.ptyManager.resize(realId, frame.cols, frame.rows);
         }
         return;
       }
