@@ -14,11 +14,15 @@ import {
   MemoryScopeSchema,
   ProjectAssetKindSchema,
   ProjectContextKindSchema,
+  ProjectContextLocateSourceSchema,
   RakkoError,
   ScheduleActionKindSchema,
   ScheduleConcurrencyPolicySchema,
   ScheduleTriggerKindSchema,
   createPrefixedId,
+  type ContextSnapshotDiff,
+  type ContextSnapshotDiffItem,
+  type ContextSnapshotRecord,
   type KbDocumentRecord,
   type KbOwnerKind,
   type KbSearchResult,
@@ -37,6 +41,9 @@ import {
   type ProjectAssetRecord,
   type ProjectContextEntry,
   type ProjectContextKind,
+  type ProjectContextLocateHit,
+  type ProjectContextLocateResult,
+  type ProjectContextLocateSource,
   type ProjectTrustRecord,
   type PromptMemoryIndex,
   type RequestContext,
@@ -47,15 +54,17 @@ import {
   type ScheduleTriggerKind,
   type SkillDocument,
   type SkillListResult,
+  type WikiDiffResult,
   type WikiIndexPromptBlock,
   type WikiLintIssue,
   type WikiLintReport,
   type WikiLogEntry,
   type WikiPageRecord,
+  type WikiRevisionRecord,
   type WikiSearchHit,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
-import { buildScheduleFireKey, computeNextCronTimestamp } from '@rakko/state-machines';
+import { buildScheduleFireKey, computeLineDiff, computeNextCronTimestamp } from '@rakko/state-machines';
 import {
   KnowledgeMemoryRepository,
   type StoredMcpServer,
@@ -381,7 +390,7 @@ export interface KnowledgeMemoryService {
   ): Promise<WikiPageRecord[]>;
   wikiRead(
     ctx: RequestContext,
-    input: { projectId: string; path: string },
+    input: { projectId: string; path: string; version?: number | undefined },
   ): Promise<WikiPageRecord>;
   wikiWrite(
     ctx: RequestContext,
@@ -395,6 +404,7 @@ export interface KnowledgeMemoryService {
       teammateSlug?: string | undefined;
       allowedWritePaths?: string[] | undefined;
       sourceRunId?: string | undefined;
+      sourceNodeId?: string | undefined;
       logSummary?: string | undefined;
     },
   ): Promise<{ page: WikiPageRecord; created: boolean }>;
@@ -425,6 +435,78 @@ export interface KnowledgeMemoryService {
     input: { projectId: string; targetDir: string },
   ): Promise<{ exportRoot: string; pagesWritten: number; assetsManifestCount: number }>;
 
+  // B2.6-C: Versioned Wiki Revisions, Context Snapshots & L0/L1/L2 Locator
+  wikiHistory(
+    ctx: RequestContext,
+    input: { projectId: string; path?: string | undefined; limit?: number | undefined },
+  ): Promise<WikiRevisionRecord[]>;
+  wikiReadVersion(
+    ctx: RequestContext,
+    input: { projectId: string; path: string; version: number },
+  ): Promise<WikiRevisionRecord>;
+  wikiDiff(
+    ctx: RequestContext,
+    input: { projectId: string; path: string; fromVersion: number; toVersion: number },
+  ): Promise<WikiDiffResult>;
+  wikiRevert(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      path: string;
+      targetVersion: number;
+      teammateSlug?: string | undefined;
+      allowedWritePaths?: string[] | undefined;
+      reason?: string | undefined;
+    },
+  ): Promise<{ page: WikiPageRecord; revertedFromVersion: number }>;
+  contextSnapshotCreate(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      label: string;
+      sourceRunId?: string | undefined;
+      gitHeadSha?: string | undefined;
+      notes?: string | undefined;
+    },
+  ): Promise<ContextSnapshotRecord>;
+  contextSnapshotList(
+    ctx: RequestContext,
+    input: { projectId: string; limit?: number | undefined },
+  ): Promise<ContextSnapshotRecord[]>;
+  contextSnapshotGet(ctx: RequestContext, input: { snapshotId: string }): Promise<ContextSnapshotRecord>;
+  contextSnapshotDiff(
+    ctx: RequestContext,
+    input: { projectId: string; fromSnapshotId: string; toSnapshotId: string },
+  ): Promise<ContextSnapshotDiff>;
+  projectContextLocate(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      query: string;
+      sources?: ProjectContextLocateSource[] | undefined;
+      asOfSnapshotId?: string | undefined;
+      tags?: string[] | undefined;
+      includeHistory?: boolean | undefined;
+      expandLinks?: boolean | undefined;
+      limit?: number | undefined;
+    },
+  ): Promise<ProjectContextLocateResult>;
+  resolveNodeContextBlock(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      readWikiPaths: string[];
+      pinnedWikiPaths: string[];
+      contextSnapshotId?: string | undefined;
+      injectReworkLessons?: boolean | undefined;
+      maxContextTokens?: number | undefined;
+    },
+  ): Promise<string>;
+  listWikiRevisionsForRun(
+    ctx: RequestContext,
+    input: { projectId: string; runId: string },
+  ): Promise<WikiRevisionRecord[]>;
+
   /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster + Project Hub + Project LLM Wiki. */
   buildPromptEcosystemAppendix(
     ctx: RequestContext,
@@ -433,6 +515,8 @@ export interface KnowledgeMemoryService {
       projectId?: string | undefined;
       boundSkills?: string[] | undefined;
       allowedMcpTools?: string[] | '*' | undefined;
+      boundPlugins?: string[] | undefined;
+      contextSnapshotId?: string | undefined;
       readProjectMemory?: boolean | undefined;
       teammateId?: string | undefined;
     },
@@ -1251,6 +1335,15 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         sections.push(mcpLines.join('\n'));
       }
 
+      if (input?.boundPlugins && input.boundPlugins.length > 0) {
+        sections.push(
+          [
+            '# Bound Node Plugins / Hosted Apps',
+            ...input.boundPlugins.map((p) => `- ${p}`),
+          ].join('\n'),
+        );
+      }
+
       // 4. B0 Lightweight Project Asset Hub & KB Roster (on-demand pointers, zero context bloat)
       if (input?.projectId) {
         const assets = repository.listProjectAssets(ctx.workspaceId, input.projectId, { limit: 15 });
@@ -1287,10 +1380,13 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
           sections.push(hubLines.join('\n'));
         }
 
-        // 5. B2.5 Project LLM Wiki Index (<=3KB compact overview)
+        // 5. B2.5 / B2.6 Project LLM Wiki L0 Route Map (<=3KB compact overview)
         const wikiPrompt = await service.wikiGetPromptIndex(ctx, { projectId: input.projectId, maxBytes: 3072 });
         if (wikiPrompt.promptBlock) {
-          sections.push(wikiPrompt.promptBlock);
+          const pinNote = input.contextSnapshotId
+            ? `\n[Context Snapshot Pinned: ${input.contextSnapshotId} — pass asOfSnapshotId="${input.contextSnapshotId}" to project_context_locate for consistent run-start context]`
+            : '';
+          sections.push(`${wikiPrompt.promptBlock}${pinNote}`);
         }
       }
 
@@ -1621,6 +1717,33 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiRead(ctx, input) {
       const projectId = input.projectId.trim();
       const pagePath = normalizeWikiPath(input.path);
+      if (input.version !== undefined) {
+        const rev = repository.getWikiRevision(ctx.workspaceId, projectId, pagePath, input.version);
+        if (rev) {
+          return {
+            id: rev.pageId,
+            workspaceId: rev.workspaceId,
+            projectId: rev.projectId,
+            path: rev.path,
+            title: rev.title,
+            summary: rev.summary,
+            content: rev.content,
+            links: rev.links,
+            sourceAssetUris: rev.sourceAssetUris,
+            tags: rev.tags,
+            version: rev.version,
+            updatedBy: rev.actor,
+            ...(rev.teammateSlug ? { updatedByTeammate: rev.teammateSlug } : {}),
+            createdAtMs: rev.createdAtMs,
+            updatedAtMs: rev.createdAtMs,
+          };
+        }
+        const cur = repository.getWikiPage(ctx.workspaceId, projectId, pagePath);
+        if (cur && cur.version === input.version) return cur;
+        throw new RakkoError('NOT_FOUND', `Wiki page "${pagePath}" v${input.version} not found`, {
+          traceId: ctx.traceId,
+        });
+      }
       const page = repository.getWikiPage(ctx.workspaceId, projectId, pagePath);
       if (!page) {
         throw new RakkoError('NOT_FOUND', `Wiki page "${pagePath}" not found in project "${projectId}"`, {
@@ -1662,6 +1785,9 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         tags: input.tags ?? [],
         updatedBy: ctx.actorUserId,
         ...(input.teammateSlug ? { updatedByTeammate: input.teammateSlug } : {}),
+        ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+        ...(input.sourceNodeId ? { sourceNodeId: input.sourceNodeId } : {}),
+        ...(input.logSummary?.trim() ? { commitMessage: input.logSummary.trim() } : {}),
         nowMs: now,
       });
       repository.appendWikiLog({
@@ -1863,6 +1989,452 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         pagesWritten: pages.length,
         assetsManifestCount: assets.length,
       };
+    },
+
+    // --- B2.6-C: Immutable Wiki Revisions, Context Snapshots & Unified L0/L1/L2 Locator ---
+
+    async wikiHistory(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const normalizedPath = input.path?.trim() ? normalizeWikiPath(input.path) : undefined;
+      const revs = repository.listWikiRevisions(ctx.workspaceId, projectId, normalizedPath, input.limit ?? 50);
+      // Graceful fallback for legacy pre-B2.6 pages without revision rows yet
+      if (revs.length === 0 && normalizedPath) {
+        const cur = repository.getWikiPage(ctx.workspaceId, projectId, normalizedPath);
+        if (cur) {
+          return [
+            {
+              id: createPrefixedId(ID_PREFIXES.wikiRevision, cur.updatedAtMs),
+              workspaceId: cur.workspaceId,
+              projectId: cur.projectId,
+              pageId: cur.id,
+              path: cur.path,
+              version: cur.version,
+              title: cur.title,
+              summary: cur.summary,
+              content: cur.content,
+              contentSha256: crypto.createHash('sha256').update(cur.content, 'utf8').digest('hex'),
+              links: cur.links,
+              sourceAssetUris: cur.sourceAssetUris,
+              tags: cur.tags,
+              actor: cur.updatedBy,
+              ...(cur.updatedByTeammate ? { teammateSlug: cur.updatedByTeammate } : {}),
+              commitMessage: 'Current page version',
+              createdAtMs: cur.updatedAtMs,
+            },
+          ];
+        }
+      }
+      return revs;
+    },
+
+    async wikiReadVersion(ctx, input) {
+      const projectId = input.projectId.trim();
+      const pagePath = normalizeWikiPath(input.path);
+      const rev = repository.getWikiRevision(ctx.workspaceId, projectId, pagePath, input.version);
+      if (rev) return rev;
+      const cur = repository.getWikiPage(ctx.workspaceId, projectId, pagePath);
+      if (cur && cur.version === input.version) {
+        return {
+          id: createPrefixedId(ID_PREFIXES.wikiRevision, cur.updatedAtMs),
+          workspaceId: cur.workspaceId,
+          projectId: cur.projectId,
+          pageId: cur.id,
+          path: cur.path,
+          version: cur.version,
+          title: cur.title,
+          summary: cur.summary,
+          content: cur.content,
+          contentSha256: crypto.createHash('sha256').update(cur.content, 'utf8').digest('hex'),
+          links: cur.links,
+          sourceAssetUris: cur.sourceAssetUris,
+          tags: cur.tags,
+          actor: cur.updatedBy,
+          ...(cur.updatedByTeammate ? { teammateSlug: cur.updatedByTeammate } : {}),
+          commitMessage: 'Current page version',
+          createdAtMs: cur.updatedAtMs,
+        };
+      }
+      throw new RakkoError('NOT_FOUND', `Wiki revision "${pagePath}@v${input.version}" not found`, {
+        traceId: ctx.traceId,
+      });
+    },
+
+    async wikiDiff(ctx, input) {
+      const projectId = input.projectId.trim();
+      const pagePath = normalizeWikiPath(input.path);
+      const fromRev = await service.wikiReadVersion(ctx, { projectId, path: pagePath, version: input.fromVersion });
+      const toRev = await service.wikiReadVersion(ctx, { projectId, path: pagePath, version: input.toVersion });
+      const diff = computeLineDiff(fromRev.content, toRev.content);
+      return {
+        projectId,
+        path: pagePath,
+        fromVersion: input.fromVersion,
+        toVersion: input.toVersion,
+        addedLines: diff.addedLines,
+        removedLines: diff.removedLines,
+        lines: diff.lines,
+        unifiedText: diff.unifiedText,
+      };
+    },
+
+    async wikiRevert(ctx, input) {
+      const projectId = input.projectId.trim();
+      const pagePath = normalizeWikiPath(input.path);
+      const targetRev = await service.wikiReadVersion(ctx, { projectId, path: pagePath, version: input.targetVersion });
+      const { page } = await service.wikiWrite(ctx, {
+        projectId,
+        path: pagePath,
+        title: targetRev.title,
+        summary: targetRev.summary,
+        content: targetRev.content,
+        tags: targetRev.tags,
+        ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+        ...(input.allowedWritePaths ? { allowedWritePaths: input.allowedWritePaths } : {}),
+        logSummary: input.reason?.trim()
+          ? `回滚至 v${input.targetVersion}：${input.reason.trim()}`
+          : `安全回滚至历史版本 v${input.targetVersion}`,
+      });
+      return { page, revertedFromVersion: input.targetVersion };
+    },
+
+    async contextSnapshotCreate(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const wikiManifest: Record<string, number> = {};
+      for (const p of pages) {
+        wikiManifest[p.path] = p.version;
+        // Guarantee the pinned version exists in km_wiki_revisions for future Time-Travel reads
+        if (!repository.getWikiRevision(ctx.workspaceId, projectId, p.path, p.version)) {
+          repository.insertWikiRevision({
+            workspaceId: p.workspaceId,
+            projectId: p.projectId,
+            pageId: p.id,
+            path: p.path,
+            version: p.version,
+            title: p.title,
+            summary: p.summary,
+            content: p.content,
+            links: p.links,
+            sourceAssetUris: p.sourceAssetUris,
+            tags: p.tags,
+            actor: p.updatedBy,
+            ...(p.updatedByTeammate ? { teammateSlug: p.updatedByTeammate } : {}),
+            commitMessage: `Pinned by snapshot ${input.label}`,
+            nowMs: p.updatedAtMs,
+          });
+        }
+      }
+      return repository.createContextSnapshot({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        label: input.label.trim() || `snapshot-${Date.now()}`,
+        ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+        ...(input.gitHeadSha ? { gitHeadSha: input.gitHeadSha } : {}),
+        wikiManifest,
+        assetUris: assets.map((a) => a.uri),
+        ...(input.notes ? { notes: input.notes } : {}),
+        createdBy: ctx.actorUserId,
+        nowMs: getNowMs(),
+      });
+    },
+
+    async contextSnapshotList(ctx, input) {
+      return repository.listContextSnapshots(ctx.workspaceId, input.projectId.trim(), input.limit ?? 30);
+    },
+
+    async contextSnapshotGet(ctx, input) {
+      const snap = repository.getContextSnapshot(ctx.workspaceId, input.snapshotId);
+      if (!snap) {
+        throw new RakkoError('NOT_FOUND', `Context snapshot "${input.snapshotId}" not found`, { traceId: ctx.traceId });
+      }
+      return snap;
+    },
+
+    async contextSnapshotDiff(ctx, input) {
+      const fromSnap = await service.contextSnapshotGet(ctx, { snapshotId: input.fromSnapshotId });
+      const toSnap = await service.contextSnapshotGet(ctx, { snapshotId: input.toSnapshotId });
+      const allPaths = new Set<string>([...Object.keys(fromSnap.wikiManifest), ...Object.keys(toSnap.wikiManifest)]);
+      const wikiChanges: ContextSnapshotDiffItem[] = [];
+      for (const p of [...allPaths].sort()) {
+        const v1 = fromSnap.wikiManifest[p];
+        const v2 = toSnap.wikiManifest[p];
+        if (v1 === undefined && v2 !== undefined) {
+          wikiChanges.push({ path: p, change: 'added', toVersion: v2 });
+        } else if (v1 !== undefined && v2 === undefined) {
+          wikiChanges.push({ path: p, change: 'removed', fromVersion: v1 });
+        } else if (v1 !== undefined && v2 !== undefined && v1 !== v2) {
+          wikiChanges.push({ path: p, change: 'modified', fromVersion: v1, toVersion: v2 });
+        }
+      }
+      const fromAssets = new Set(fromSnap.assetUris);
+      const toAssets = new Set(toSnap.assetUris);
+      const addedAssets = [...toAssets].filter((u) => !fromAssets.has(u));
+      const removedAssets = [...fromAssets].filter((u) => !toAssets.has(u));
+      return {
+        projectId: input.projectId,
+        fromSnapshotId: fromSnap.id,
+        toSnapshotId: toSnap.id,
+        wikiChanges,
+        addedAssets,
+        removedAssets,
+      };
+    },
+
+    async projectContextLocate(ctx, input) {
+      const projectId = input.projectId.trim();
+      const q = input.query.trim();
+      const qLower = q.toLowerCase();
+      const limit = Math.max(1, Math.min(40, input.limit ?? 12));
+      const enabledSources = new Set<ProjectContextLocateSource>(
+        input.sources && input.sources.length > 0
+          ? input.sources
+          : input.includeHistory
+            ? ['wiki', 'wiki_history', 'asset', 'context_timeline']
+            : ['wiki', 'asset', 'context_timeline'],
+      );
+      if (input.includeHistory) enabledSources.add('wiki_history');
+      const filterTags = new Set((input.tags ?? []).map((t) => t.toLowerCase()));
+      const hitsByCoord = new Map<string, ProjectContextLocateHit>();
+      let totalSourcesChecked = 0;
+
+      const addHit = (hit: ProjectContextLocateHit) => {
+        if (filterTags.size > 0 && !hit.tags.some((t) => filterTags.has(t.toLowerCase()))) return;
+        const prev = hitsByCoord.get(hit.coordinate);
+        if (!prev || hit.score > prev.score) hitsByCoord.set(hit.coordinate, hit);
+      };
+
+      const makeExcerpt = (text: string): string => {
+        const clean = text.replace(/\r\n/g, '\n');
+        if (!qLower) return clean.slice(0, 200);
+        const idx = clean.toLowerCase().indexOf(qLower);
+        if (idx < 0) return clean.slice(0, 200);
+        const start = Math.max(0, idx - 60);
+        return (start > 0 ? '…' : '') + clean.slice(start, start + 220) + (start + 220 < clean.length ? '…' : '');
+      };
+
+      // 1. Wiki pages (either Time-Travel asOfSnapshotId or Live latest with FTS + 1-hop [[link]] expansion)
+      if (enabledSources.has('wiki')) {
+        totalSourcesChecked += 1;
+        if (input.asOfSnapshotId) {
+          const snap = await service.contextSnapshotGet(ctx, { snapshotId: input.asOfSnapshotId });
+          for (const [pagePath, ver] of Object.entries(snap.wikiManifest)) {
+            const rev = repository.getWikiRevision(ctx.workspaceId, projectId, pagePath, ver);
+            if (!rev) continue;
+            const hay = `${rev.path} ${rev.title} ${rev.summary} ${rev.tags.join(' ')} ${rev.content}`.toLowerCase();
+            if (qLower && !hay.includes(qLower)) continue;
+            let score = 4;
+            if (rev.path.toLowerCase().includes(qLower) || rev.title.toLowerCase().includes(qLower)) score += 4;
+            addHit({
+              source: 'wiki',
+              coordinate: `wiki://${rev.path}@v${rev.version}`,
+              title: rev.title,
+              path: rev.path,
+              version: rev.version,
+              snippet: makeExcerpt(rev.content),
+              score,
+              tags: rev.tags,
+              ...(rev.sourceRunId ? { sourceRunId: rev.sourceRunId } : {}),
+              ...(rev.sourceNodeId ? { sourceNodeId: rev.sourceNodeId } : {}),
+              updatedAtMs: rev.createdAtMs,
+            });
+          }
+        } else {
+          const allPages = repository.listWikiPages(ctx.workspaceId, projectId);
+          const pageByLowerPath = new Map(allPages.map((p) => [p.path.toLowerCase(), p]));
+          const matchedPages: Array<{ page: WikiPageRecord; score: number; snippet: string }> = [];
+
+          if (q) {
+            const ftsHits = repository.searchWikiPages(ctx.workspaceId, projectId, q, limit * 2);
+            const seenIds = new Set<string>();
+            for (const fh of ftsHits) {
+              const p = pageByLowerPath.get(fh.path.toLowerCase());
+              if (!p) continue;
+              seenIds.add(p.id);
+              let score = 4.5 + Math.max(0, 2 - Math.abs(fh.rank) * 0.1);
+              if (p.path.toLowerCase().includes(qLower)) score += 3.5;
+              if (p.title.toLowerCase().includes(qLower)) score += 3.0;
+              if (p.tags.some((t) => t.toLowerCase().includes(qLower))) score += 2.5;
+              matchedPages.push({ page: p, score, snippet: fh.snippet || makeExcerpt(p.content) });
+            }
+            for (const p of allPages) {
+              if (seenIds.has(p.id)) continue;
+              if (p.tags.some((t) => t.toLowerCase().includes(qLower)) || p.path.toLowerCase().includes(qLower)) {
+                matchedPages.push({ page: p, score: 5.5, snippet: makeExcerpt(p.content) });
+              }
+            }
+          } else {
+            for (const p of allPages.slice(0, limit)) {
+              matchedPages.push({ page: p, score: 3, snippet: p.summary || p.content.slice(0, 180) });
+            }
+          }
+
+          matchedPages.sort((a, b) => b.score - a.score);
+          for (const m of matchedPages) {
+            addHit({
+              source: 'wiki',
+              coordinate: `wiki://${m.page.path}@v${m.page.version}`,
+              title: m.page.title,
+              path: m.page.path,
+              version: m.page.version,
+              snippet: m.snippet,
+              score: m.score,
+              tags: m.page.tags,
+              updatedAtMs: m.page.updatedAtMs,
+            });
+          }
+
+          // 1-hop [[wikilink]] neighbor expansion for top 3 hits
+          if (input.expandLinks !== false) {
+            for (const top of matchedPages.slice(0, 3)) {
+              for (const link of top.page.links) {
+                const targetPath = resolveWikiLinkToPath(link).toLowerCase();
+                const neighbor = pageByLowerPath.get(targetPath);
+                if (!neighbor) continue;
+                addHit({
+                  source: 'wiki',
+                  coordinate: `wiki://${neighbor.path}@v${neighbor.version}`,
+                  title: neighbor.title,
+                  path: neighbor.path,
+                  version: neighbor.version,
+                  snippet: neighbor.summary || neighbor.content.slice(0, 180),
+                  score: Math.max(1.5, top.score - 2.2),
+                  tags: neighbor.tags,
+                  viaLinkFrom: top.page.path,
+                  updatedAtMs: neighbor.updatedAtMs,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Historical Wiki Revisions (optional deep Time-Travel search across superseded versions)
+      if (enabledSources.has('wiki_history') && q) {
+        totalSourcesChecked += 1;
+        const revMatches = repository.searchWikiRevisions(ctx.workspaceId, projectId, q, limit);
+        for (const rev of revMatches) {
+          const coord = `wiki://${rev.path}@v${rev.version}`;
+          if (hitsByCoord.has(coord)) continue;
+          addHit({
+            source: 'wiki_history',
+            coordinate: coord,
+            title: `${rev.title} (历史 v${rev.version})`,
+            path: rev.path,
+            version: rev.version,
+            snippet: makeExcerpt(rev.content),
+            score: 2.4,
+            tags: rev.tags,
+            ...(rev.sourceRunId ? { sourceRunId: rev.sourceRunId } : {}),
+            ...(rev.sourceNodeId ? { sourceNodeId: rev.sourceNodeId } : {}),
+            updatedAtMs: rev.createdAtMs,
+          });
+        }
+      }
+
+      // 3. Raw Project Assets (asset:// URIs with sourceRunId/sourceNodeId lineage)
+      if (enabledSources.has('asset')) {
+        totalSourcesChecked += 1;
+        const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 100 });
+        for (const a of assets) {
+          const textBody = a.inlineText ?? '';
+          const hay = `${a.name} ${a.uri} ${a.tags.join(' ')} ${a.sourceRunId ?? ''} ${a.sourceNodeId ?? ''} ${textBody.slice(0, 2000)}`.toLowerCase();
+          if (qLower && !hay.includes(qLower)) continue;
+          let score = 3.2;
+          if (qLower && a.name.toLowerCase().includes(qLower)) score += 3.0;
+          addHit({
+            source: 'asset',
+            coordinate: a.uri,
+            title: `raw/${a.name}`,
+            path: `raw/${a.name}`,
+            snippet: textBody ? makeExcerpt(textBody) : `${a.kind} · ${a.mimeType} (${a.sizeBytes} bytes)`,
+            score,
+            tags: a.tags,
+            ...(a.sourceRunId ? { sourceRunId: a.sourceRunId } : {}),
+            ...(a.sourceNodeId ? { sourceNodeId: a.sourceNodeId } : {}),
+            updatedAtMs: a.updatedAtMs,
+          });
+        }
+      }
+
+      // 4. Project Context Timeline (WorkLedgers, Handovers, Rework Lessons, Notes)
+      if (enabledSources.has('context_timeline')) {
+        totalSourcesChecked += 1;
+        const entries = q
+          ? repository.searchProjectContextEntries(ctx.workspaceId, projectId, q, limit)
+          : repository.listProjectContextEntries(ctx.workspaceId, projectId, limit);
+        for (const c of entries) {
+          addHit({
+            source: 'context_timeline',
+            coordinate: `ctx://${c.id}`,
+            title: `[${c.kind}] ${c.title}`,
+            snippet: makeExcerpt(c.summary),
+            score: 3.0,
+            tags: [c.kind],
+            ...(c.sourceRunId ? { sourceRunId: c.sourceRunId } : {}),
+            ...(c.sourceNodeId ? { sourceNodeId: c.sourceNodeId } : {}),
+            updatedAtMs: c.updatedAtMs,
+          });
+        }
+      }
+
+      const hits = [...hitsByCoord.values()]
+        .sort((a, b) => (b.score !== a.score ? b.score - a.score : b.updatedAtMs - a.updatedAtMs))
+        .slice(0, limit);
+
+      return {
+        projectId,
+        query: q,
+        ...(input.asOfSnapshotId ? { asOfSnapshotId: input.asOfSnapshotId } : {}),
+        hits,
+        totalSourcesChecked,
+      };
+    },
+
+    async resolveNodeContextBlock(ctx, input) {
+      const projectId = input.projectId.trim();
+      const maxChars = Math.max(1200, (input.maxContextTokens ?? 6000) * 4);
+      const snap = input.contextSnapshotId
+        ? repository.getContextSnapshot(ctx.workspaceId, input.contextSnapshotId)
+        : undefined;
+      const wantedPaths = [...new Set([...input.pinnedWikiPaths, ...input.readWikiPaths].map((p) => normalizeWikiPath(p)))];
+      const blocks: string[] = [];
+
+      for (const wp of wantedPaths) {
+        const pinnedVer = snap?.wikiManifest[wp];
+        const page =
+          pinnedVer !== undefined
+            ? await service.wikiRead(ctx, { projectId, path: wp, version: pinnedVer }).catch(() => null)
+            : await service.wikiRead(ctx, { projectId, path: wp }).catch(() => null);
+        if (!page) continue;
+        blocks.push(`### ${page.path}@v${page.version} (${page.title})\n${page.content.trim()}`);
+      }
+
+      if (input.injectReworkLessons) {
+        const recent = repository.listProjectContextEntries(ctx.workspaceId, projectId, 12);
+        const lessons = recent.filter((e) => /rework|打回|返工|lesson|教训/i.test(`${e.title} ${e.summary}`)).slice(0, 3);
+        if (lessons.length > 0) {
+          blocks.push(
+            ['### Prior Rework Lessons', ...lessons.map((l) => `- ${l.title}: ${l.summary.slice(0, 260)}`)].join('\n'),
+          );
+        }
+      }
+
+      if (blocks.length === 0) return '';
+      const header = snap
+        ? `[Targeted Project Context · Pinned Snapshot ${snap.id} (${snap.label})]`
+        : '[Targeted Project Context · Live Latest]';
+      let combined = `${header}\n${blocks.join('\n\n')}`;
+      if (combined.length > maxChars) {
+        combined = `${combined.slice(0, maxChars)}\n…(context trimmed to token budget; use project_context_locate/wiki_read for full details)`;
+      }
+      return combined;
+    },
+
+    async listWikiRevisionsForRun(ctx, input) {
+      return repository.listWikiRevisionsByRun(ctx.workspaceId, input.projectId.trim(), input.runId);
     },
 
     // --- B2-03: Scheduler & HMAC Webhook Guard (KM-06 / KM-07) ---
@@ -2494,7 +3066,13 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
   });
 
   registry.register('knowledge-memory', 'wikiRead', (ctx, raw) => {
-    const input = z.object({ projectId: z.string().min(1), path: z.string().min(1) }).parse(raw);
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        version: z.number().int().positive().optional(),
+      })
+      .parse(raw);
     return service.wikiRead(ctx, input);
   });
 
@@ -2510,6 +3088,7 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
         teammateSlug: z.string().optional(),
         allowedWritePaths: z.array(z.string()).optional(),
         sourceRunId: z.string().optional(),
+        sourceNodeId: z.string().optional(),
         logSummary: z.string().optional(),
       })
       .parse(raw);
@@ -2561,6 +3140,110 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
   registry.register('knowledge-memory', 'wikiExportToDir', (ctx, raw) => {
     const input = z.object({ projectId: z.string().min(1), targetDir: z.string().min(1) }).parse(raw);
     return service.wikiExportToDir(ctx, input);
+  });
+
+  // B2.6-C: Immutable Wiki Revisions, Context Snapshots & Unified L0/L1/L2 Locator endpoints
+  registry.register('knowledge-memory', 'wikiHistory', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().optional(),
+        limit: z.number().int().positive().max(100).optional(),
+      })
+      .parse(raw);
+    return service.wikiHistory(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiReadVersion', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        version: z.number().int().positive(),
+      })
+      .parse(raw);
+    return service.wikiReadVersion(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiDiff', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        fromVersion: z.number().int().positive(),
+        toVersion: z.number().int().positive(),
+      })
+      .parse(raw);
+    return service.wikiDiff(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiRevert', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        targetVersion: z.number().int().positive(),
+        teammateSlug: z.string().optional(),
+        allowedWritePaths: z.array(z.string()).optional(),
+        reason: z.string().optional(),
+      })
+      .parse(raw);
+    return service.wikiRevert(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextSnapshotCreate', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        label: z.string().min(1),
+        sourceRunId: z.string().optional(),
+        gitHeadSha: z.string().optional(),
+        notes: z.string().optional(),
+      })
+      .parse(raw);
+    return service.contextSnapshotCreate(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextSnapshotList', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        limit: z.number().int().positive().max(100).optional(),
+      })
+      .parse(raw);
+    return service.contextSnapshotList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextSnapshotGet', (ctx, raw) => {
+    const input = z.object({ snapshotId: z.string().min(1) }).parse(raw);
+    return service.contextSnapshotGet(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextSnapshotDiff', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        fromSnapshotId: z.string().min(1),
+        toSnapshotId: z.string().min(1),
+      })
+      .parse(raw);
+    return service.contextSnapshotDiff(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'projectContextLocate', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        query: z.string(),
+        sources: z.array(ProjectContextLocateSourceSchema).optional(),
+        asOfSnapshotId: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+        includeHistory: z.boolean().optional(),
+        expandLinks: z.boolean().optional(),
+        limit: z.number().int().positive().max(40).optional(),
+      })
+      .parse(raw);
+    return service.projectContextLocate(ctx, input);
   });
 
   // B2-03: Scheduler & Triggers

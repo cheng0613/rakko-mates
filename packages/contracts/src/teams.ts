@@ -55,6 +55,7 @@ export const TeammateRecordSchema = z.object({
   worktreeMode: TeammateWorktreeModeSchema,
   boundSkills: z.array(z.string()).default([]),
   allowedMcpTools: z.union([z.literal('*'), z.array(z.string())]).default('*'),
+  boundPlugins: z.array(z.string()).default([]),
   cuaEnabled: z.boolean().default(false),
   readProjectMemory: z.boolean().default(true),
   writeProjectMemory: z.boolean().default(false),

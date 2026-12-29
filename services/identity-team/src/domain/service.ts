@@ -88,6 +88,7 @@ export interface IdentityTeamService {
       worktreeMode?: TeammateWorktreeMode | undefined;
       boundSkills?: string[] | undefined;
       allowedMcpTools?: string[] | '*' | undefined;
+      boundPlugins?: string[] | undefined;
       cuaEnabled?: boolean | undefined;
       readProjectMemory?: boolean | undefined;
       writeProjectMemory?: boolean | undefined;
@@ -386,6 +387,7 @@ export function createIdentityTeamService(deps: IdentityTeamServiceDeps): Identi
         worktreeMode: input.worktreeMode ?? (kind === 'human' ? 'shared_root' : 'isolated_worktree'),
         boundSkills: input.boundSkills ?? [],
         allowedMcpTools: input.allowedMcpTools ?? '*',
+        boundPlugins: input.boundPlugins ?? [],
         cuaEnabled: Boolean(input.cuaEnabled),
         readProjectMemory: input.readProjectMemory ?? true,
         writeProjectMemory: input.writeProjectMemory ?? false,
@@ -452,6 +454,7 @@ export function createIdentityTeamService(deps: IdentityTeamServiceDeps): Identi
             t.roleCategory,
             t.personaPrompt,
             ...t.boundSkills,
+            ...(t.boundPlugins ?? []),
             t.humanProfile?.title ?? '',
             t.humanProfile?.email ?? '',
           ]

@@ -97,8 +97,8 @@ export function buildWikiPromptBlock(
 
   const indexPage = pages.find((p) => p.path === 'wiki/index.md');
   const headerLines = [
-    `[Project LLM Wiki (${pages.length} pages, ${assetCount} raw/ assets)]`,
-    'Shared living knowledge base across all project agents. Tools: wiki_read(path), wiki_write(path, content, title?), wiki_search(query), wiki_lint(). Use [[page]] links and asset:// URIs to reference raw/ files.',
+    `[Project LLM Wiki L0 Route Map (${pages.length} pages, ${assetCount} raw/ assets)]`,
+    'Tools: project_context_locate(query, asOfSnapshotId?, includeHistory?) for unified cross-source search; wiki_read(path, version?), wiki_write(path, content, title?), wiki_history(path), wiki_diff(path, fromVersion, toVersion), wiki_lint(). Use [[page]] links and asset:// URIs.',
   ];
 
   const pageLines: string[] = [];
@@ -107,18 +107,19 @@ export function buildWikiPromptBlock(
       .split(/\r?\n/)
       .map((l) => l.trimEnd())
       .filter((l, idx, arr) => l.length > 0 || (idx > 0 && arr[idx - 1] !== ''))
-      .slice(0, 18)
+      .slice(0, 16)
       .join('\n');
-    pageLines.push('### wiki/index.md', compactIndex);
+    pageLines.push(`### wiki/index.md (v${indexPage.version})`, compactIndex);
   }
 
   const otherPages = pages.filter((p) => p.path !== 'wiki/index.md');
   if (otherPages.length > 0) {
-    pageLines.push('### Pages');
+    pageLines.push('### Pages (path · version · tags · summary)');
     for (const p of otherPages.slice(0, 30)) {
-      const desc = p.summary ? ` — ${p.summary.slice(0, 80)}` : '';
+      const desc = p.summary ? ` — ${p.summary.slice(0, 72)}` : '';
+      const tagStr = p.tags.length > 0 ? ` [${p.tags.slice(0, 3).map((t) => `#${t}`).join(' ')}]` : '';
       const by = p.updatedByTeammate ? ` [@${p.updatedByTeammate}]` : '';
-      pageLines.push(`- ${p.path} (${p.title})${desc}${by}`);
+      pageLines.push(`- ${p.path}@v${p.version} (${p.title})${tagStr}${desc}${by}`);
     }
   }
 

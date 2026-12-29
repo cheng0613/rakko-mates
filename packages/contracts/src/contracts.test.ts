@@ -23,9 +23,9 @@ import {
 } from './index.js';
 
 describe('@rakko/contracts', () => {
-  it('generates valid monotonic prefixed ULIDs for all 41 entities', () => {
+  it('generates valid monotonic prefixed ULIDs for all 43 entities', () => {
     const prefixes = Object.values(ID_PREFIXES);
-    expect(prefixes).toHaveLength(41);
+    expect(prefixes).toHaveLength(43);
 
     const fixedTime = 1_760_000_000_000;
     const id1 = createPrefixedId(ID_PREFIXES.session, fixedTime);
@@ -171,5 +171,19 @@ describe('@rakko/contracts', () => {
       updatedAtMs: 1,
     });
     expect(wiki.links).toEqual(['architecture']);
+
+    // B2.6: sub_workflow node + contextPolicy
+    const subDsl = WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug: 'parent-release' },
+      contextPolicy: {
+        pinnedWikiPaths: ['wiki/architecture.md'],
+        snapshotMode: 'pin_on_run_start',
+      },
+      nodes: [{ id: 'qa_sub', type: 'sub_workflow', config: { workflowSlug: 'qa-smoke' } }],
+    });
+    expect(subDsl.nodes[0]?.type).toBe('sub_workflow');
+    expect(subDsl.contextPolicy?.snapshotMode).toBe('pin_on_run_start');
   });
 });

@@ -1458,6 +1458,40 @@ export function App() {
   }) => {
     if (!clientRef.current || wsState !== 'connected') return;
 
+    // B2.6-C: Light @sop-slug trigger right inside the main chat composer (LoopForge parity)
+    const sopMatch = opts.prompt.trim().match(/^@([a-z0-9][a-z0-9-]{1,62})(?:\s+([\s\S]*))?$/);
+    if (sopMatch) {
+      const candidateSlug = sopMatch[1]!;
+      const requirementRest = (sopMatch[2] ?? '').trim();
+      const availWfs = await clientRef.current
+        .rpc<Array<{ id: string; slug: string; name: string }>>('workflow-orchestrator.listWorkflows', {
+          ...(activeProject?.id ? { projectId: activeProject.id, includeGlobal: true } : {}),
+        })
+        .catch(() => []);
+      const matchedWf = availWfs.find((w) => w.slug === candidateSlug);
+      if (matchedWf) {
+        try {
+          const started = await clientRef.current.rpc<{ run: { id: string; status: string } }>(
+            'workflow-orchestrator.startRun',
+            {
+              slugOrId: matchedWf.slug,
+              inputs: { requirement: requirementRest || matchedWf.name },
+              workingDir: opts.workingDir || activeProject?.rootPath || '.',
+              ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+              async: true,
+            },
+          );
+          showToast(`已通过 @${matchedWf.slug} 启动 SOP 运行 ${started.run.id.slice(-8)}（可切至流程画布追踪）`);
+          setMainView('workflows');
+          setWorkflowWorkbenchTab('runs');
+          return;
+        } catch (err) {
+          showToast(`启动 @${matchedWf.slug} 失败：${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
+    }
+
     let targetSessionId = activeSession?.id ?? '';
     let effectiveDir = opts.workingDir || '.';
     let createdWorktreeId: string | undefined;

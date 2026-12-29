@@ -847,4 +847,144 @@ process.stdin.on('data', (chunk) => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('B2.6-C: maintains immutable wiki revisions, diffs, reverts, context snapshots, and unified L0/L1/L2 locator', async () => {
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const svc = createKnowledgeMemoryService({ repository: repo });
+    const ctx = makeCtx();
+    const projectId = 'prj_ctx_eng';
+
+    try {
+      // 1. Write v1 & v2 of architecture + linked payments doc + raw asset + rework lesson
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/architecture.md',
+        title: '系统架构',
+        content: '# Arch\nUses SQLite WAL.\nSee [[payments]].',
+        tags: ['arch', 'core'],
+        sourceRunId: 'wfr_run_1',
+        sourceNodeId: 'plan',
+        logSummary: 'Initial architecture v1',
+      });
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/payments.md',
+        title: '支付模块',
+        content: '# Payments\nLedger stores integer micro-USD.',
+        tags: ['billing'],
+      });
+
+      // Capture Milestone Snapshot #1 (pins architecture@v1)
+      const snap1 = await svc.contextSnapshotCreate(ctx, {
+        projectId,
+        label: 'release-v1.0',
+        sourceRunId: 'wfr_run_1',
+      });
+      expect(snap1.wikiManifest['wiki/architecture.md']).toBe(1);
+
+      // Update architecture to v2
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/architecture.md',
+        title: '系统架构',
+        content: '# Arch\nUses PostgreSQL Schema-per-Service.\nSee [[payments]].',
+        tags: ['arch', 'cloud'],
+        sourceRunId: 'wfr_run_2',
+        sourceNodeId: 'upgrade',
+        logSummary: 'Upgrade to PG',
+      });
+      await svc.assetPut(ctx, {
+        projectId,
+        name: 'migration-plan.md',
+        kind: 'document',
+        textContent: 'PostgreSQL migration checklist with zero downtime.',
+        sourceRunId: 'wfr_run_2',
+      });
+      await svc.contextArchive(ctx, {
+        projectId,
+        kind: 'note',
+        title: '打回教训：SQLite 锁超时',
+        summary: '上次 PostgreSQL 迁移测试被打回，需注意长事务持锁。',
+        sourceRunId: 'wfr_run_2',
+      });
+
+      const snap2 = await svc.contextSnapshotCreate(ctx, {
+        projectId,
+        label: 'release-v2.0',
+        sourceRunId: 'wfr_run_2',
+      });
+
+      // 2. Revision history & deterministic Diff v1 -> v2
+      const history = await svc.wikiHistory(ctx, { projectId, path: 'wiki/architecture.md' });
+      expect(history.map((h) => h.version)).toEqual([2, 1]);
+      expect(history[0]?.sourceRunId).toBe('wfr_run_2');
+
+      const diff = await svc.wikiDiff(ctx, { projectId, path: 'wiki/architecture.md', fromVersion: 1, toVersion: 2 });
+      expect(diff.addedLines).toBe(1);
+      expect(diff.removedLines).toBe(1);
+      expect(diff.unifiedText).toContain('-Uses SQLite WAL.');
+      expect(diff.unifiedText).toContain('+Uses PostgreSQL Schema-per-Service.');
+
+      // 3. Snapshot diff detects wiki modification + added raw asset
+      const snapDiff = await svc.contextSnapshotDiff(ctx, {
+        projectId,
+        fromSnapshotId: snap1.id,
+        toSnapshotId: snap2.id,
+      });
+      expect(snapDiff.wikiChanges).toContainEqual({
+        path: 'wiki/architecture.md',
+        change: 'modified',
+        fromVersion: 1,
+        toVersion: 2,
+      });
+      expect(snapDiff.addedAssets).toHaveLength(1);
+
+      // 4. Unified cross-source locator: finds live wiki + 1-hop [[payments]] + asset + context timeline + history!
+      const liveLocate = await svc.projectContextLocate(ctx, {
+        projectId,
+        query: 'PostgreSQL',
+        includeHistory: true,
+        expandLinks: true,
+      });
+      expect(liveLocate.hits.some((h) => h.coordinate === 'wiki://wiki/architecture.md@v2')).toBe(true);
+      expect(liveLocate.hits.some((h) => h.viaLinkFrom === 'wiki/architecture.md' && h.path === 'wiki/payments.md')).toBe(true);
+      expect(liveLocate.hits.some((h) => h.source === 'asset' && h.path === 'raw/migration-plan.md')).toBe(true);
+      expect(liveLocate.hits.some((h) => h.source === 'context_timeline')).toBe(true);
+
+      // Historical keyword only in v1 is still discoverable via includeHistory or Time-Travel asOfSnapshotId!
+      const histLocate = await svc.projectContextLocate(ctx, {
+        projectId,
+        query: 'SQLite WAL',
+        includeHistory: true,
+      });
+      expect(histLocate.hits.some((h) => h.source === 'wiki_history' && h.coordinate === 'wiki://wiki/architecture.md@v1')).toBe(true);
+
+      const timeTravel = await svc.projectContextLocate(ctx, {
+        projectId,
+        query: 'SQLite WAL',
+        asOfSnapshotId: snap1.id,
+      });
+      expect(timeTravel.hits.some((h) => h.coordinate === 'wiki://wiki/architecture.md@v1')).toBe(true);
+
+      // 5. resolveNodeContextBlock honors pinned snapshot v1 AND injects rework lessons!
+      const pinnedBlock = await svc.resolveNodeContextBlock(ctx, {
+        projectId,
+        pinnedWikiPaths: ['wiki/architecture.md'],
+        readWikiPaths: [],
+        contextSnapshotId: snap1.id,
+        injectReworkLessons: true,
+      });
+      expect(pinnedBlock).toContain('wiki/architecture.md@v1');
+      expect(pinnedBlock).toContain('Uses SQLite WAL.');
+      expect(pinnedBlock).toContain('打回教训');
+
+      // 6. Safe revert to v1 creates immutable v3 without destroying v2
+      const reverted = await svc.wikiRevert(ctx, { projectId, path: 'wiki/architecture.md', targetVersion: 1 });
+      expect(reverted.page.version).toBe(3);
+      expect(reverted.page.content).toContain('Uses SQLite WAL.');
+      expect((await svc.wikiHistory(ctx, { projectId, path: 'wiki/architecture.md' })).map((h) => h.version)).toEqual([3, 2, 1]);
+    } finally {
+      repo.close();
+    }
+  });
 });
