@@ -1,4 +1,4 @@
-import type { PermissionMode, RuntimeKind } from '@rakko/contracts';
+import type { PermissionMode, ReasoningEffort, RuntimeKind } from '@rakko/contracts';
 
 export interface AdapterCapabilities {
   supportsSteer: boolean;
@@ -29,6 +29,7 @@ export interface StartAdapterSessionInput {
   sessionId: string;
   workingDir: string;
   modelRef: { providerId: string; modelId: string };
+  reasoningEffort?: ReasoningEffort;
   permissionMode: PermissionMode;
   systemAppendix?: string;
   mcpEndpoints?: McpEndpointSpec[];

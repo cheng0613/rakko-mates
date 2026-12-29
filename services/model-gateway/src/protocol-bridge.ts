@@ -1,3 +1,5 @@
+import type { ReasoningEffort } from '@rakko/contracts';
+
 export type ModelProtocol = 'openai-chat' | 'anthropic-messages' | 'gemini-native';
 
 export interface CanonicalToolCall {
@@ -28,6 +30,7 @@ export interface CanonicalLlmRequest {
   messages: CanonicalMessage[];
   maxTokens?: number;
   temperature?: number;
+  reasoningEffort?: ReasoningEffort;
   stream?: boolean;
 }
 
@@ -69,11 +72,13 @@ export function encodeUpstreamRequest(protocol: ModelProtocol, req: CanonicalLlm
         messages.push(entry);
       }
     }
+    const mappedEffort = req.reasoningEffort === 'xhigh' ? 'high' : req.reasoningEffort;
     return {
       model: req.model,
       messages,
       ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
       ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+      ...(mappedEffort ? { reasoning_effort: mappedEffort } : {}),
       ...(req.stream ? { stream: true, stream_options: { include_usage: true } } : {}),
     };
   }

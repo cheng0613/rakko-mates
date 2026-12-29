@@ -5,6 +5,7 @@ import {
   ID_PREFIXES,
   createPrefixedId,
   type PermissionMode,
+  type ReasoningEffort,
   type RuntimeKind,
 } from '@rakko/contracts';
 
@@ -20,6 +21,7 @@ export interface SessionRecord {
   harnessVersion?: string;
   nativeSessionId?: string;
   modelGroup: string;
+  reasoningEffort?: ReasoningEffort;
   nodeId: string;
   workingDir: string;
   worktreeId?: string;
@@ -173,6 +175,11 @@ export class SessionRuntimeRepository {
     } catch {
       // Column already exists
     }
+    try {
+      this.db.exec('ALTER TABLE sr_sessions ADD COLUMN reasoning_effort TEXT');
+    } catch {
+      // Column already exists
+    }
   }
 
   insertSession(input: Omit<SessionRecord, 'id' | 'lastSeq' | 'createdAtMs' | 'updatedAtMs'>): SessionRecord {
@@ -188,8 +195,8 @@ export class SessionRuntimeRepository {
       .prepare(
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
-           model_group, node_id, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+           model_group, reasoning_effort, node_id, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -201,6 +208,7 @@ export class SessionRuntimeRepository {
         rec.harnessVersion ?? null,
         rec.nativeSessionId ?? null,
         rec.modelGroup,
+        rec.reasoningEffort ?? null,
         rec.nodeId,
         rec.workingDir,
         rec.worktreeId ?? null,
@@ -238,7 +246,15 @@ export class SessionRuntimeRepository {
     patch: Partial<
       Pick<
         SessionRecord,
-        'title' | 'status' | 'harness' | 'nativeSessionId' | 'modelGroup' | 'workingDir' | 'worktreeId' | 'permissionMode'
+        | 'title'
+        | 'status'
+        | 'harness'
+        | 'nativeSessionId'
+        | 'modelGroup'
+        | 'reasoningEffort'
+        | 'workingDir'
+        | 'worktreeId'
+        | 'permissionMode'
       >
     >,
   ): SessionRecord | undefined {
@@ -247,7 +263,7 @@ export class SessionRuntimeRepository {
     this.db
       .prepare(
         `UPDATE sr_sessions
-         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, working_dir = ?, worktree_id = ?, permission_mode = ?, updated_at_ms = ?
+         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, working_dir = ?, worktree_id = ?, permission_mode = ?, updated_at_ms = ?
          WHERE id = ?`,
       )
       .run(
@@ -256,6 +272,7 @@ export class SessionRuntimeRepository {
         patch.harness ?? cur.harness,
         patch.nativeSessionId !== undefined ? patch.nativeSessionId || null : (cur.nativeSessionId ?? null),
         patch.modelGroup ?? cur.modelGroup,
+        patch.reasoningEffort !== undefined ? patch.reasoningEffort || null : (cur.reasoningEffort ?? null),
         patch.workingDir ?? cur.workingDir,
         patch.worktreeId !== undefined ? patch.worktreeId || null : (cur.worktreeId ?? null),
         patch.permissionMode ?? cur.permissionMode,
@@ -451,6 +468,7 @@ export class SessionRuntimeRepository {
       ...(row.harness_version ? { harnessVersion: String(row.harness_version) } : {}),
       ...(row.native_session_id ? { nativeSessionId: String(row.native_session_id) } : {}),
       modelGroup: String(row.model_group),
+      ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort as ReasoningEffort } : {}),
       nodeId: String(row.node_id),
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),

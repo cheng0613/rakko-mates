@@ -3,6 +3,7 @@ import {
   RakkoError,
   createPrefixedId,
   type PermissionMode,
+  type ReasoningEffort,
   type RequestContext,
   type RuntimeKind,
 } from '@rakko/contracts';
@@ -59,6 +60,7 @@ export interface CreateSessionInput {
   title: string;
   harness?: RuntimeKind;
   modelGroup?: string;
+  reasoningEffort?: ReasoningEffort;
   nodeId?: string;
   workingDir: string;
   worktreeId?: string;
@@ -69,6 +71,7 @@ export interface UpdateSessionInput {
   sessionId: string;
   title?: string;
   modelGroup?: string;
+  reasoningEffort?: ReasoningEffort;
   permissionMode?: PermissionMode;
   workingDir?: string;
   worktreeId?: string;
@@ -174,7 +177,17 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     summarizeHandoverLayer2,
   } = deps;
 
-  const activeHandles = new Map<string, { handle: AdapterSessionHandle; lastUsedAtMs: number; modelGroup: string; permissionMode: PermissionMode; workingDir: string }>();
+  const activeHandles = new Map<
+    string,
+    {
+      handle: AdapterSessionHandle;
+      lastUsedAtMs: number;
+      modelGroup: string;
+      reasoningEffort?: ReasoningEffort;
+      permissionMode: PermissionMode;
+      workingDir: string;
+    }
+  >();
   const activeRuns = new Map<
     string,
     {
@@ -258,6 +271,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       existing &&
       existing.handle.harness === session.harness &&
       existing.modelGroup === session.modelGroup &&
+      existing.reasoningEffort === session.reasoningEffort &&
       existing.permissionMode === session.permissionMode &&
       existing.workingDir === session.workingDir
     ) {
@@ -277,6 +291,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       sessionId: session.id,
       workingDir: session.workingDir,
       modelRef: { providerId: 'rakko-proxy', modelId: session.modelGroup },
+      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
       permissionMode: session.permissionMode,
       ...(session.nativeSessionId ? { resumeNativeSessionId: session.nativeSessionId } : {}),
       ...(effectiveProxy ? { proxyAuth: effectiveProxy } : {}),
@@ -287,6 +302,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       handle,
       lastUsedAtMs: Date.now(),
       modelGroup: session.modelGroup,
+      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
       permissionMode: session.permissionMode,
       workingDir: session.workingDir,
     });
@@ -342,6 +358,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         title: input.title,
         harness,
         modelGroup: input.modelGroup ?? 'standard',
+        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
         nodeId: input.nodeId ?? 'local',
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
@@ -370,6 +387,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       }
       const needsHandleReset =
         (input.modelGroup && input.modelGroup !== existing.modelGroup) ||
+        (input.reasoningEffort && input.reasoningEffort !== existing.reasoningEffort) ||
         (input.permissionMode && input.permissionMode !== existing.permissionMode) ||
         (input.workingDir && input.workingDir !== existing.workingDir);
       if (needsHandleReset && activeRuns.has(input.sessionId)) {
@@ -380,6 +398,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       const updated = repository.updateSession(input.sessionId, {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.modelGroup !== undefined ? { modelGroup: input.modelGroup } : {}),
+        ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
         ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
         ...(input.workingDir !== undefined ? { workingDir: input.workingDir } : {}),
         ...(input.worktreeId !== undefined ? { worktreeId: input.worktreeId } : {}),

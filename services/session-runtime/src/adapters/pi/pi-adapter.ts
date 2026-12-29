@@ -28,6 +28,7 @@ export function buildPiBridgeExtensionSource(modelId: string): string {
 export default function (pi: ExtensionAPI) {
   const proxyUrl = process.env.RAKKO_PROXY_URL;
   const sessionToken = process.env.RAKKO_SESSION_TOKEN ?? "";
+  const reasoningEffort = process.env.RAKKO_REASONING_EFFORT ?? "";
   const policyUrl = process.env.RAKKO_POLICY_URL;
   const forgeUrl = process.env.RAKKO_FORGE_URL;
 
@@ -35,7 +36,10 @@ export default function (pi: ExtensionAPI) {
     pi.registerProvider("rakko-proxy", {
       baseUrl: proxyUrl,
       apiKey: "rakko-ephemeral-session-token",
-      headers: { "x-rakko-session-token": sessionToken },
+      headers: {
+        "x-rakko-session-token": sessionToken,
+        ...(reasoningEffort ? { "x-rakko-reasoning-effort": reasoningEffort } : {}),
+      },
       api: "openai-completions",
       models: [
         {
@@ -208,6 +212,9 @@ export class PiAdapter implements AgentAdapter {
     }
     if (input.forgeEndpointUrl) {
       childEnv.RAKKO_FORGE_URL = input.forgeEndpointUrl;
+    }
+    if (input.reasoningEffort) {
+      childEnv.RAKKO_REASONING_EFFORT = input.reasoningEffort;
     }
     childEnv.RAKKO_PERMISSION_MODE = input.permissionMode;
 
