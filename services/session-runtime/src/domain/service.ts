@@ -5,9 +5,14 @@ import {
   RakkoError,
   createPrefixedId,
   type PermissionMode,
+  type QueuedTurnAttachment,
+  type QueuedTurnRecord,
   type ReasoningEffort,
   type RequestContext,
   type RuntimeKind,
+  type SessionCheckpointRecord,
+  type SessionSearchHit,
+  type SessionWorkLedger,
   type TurnImageAttachment,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -32,11 +37,17 @@ import {
 import { buildHandoverSnapshot, type HandoverLayer2Summary } from '../handover.js';
 import { ToolLoopGuard, evaluateToolPermission } from '../policy/guards.js';
 import type { PiRuntimeVersionManager } from '../runtimes/runtime-manager.js';
+import {
+  buildAutoCompactInstructions,
+  buildRewindContextPreface,
+  buildWorkLedger,
+  renderWorkLedgerAppendix,
+} from '../work-ledger.js';
 
 const MAX_PROJECT_RULES_BYTES = 16 * 1024;
 const DATA_IMAGE_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
 
-function loadProjectSystemAppendix(session: SessionRecord): string | undefined {
+function loadProjectSystemAppendix(session: SessionRecord, workLedger?: SessionWorkLedger): string | undefined {
   const sections: string[] = [];
   if (session.workspaceDriver || session.worktreeId) {
     const mode = session.workspaceDriver === 'docker_sandbox'
@@ -62,6 +73,10 @@ function loadProjectSystemAppendix(session: SessionRecord): string | undefined {
       // Ignore unreadable instruction files
     }
   }
+  const ledgerBlock = renderWorkLedgerAppendix(workLedger);
+  if (ledgerBlock) {
+    sections.push(ledgerBlock);
+  }
   return sections.length > 0 ? sections.join('\n\n') : undefined;
 }
 
@@ -80,6 +95,11 @@ export interface SessionAuditEvent {
   metadata?: Record<string, unknown>;
 }
 
+export interface SessionCheckpointHooks {
+  createSnapshot(workingDir: string): Promise<string | undefined>;
+  restoreSnapshot(workingDir: string, gitRef: string): Promise<boolean>;
+}
+
 export interface SessionRuntimeServiceDeps {
   repository: SessionRuntimeRepository;
   adapters: Partial<Record<RuntimeKind, AgentAdapter>>;
@@ -87,11 +107,15 @@ export interface SessionRuntimeServiceDeps {
   managedPiInstalled?: boolean;
   managedPiVersion?: string;
   idleHandleTtlMs?: number;
+  /** Ratio (0..1) of contextTokens/contextWindow that triggers auto-compaction. Default 0.8; 0 disables. */
+  autoCompactThresholdRatio?: number;
+  checkpointHooks?: SessionCheckpointHooks;
   resolveRuntimeBindings?: (ctx: RequestContext, session: SessionRecord) => Promise<RuntimeSessionBindings>;
   onAuditLog?: (ctx: RequestContext, event: SessionAuditEvent) => Promise<void>;
   eventBus?: EventBus;
   onLiveDelta?: (sessionId: string, event: CanonicalAgentEvent) => void;
   onPersistedEvent?: (event: SessionEventRecord) => void;
+  onQueueUpdated?: (sessionId: string, items: QueuedTurnRecord[]) => void;
   summarizeHandoverLayer2?: (
     events: ReadonlyArray<{ seq: number; topic: string; data: unknown }>,
   ) => Promise<HandoverLayer2Summary>;
@@ -150,10 +174,11 @@ export interface SessionRuntimeService {
   listSessions(ctx: RequestContext, input?: { limit?: number }): Promise<SessionRecord[]>;
   getSessionRunState(ctx: RequestContext, input: { sessionId: string }): Promise<SessionLiveRunState>;
   getSessionStats(ctx: RequestContext, input: { sessionId: string }): Promise<AdapterSessionStats>;
+  getWorkLedger(ctx: RequestContext, input: { sessionId: string }): Promise<SessionWorkLedger>;
   compactSession(
     ctx: RequestContext,
     input: { sessionId: string; customInstructions?: string },
-  ): Promise<{ compacted: boolean; summary?: string }>;
+  ): Promise<{ compacted: boolean; summary?: string; ledger?: SessionWorkLedger }>;
   sendTurn(
     ctx: RequestContext,
     input: {
@@ -164,6 +189,20 @@ export interface SessionRuntimeService {
       proxyAuth?: { baseUrl: string; sessionToken: string };
     },
   ): Promise<{ turnId: string; text: string; seq: number }>;
+  enqueueTurn(
+    ctx: RequestContext,
+    input: { sessionId: string; prompt: string; attachments?: QueuedTurnAttachment[] },
+  ): Promise<{ item: QueuedTurnRecord; queue: QueuedTurnRecord[]; dispatchedImmediately: boolean }>;
+  listQueuedTurns(ctx: RequestContext, input: { sessionId: string }): Promise<QueuedTurnRecord[]>;
+  updateQueuedTurn(
+    ctx: RequestContext,
+    input: { queueItemId: string; prompt: string },
+  ): Promise<QueuedTurnRecord>;
+  cancelQueuedTurn(ctx: RequestContext, input: { queueItemId: string }): Promise<QueuedTurnRecord>;
+  promoteQueuedTurnToSteer(
+    ctx: RequestContext,
+    input: { queueItemId: string },
+  ): Promise<{ promoted: boolean; accepted: boolean; steerFallbackReason?: 'harness_steer_unsupported' | 'session_not_running' }>;
   steerTurn(
     ctx: RequestContext,
     input: { sessionId: string; message: string },
@@ -175,11 +214,27 @@ export interface SessionRuntimeService {
     ctx: RequestContext,
     input: { sessionId: string; toHarness: RuntimeKind; worktreeBranch?: string },
   ): Promise<{ session: SessionRecord; handover: HandoverRecord; renderedContextPrompt: string }>;
+  listCheckpoints(ctx: RequestContext, input: { sessionId: string }): Promise<SessionCheckpointRecord[]>;
+  rewindToCheckpoint(
+    ctx: RequestContext,
+    input: { sessionId: string; checkpointId: string; restoreFiles?: boolean },
+  ): Promise<{
+    rewoundToSeq: number;
+    deletedEvents: number;
+    deletedCheckpoints: number;
+    restoredFiles: boolean;
+    promptPreview: string;
+    session: SessionRecord;
+  }>;
   appendEvent(
     ctx: RequestContext,
     input: { sessionId: string; topic: string; data: unknown },
   ): Promise<SessionEventRecord>;
   listEvents(ctx: RequestContext, input: { sessionId: string; afterSeq?: number }): Promise<SessionEventRecord[]>;
+  searchEvents(
+    ctx: RequestContext,
+    input: { query: string; sessionId?: string; limit?: number },
+  ): Promise<SessionSearchHit[]>;
   evaluateAndRecordToolCall(
     ctx: RequestContext,
     input: { sessionId: string; toolName: string; toolInput: unknown },
@@ -218,11 +273,14 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     managedPiInstalled,
     managedPiVersion = '1.10.0',
     idleHandleTtlMs = 15 * 60 * 1000,
+    autoCompactThresholdRatio = 0.8,
+    checkpointHooks,
     resolveRuntimeBindings,
     onAuditLog,
     eventBus,
     onLiveDelta,
     onPersistedEvent,
+    onQueueUpdated,
     summarizeHandoverLayer2,
   } = deps;
 
@@ -248,7 +306,9 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     }
   >();
   const pendingHandoverPrompts = new Map<string, string>();
+  const pendingRewindPrompts = new Map<string, string>();
   const pendingQuestionAnswers = new Map<string, string[]>();
+  const drainingSessions = new Set<string>();
   const loopGuards = new Map<string, ToolLoopGuard>();
   const sessionAllowedTools = new Map<string, Set<string>>();
   const approvalWaiters = new Map<
@@ -337,7 +397,8 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     }
     const bindings = resolveRuntimeBindings ? await resolveRuntimeBindings(ctx, session) : {};
     const effectiveProxy = proxyAuth ?? bindings.proxyAuth;
-    const systemAppendix = loadProjectSystemAppendix(session);
+    const workLedger = repository.getWorkLedger(session.id);
+    const systemAppendix = loadProjectSystemAppendix(session, workLedger);
     const handle = await adapter.startSession({
       sessionId: session.id,
       workingDir: session.workingDir,
@@ -366,7 +427,13 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     return handle;
   };
 
-  return {
+  const emitQueueUpdate = (sessionId: string): QueuedTurnRecord[] => {
+    const items = repository.listQueuedTurns(sessionId, 'queued');
+    onQueueUpdated?.(sessionId, items);
+    return items;
+  };
+
+  const service: SessionRuntimeService = {
     repository,
 
     listAvailableHarnesses() {
@@ -487,6 +554,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       sessionAllowedTools.delete(input.sessionId);
       loopGuards.delete(input.sessionId);
       pendingHandoverPrompts.delete(input.sessionId);
+      pendingRewindPrompts.delete(input.sessionId);
       const deleted = repository.deleteSession(input.sessionId);
       if (deleted) {
         await auditSafe(ctx, { action: 'session.deleted', targetType: 'session', targetId: input.sessionId });
@@ -536,30 +604,61 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       };
     },
 
+    async getWorkLedger(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      const stored = repository.getWorkLedger(session.id);
+      if (stored) return stored;
+      const events = repository.listEventsAfter(session.id, 0);
+      const built = buildWorkLedger(session.id, events);
+      if (built.filesTouched.length > 0 || built.commandsRun.length > 0 || built.conclusions.length > 0) {
+        repository.upsertWorkLedger(built);
+      }
+      return built;
+    },
+
     async compactSession(ctx, input) {
       const session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
       if (activeRuns.has(input.sessionId)) {
         throw new RakkoError('CONFLICT', 'Cannot compact while a turn is running', { traceId: ctx.traceId });
       }
+      const existingLedger = repository.getWorkLedger(session.id);
+      const recentEvents = repository.listEventsAfter(session.id, existingLedger?.lastCompactedSeq ?? 0);
+      const mergedLedger = buildWorkLedger(session.id, recentEvents, {
+        ...(existingLedger ? { existing: existingLedger } : {}),
+      });
       const handle = await ensureHandle(ctx, session);
       if (!handle.compact) {
-        return { compacted: false, summary: `Harness "${session.harness}" does not support native compaction` };
+        return { compacted: false, summary: `Harness "${session.harness}" does not support native compaction`, ledger: mergedLedger };
       }
-      const res = await handle.compact(input.customInstructions);
+      const instructions = input.customInstructions
+        ? `${input.customInstructions}\n\n${buildAutoCompactInstructions(mergedLedger)}`
+        : buildAutoCompactInstructions(mergedLedger);
+      const res = await handle.compact(instructions);
       if (res.compacted) {
+        const updatedLedger: SessionWorkLedger = {
+          ...mergedLedger,
+          compactedCount: mergedLedger.compactedCount + 1,
+          lastCompactedSeq: session.lastSeq,
+          updatedAtMs: Date.now(),
+        };
+        repository.upsertWorkLedger(updatedLedger);
         await persistEvent(
           ctx,
           session.id,
           'session.event.appended',
           {
             role: 'system',
-            text: res.summary ? `上下文已压缩：${res.summary.slice(0, 240)}` : '会话上下文已压缩。',
+            text: res.summary
+              ? `上下文已压缩（第 ${updatedLedger.compactedCount} 次 · 台账已保留 ${updatedLedger.filesTouched.length} 文件）：${res.summary.slice(0, 240)}`
+              : `会话上下文已压缩（第 ${updatedLedger.compactedCount} 次 · 已同步工作台账）。`,
           },
           'system',
         );
+        return { ...res, ledger: updatedLedger };
       }
-      return res;
+      return { ...res, ledger: mergedLedger };
     },
 
     async sendTurn(ctx, input) {
@@ -589,6 +688,23 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       // Claim per-session mutex synchronously before the first await so zero-tick races cannot double-enter.
       activeRuns.set(session.id, runState);
       repository.updateSession(session.id, { status: 'running' });
+
+      const preTurnSeq = session.lastSeq;
+      try {
+        const gitRef = checkpointHooks
+          ? await checkpointHooks.createSnapshot(session.workingDir).catch(() => undefined)
+          : undefined;
+        repository.insertCheckpoint({
+          sessionId: session.id,
+          turnId,
+          seq: preTurnSeq,
+          promptPreview: input.prompt.replace(/\s+/g, ' ').trim().slice(0, 140),
+          ...(gitRef ? { gitRef } : {}),
+          workingDir: session.workingDir,
+        });
+      } catch {
+        // Non-fatal: checkpoint snapshot failure must never block sending a turn
+      }
 
       try {
         await persistEvent(
@@ -641,12 +757,17 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         throw err;
       }
 
-      // Prepend pending cross-harness handover snapshot & any answered async questions
+      // Prepend pending cross-harness handover snapshot, rewind context, & any answered async questions
       const prefaces: string[] = [];
       const handoverPreface = pendingHandoverPrompts.get(session.id);
       if (handoverPreface) {
         prefaces.push(handoverPreface);
         pendingHandoverPrompts.delete(session.id);
+      }
+      const rewindPreface = pendingRewindPrompts.get(session.id);
+      if (rewindPreface) {
+        prefaces.push(rewindPreface);
+        pendingRewindPrompts.delete(session.id);
       }
       const queuedAnswers = pendingQuestionAnswers.get(session.id);
       if (queuedAnswers?.length) {
@@ -772,7 +893,161 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         });
       }
 
+      // A3-01: Update persisted Work Ledger from this turn & trigger Auto-Compaction when near context limit
+      if (turnState.outcome === 'ok') {
+        try {
+          const prevLedger = repository.getWorkLedger(session.id);
+          const turnEvents = repository.listEventsAfter(session.id, preTurnSeq);
+          const updatedLedger = buildWorkLedger(session.id, turnEvents, {
+            ...(prevLedger ? { existing: prevLedger } : {}),
+          });
+          repository.upsertWorkLedger(updatedLedger);
+
+          if (autoCompactThresholdRatio > 0 && handle.compact && handle.getStats) {
+            const stats = await handle.getStats().catch(() => null);
+            if (stats && stats.contextWindow > 0 && stats.contextTokens / stats.contextWindow >= autoCompactThresholdRatio) {
+              const pct = Math.round((stats.contextTokens / stats.contextWindow) * 100);
+              const compactRes = await handle.compact(buildAutoCompactInstructions(updatedLedger));
+              if (compactRes.compacted) {
+                const postCompactLedger: SessionWorkLedger = {
+                  ...updatedLedger,
+                  compactedCount: updatedLedger.compactedCount + 1,
+                  lastCompactedSeq: stored.seq,
+                  updatedAtMs: Date.now(),
+                };
+                repository.upsertWorkLedger(postCompactLedger);
+                await persistEvent(
+                  ctx,
+                  session.id,
+                  'session.event.appended',
+                  {
+                    role: 'system',
+                    autoCompacted: true,
+                    text: `上下文使用率达 ${pct}%，已自动压缩并同步工作台账（第 ${postCompactLedger.compactedCount} 次 · 记录 ${postCompactLedger.filesTouched.length} 文件 / ${postCompactLedger.commandsRun.length} 命令）。`,
+                  },
+                  'system',
+                );
+                await auditSafe(ctx, {
+                  action: 'session.auto_compacted',
+                  targetType: 'session',
+                  targetId: session.id,
+                  metadata: {
+                    contextTokens: stats.contextTokens,
+                    contextWindow: stats.contextWindow,
+                    compactedCount: postCompactLedger.compactedCount,
+                  },
+                });
+              }
+            }
+          }
+        } catch {
+          // Never fail a completed turn due to post-turn ledger/auto-compaction errors
+        }
+
+        // A3-02: Auto-drain next queued follow-up turn asynchronously after turn settles cleanly
+        scheduleQueueDrain(ctx, session.id);
+      }
+
       return { turnId, text: finalText, seq: stored.seq };
+    },
+
+    async enqueueTurn(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      if (session.status === 'closed') {
+        throw new RakkoError('INVALID_STATE_TRANSITION', `Session "${input.sessionId}" is closed`, {
+          traceId: ctx.traceId,
+        });
+      }
+      const prompt = input.prompt.trim();
+      if (!prompt) {
+        throw new RakkoError('INVALID_PARAMS', 'Queued prompt cannot be empty', { traceId: ctx.traceId });
+      }
+      const item = repository.enqueueTurn(session.id, prompt, input.attachments);
+      const queue = emitQueueUpdate(session.id);
+      const idle = !activeRuns.has(session.id);
+      if (idle) {
+        scheduleQueueDrain(ctx, session.id);
+      }
+      return { item, queue, dispatchedImmediately: idle };
+    },
+
+    async listQueuedTurns(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      return repository.listQueuedTurns(session.id, 'queued');
+    },
+
+    async updateQueuedTurn(ctx, input) {
+      const prompt = input.prompt.trim();
+      if (!prompt) {
+        throw new RakkoError('INVALID_PARAMS', 'Queued prompt cannot be empty', { traceId: ctx.traceId });
+      }
+      const res = repository.updateQueuedTurn(input.queueItemId, prompt);
+      if (res.status === 'not_found') {
+        throw new RakkoError('NOT_FOUND', `Queued turn "${input.queueItemId}" not found`, { traceId: ctx.traceId });
+      }
+      if (res.status === 'already_dispatched') {
+        throw new RakkoError('ALREADY_DISPATCHED', `Queued turn "${input.queueItemId}" was already dispatched or cancelled`, {
+          traceId: ctx.traceId,
+        });
+      }
+      emitQueueUpdate(res.record!.sessionId);
+      return res.record!;
+    },
+
+    async cancelQueuedTurn(ctx, input) {
+      const res = repository.cancelQueuedTurn(input.queueItemId);
+      if (res.status === 'not_found') {
+        throw new RakkoError('NOT_FOUND', `Queued turn "${input.queueItemId}" not found`, { traceId: ctx.traceId });
+      }
+      if (res.status === 'already_dispatched') {
+        throw new RakkoError('ALREADY_DISPATCHED', `Queued turn "${input.queueItemId}" was already dispatched or cancelled`, {
+          traceId: ctx.traceId,
+        });
+      }
+      emitQueueUpdate(res.record!.sessionId);
+      return res.record!;
+    },
+
+    async promoteQueuedTurnToSteer(ctx, input) {
+      const existing = repository.getQueuedTurn(input.queueItemId);
+      if (!existing) {
+        throw new RakkoError('NOT_FOUND', `Queued turn "${input.queueItemId}" not found`, { traceId: ctx.traceId });
+      }
+      if (existing.status !== 'queued') {
+        throw new RakkoError('ALREADY_DISPATCHED', `Queued turn "${input.queueItemId}" was already dispatched or cancelled`, {
+          traceId: ctx.traceId,
+        });
+      }
+      const session = repository.getSession(existing.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${existing.sessionId}" not found`, { traceId: ctx.traceId });
+      const entry = activeHandles.get(session.id);
+      if (!entry || !activeRuns.has(session.id)) {
+        return { promoted: false, accepted: false, steerFallbackReason: 'session_not_running' };
+      }
+      const adapter = adapters[session.harness];
+      if (!adapter?.capabilities.supportsSteer || !entry.handle.steer) {
+        return { promoted: false, accepted: false, steerFallbackReason: 'harness_steer_unsupported' };
+      }
+      const claimed = repository.claimSpecificQueuedTurn(input.queueItemId);
+      if (claimed.status !== 'claimed' || !claimed.record) {
+        throw new RakkoError('ALREADY_DISPATCHED', `Queued turn "${input.queueItemId}" was already dispatched`, {
+          traceId: ctx.traceId,
+        });
+      }
+      emitQueueUpdate(session.id);
+      const steerRes = await entry.handle.steer(claimed.record.prompt);
+      if (steerRes.accepted) {
+        await persistEvent(
+          ctx,
+          session.id,
+          'session.event.appended',
+          { role: 'system', text: `已插话纠偏 (Steer)：${claimed.record.prompt.slice(0, 160)}` },
+          'system',
+        );
+      }
+      return { promoted: true, accepted: steerRes.accepted };
     },
 
     async steerTurn(ctx, input) {
@@ -873,12 +1148,81 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       return { session: updated, handover, renderedContextPrompt: snapshot.renderedContextPrompt };
     },
 
+    async listCheckpoints(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      return repository.listCheckpoints(session.id);
+    },
+
+    async rewindToCheckpoint(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
+      if (activeRuns.has(session.id) || session.status === 'running') {
+        throw new RakkoError('CONFLICT', 'Cannot rewind while a turn is running; interrupt first', {
+          traceId: ctx.traceId,
+        });
+      }
+      const cp = repository.getCheckpoint(input.checkpointId);
+      if (!cp || cp.sessionId !== session.id) {
+        throw new RakkoError('NOT_FOUND', `Checkpoint "${input.checkpointId}" not found for session`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      await releaseHandle(session.id);
+      repository.updateSession(session.id, { nativeSessionId: '', status: 'idle' });
+      const truncated = repository.truncateSessionAfterSeq(session.id, cp.seq);
+
+      const remainingEvents = repository.listEventsAfter(session.id, 0);
+      const rebuiltLedger = buildWorkLedger(session.id, remainingEvents);
+      repository.upsertWorkLedger(rebuiltLedger);
+      const rewindPreface = buildRewindContextPreface(remainingEvents, rebuiltLedger);
+      if (rewindPreface) {
+        pendingRewindPrompts.set(session.id, rewindPreface);
+      } else {
+        pendingRewindPrompts.delete(session.id);
+      }
+
+      let restoredFiles = false;
+      if (input.restoreFiles && cp.gitRef && checkpointHooks) {
+        restoredFiles = await checkpointHooks.restoreSnapshot(session.workingDir, cp.gitRef);
+      }
+
+      const updatedSession = repository.getSession(session.id)!;
+      await auditSafe(ctx, {
+        action: 'session.rewound',
+        targetType: 'session',
+        targetId: session.id,
+        metadata: {
+          checkpointId: cp.id,
+          rewoundToSeq: cp.seq,
+          deletedEvents: truncated.deletedEvents,
+          restoredFiles,
+        },
+      });
+      return {
+        rewoundToSeq: cp.seq,
+        deletedEvents: truncated.deletedEvents,
+        deletedCheckpoints: truncated.deletedCheckpoints,
+        restoredFiles,
+        promptPreview: cp.promptPreview,
+        session: updatedSession,
+      };
+    },
+
     async appendEvent(ctx, input) {
       return persistEvent(ctx, input.sessionId, input.topic, input.data);
     },
 
     async listEvents(_ctx, input) {
       return repository.listEventsAfter(input.sessionId, input.afterSeq ?? 0);
+    },
+
+    async searchEvents(ctx, input) {
+      return repository.searchEvents(ctx.workspaceId, input.query, {
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      });
     },
 
     async evaluateAndRecordToolCall(ctx, input) {
@@ -1081,6 +1425,43 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       repository.close();
     },
   };
+
+  function scheduleQueueDrain(ctx: RequestContext, sessionId: string): void {
+    if (drainingSessions.has(sessionId)) return;
+    const queued = repository.listQueuedTurns(sessionId, 'queued');
+    if (queued.length === 0) return;
+    drainingSessions.add(sessionId);
+    queueMicrotask(() => {
+      void (async () => {
+        try {
+          if (activeRuns.has(sessionId)) return;
+          const s = repository.getSession(sessionId);
+          if (!s || s.status === 'closed') return;
+          const next = repository.claimNextQueuedTurn(sessionId);
+          if (!next) return;
+          emitQueueUpdate(sessionId);
+          await service.sendTurn(ctx, {
+            sessionId,
+            prompt: next.prompt,
+            ...(next.attachments?.length ? { attachments: next.attachments } : {}),
+          });
+        } catch {
+          // Error is already recorded as a session event inside sendTurn
+        } finally {
+          drainingSessions.delete(sessionId);
+          // If more items remain and session is idle (not errored/closed), continue FIFO chain
+          const latest = repository.getSession(sessionId);
+          if (latest && latest.status === 'idle' && !activeRuns.has(sessionId)) {
+            if (repository.listQueuedTurns(sessionId, 'queued').length > 0) {
+              scheduleQueueDrain(ctx, sessionId);
+            }
+          }
+        }
+      })();
+    });
+  }
+
+  return service;
 }
 
 export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, service: SessionRuntimeService): void {
@@ -1100,6 +1481,9 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   registry.register('session-runtime', 'getSessionStats', (ctx, i) =>
     service.getSessionStats(ctx, i as { sessionId: string }),
   );
+  registry.register('session-runtime', 'getWorkLedger', (ctx, i) =>
+    service.getWorkLedger(ctx, i as { sessionId: string }),
+  );
   registry.register('session-runtime', 'compactSession', (ctx, i) =>
     service.compactSession(ctx, i as { sessionId: string; customInstructions?: string }),
   );
@@ -1113,6 +1497,24 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
         dispatchEpoch?: number;
       },
     ),
+  );
+  registry.register('session-runtime', 'enqueueTurn', (ctx, i) =>
+    service.enqueueTurn(
+      ctx,
+      i as { sessionId: string; prompt: string; attachments?: QueuedTurnAttachment[] },
+    ),
+  );
+  registry.register('session-runtime', 'listQueuedTurns', (ctx, i) =>
+    service.listQueuedTurns(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'updateQueuedTurn', (ctx, i) =>
+    service.updateQueuedTurn(ctx, i as { queueItemId: string; prompt: string }),
+  );
+  registry.register('session-runtime', 'cancelQueuedTurn', (ctx, i) =>
+    service.cancelQueuedTurn(ctx, i as { queueItemId: string }),
+  );
+  registry.register('session-runtime', 'promoteQueuedTurnToSteer', (ctx, i) =>
+    service.promoteQueuedTurnToSteer(ctx, i as { queueItemId: string }),
   );
   registry.register('session-runtime', 'steerTurn', (ctx, i) =>
     service.steerTurn(ctx, i as { sessionId: string; message: string }),
@@ -1129,11 +1531,23 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   registry.register('session-runtime', 'switchHarnessHandover', (ctx, i) =>
     service.switchHarnessHandover(ctx, i as { sessionId: string; toHarness: RuntimeKind; worktreeBranch?: string }),
   );
+  registry.register('session-runtime', 'listCheckpoints', (ctx, i) =>
+    service.listCheckpoints(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'rewindToCheckpoint', (ctx, i) =>
+    service.rewindToCheckpoint(
+      ctx,
+      i as { sessionId: string; checkpointId: string; restoreFiles?: boolean },
+    ),
+  );
   registry.register('session-runtime', 'appendEvent', (ctx, i) =>
     service.appendEvent(ctx, i as { sessionId: string; topic: string; data: unknown }),
   );
   registry.register('session-runtime', 'listEvents', (ctx, i) =>
     service.listEvents(ctx, i as { sessionId: string; afterSeq?: number }),
+  );
+  registry.register('session-runtime', 'searchEvents', (ctx, i) =>
+    service.searchEvents(ctx, i as { query: string; sessionId?: string; limit?: number }),
   );
   registry.register('session-runtime', 'resolveApproval', (ctx, i) =>
     service.resolveApproval(

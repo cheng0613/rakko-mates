@@ -367,19 +367,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     }
   };
 
-  const emitEphemeralSessionDelta = (sessionId: string, data: unknown) => {
+  const emitSessionTopic = (sessionId: string, topic: string, data: unknown) => {
     for (const [ws, subs] of clientSubs) {
       for (const [subscriptionId, channel] of subs) {
         if (channel.kind === 'session' && channel.sessionId === sessionId) {
           sendFrame(ws, {
             type: 'stream.event',
             subscriptionId,
-            topic: 'session.delta',
+            topic,
             data,
           });
         }
       }
     }
+  };
+
+  const emitEphemeralSessionDelta = (sessionId: string, data: unknown) => {
+    emitSessionTopic(sessionId, 'session.delta', data);
   };
 
   // Register managed Pi via PiRuntimeVersionManager (resolved from module root, never cwd-dependent) + multi-harness adapters.
@@ -462,9 +466,25 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         ...(ev.metadata ? { metadata: ev.metadata } : {}),
       });
     },
+    checkpointHooks: {
+      createSnapshot: async (workingDir) => {
+        const res = await workspaceNode.createWorkspaceSnapshot(db.createRequestContext(`chk_${Date.now()}`), {
+          path: workingDir,
+        });
+        return res.gitRef;
+      },
+      restoreSnapshot: async (workingDir, gitRef) => {
+        const res = await workspaceNode.restoreWorkspaceSnapshot(db.createRequestContext(`rst_${Date.now()}`), {
+          path: workingDir,
+          gitRef,
+        });
+        return res.restored;
+      },
+    },
     eventBus,
     onLiveDelta: (sid, ev) => emitEphemeralSessionDelta(sid, ev),
     onPersistedEvent: (stored) => emitSessionEventToSubscribers(stored),
+    onQueueUpdated: (sid, items) => emitSessionTopic(sid, 'turn.queue.updated', { sessionId: sid, items }),
   });
   await sessionRuntime.reconcileOrphanSessions(new Set());
   registerSessionRuntimeEndpoints(registry, sessionRuntime);

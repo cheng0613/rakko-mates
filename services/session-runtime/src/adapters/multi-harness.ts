@@ -114,11 +114,14 @@ export class FakeHarnessAdapter implements AgentAdapter {
   readonly receivedImages: TurnImageAttachment[][] = [];
   readonly receivedSystemAppendices: string[] = [];
   readonly receivedSteers: string[] = [];
+  readonly receivedCompactInstructions: string[] = [];
+  private readonly contextWindowOverride?: number;
 
   constructor(opts?: {
     kind?: RuntimeKind;
     supportsSteer?: boolean;
     scripts?: FakeTurnScript[];
+    contextWindowOverride?: number;
   }) {
     this.kind = opts?.kind ?? 'pi';
     this.capabilities = {
@@ -129,6 +132,9 @@ export class FakeHarnessAdapter implements AgentAdapter {
       supportsCompact: true,
     };
     this.scripts = opts?.scripts ?? [{ deltas: ['Done.'] }];
+    if (opts?.contextWindowOverride !== undefined) {
+      this.contextWindowOverride = opts.contextWindowOverride;
+    }
   }
 
   async startSession(input: StartAdapterSessionInput): Promise<AdapterSessionHandle> {
@@ -205,7 +211,8 @@ export class FakeHarnessAdapter implements AgentAdapter {
           }
         : {}),
 
-      async compact() {
+      async compact(customInstructions?: string) {
+        self.receivedCompactInstructions.push(customInstructions ?? '');
         return { compacted: true, summary: 'Compacted fake session context.' };
       },
 
@@ -214,7 +221,7 @@ export class FakeHarnessAdapter implements AgentAdapter {
           inputTokens: self.receivedPrompts.length * 100,
           outputTokens: self.receivedPrompts.length * 50,
           contextTokens: self.receivedPrompts.length * 150,
-          contextWindow: 128_000,
+          contextWindow: self.contextWindowOverride ?? 128_000,
           messageCount: self.receivedPrompts.length * 2,
         };
       },

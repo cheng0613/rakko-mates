@@ -447,7 +447,7 @@ erDiagram
 | [08-workspace-node-and-cross-platform.md](./specs/08-workspace-node-and-cross-platform.md) | `v1.1` | `services/workspace-node`, `apps/node-agent` | **双模工作区（`local_dir`/`git_repo` × `local_worktree`/`docker_sandbox`/`cloud_runner`/`ssh`）**、统一 `WorkspaceDriver` 与沙箱内外分层审批、同网段 `lan_direct` 与成员共享 `member_shared`、Git Worktree / `GIT_ASKPASS`、PTY 与跨平台工程矩阵（**WN-01 ~ WN-09**） |
 | [09-knowledge-memory-and-scheduler.md](./specs/09-knowledge-memory-and-scheduler.md) | `v1.1` | `services/knowledge-memory` | **分阶段落地**：Stage A 轻量核（跨引擎 User/Project Memory 含 Worker 只读 + Skills + External MCP 渐进发现防投毒）；Stage B Scheduler 定时调度；Stage D 平台重型文档知识库（FTS5/`pgvector`）与企业 IM `ChannelAdapter`（**KM-01 ~ KM-08**） |
 | [10-security-and-operations.md](./specs/10-security-and-operations.md) | `v1.0` | 全系统横切 | STRIDE 威胁模型（Solo 回环防劫持 + 同网段/成员共享客座隔离）、三级执行隔离、静态信封加密、6 步启动/崩溃对账协议、审计与脱敏诊断包、备份恢复、Apache-2.0 与 AGPL 阻断门禁（**SEC-01 ~ SEC-09**） |
-| [11-protocol-and-schema-catalog.md](./specs/11-protocol-and-schema-catalog.md) | `v1.1` | `packages/contracts`, `services/*/src/db` | ULID 前缀、`RequestContext`、21 个标准错误码、客户端 WS 帧协议、9+1 服务 `ServicePort` 清单（含双模工作区、多模态附件、队列与 App Spaces）、18 个领域事件主题与分服务表归属正本 |
+| [11-protocol-and-schema-catalog.md](./specs/11-protocol-and-schema-catalog.md) | `v1.2` | `packages/contracts`, `services/*/src/db` | ULID 前缀、`RequestContext`、21 个标准错误码、客户端 WS 帧协议、9+1 服务 `ServicePort` 清单（含双模工作区、多模态附件、工作台账/队列/检查点/FTS5 检索与 App Spaces）、18 个领域事件主题与分服务表归属正本 |
 | [12-mvp-cutline-and-testing.md](./specs/12-mvp-cutline-and-testing.md) | `v2.0` | 交付与质量体系 | Stage A–D 四阶段交付切线、周期估算、五层自动化测试金字塔（`FakeHarnessAdapter`、黄金 SSE 回放、Prompt 评测）、PR/Nightly CI 门禁与 Top 8 工程风险对策 |
 
 ---

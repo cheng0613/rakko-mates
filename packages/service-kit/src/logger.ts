@@ -1,5 +1,6 @@
-const SECRET_KEY_RE = /(?:api[_-]?key|token|secret|password|authorization|passcode|private[_-]?key)/i;
-const SECRET_VALUE_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{16,}|Bearer\s+[A-Za-z0-9._-]{12,})\b/g;
+const SECRET_KEY_RE = /(?:api[_-]?key|token|secret|password|authorization|passcode|private[_-]?key|master[_-]?key)/i;
+const SECRET_VALUE_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|rk_(?:local|ses|shr)_[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{12,})\b/g;
 
 export function redactString(input: string): string {
   return input.replace(SECRET_VALUE_RE, '[REDACTED]');

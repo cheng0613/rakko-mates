@@ -270,4 +270,52 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       fs.rmSync(wtRoot, { recursive: true, force: true });
     }
   });
+
+  it('Stage A3 (A3-03): captures and restores non-invasive Git workspace snapshots without mutating HEAD or staging index', async () => {
+    const repoRoot = initTempGitRepo();
+    fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'ignored.log\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'tracked.txt'), 'v1-committed\n', 'utf8');
+    execFileSync('git', ['add', '.gitignore', 'tracked.txt'], { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'seed'], { cwd: repoRoot, stdio: 'ignore' });
+
+    // Create a staged change + an untracked file + an ignored file BEFORE taking snapshot
+    fs.writeFileSync(path.join(repoRoot, 'tracked.txt'), 'v2-snapshot-state\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'staged.txt'), 'keep-staged\n', 'utf8');
+    execFileSync('git', ['add', 'staged.txt'], { cwd: repoRoot, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoRoot, 'untracked-at-snap.txt'), 'snap-untracked\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'ignored.log'), 'stay-ignored\n', 'utf8');
+
+    const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: path.join(repoRoot, '.wt') });
+    const ctx = makeCtx();
+
+    try {
+      const snap = await svc.createWorkspaceSnapshot(ctx, { path: repoRoot });
+      expect(snap.isGit).toBe(true);
+      expect(snap.gitRef).toMatch(/^[0-9a-f]{40}$/);
+
+      // Mutate files and add new nested untracked files AFTER snapshot
+      fs.writeFileSync(path.join(repoRoot, 'tracked.txt'), 'v3-broken-edit\n', 'utf8');
+      fs.rmSync(path.join(repoRoot, 'untracked-at-snap.txt'));
+      fs.mkdirSync(path.join(repoRoot, 'extra', 'nested'), { recursive: true });
+      fs.writeFileSync(path.join(repoRoot, 'extra', 'nested', 'junk.ts'), 'export const junk = 1;\n', 'utf8');
+
+      const restored = await svc.restoreWorkspaceSnapshot(ctx, { path: repoRoot, gitRef: snap.gitRef! });
+      expect(restored.restored).toBe(true);
+      expect(restored.removedFiles).toBe(1);
+
+      // Exact state restored, post-snapshot files removed, ignored file & HEAD/staging preserved
+      expect(fs.readFileSync(path.join(repoRoot, 'tracked.txt'), 'utf8')).toBe('v2-snapshot-state\n');
+      expect(fs.readFileSync(path.join(repoRoot, 'untracked-at-snap.txt'), 'utf8')).toBe('snap-untracked\n');
+      expect(fs.existsSync(path.join(repoRoot, 'extra', 'nested', 'junk.ts'))).toBe(false);
+      expect(fs.readFileSync(path.join(repoRoot, 'ignored.log'), 'utf8')).toBe('stay-ignored\n');
+      expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim()).toBe(headBefore);
+      const cached = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+      expect(cached).toBe('staged.txt');
+    } finally {
+      await svc.close();
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });

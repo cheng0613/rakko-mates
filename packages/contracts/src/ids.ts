@@ -14,6 +14,8 @@ export const ID_PREFIXES = {
   session: 'ses_',
   sessionEvent: 'ev_',
   sessionHandover: 'hnd_',
+  sessionQueueItem: 'squ_',
+  sessionCheckpoint: 'chk_',
   orcaTeam: 'tm_',
   orcaWorker: 'wrk_',
   orcaDispatch: 'dsp_',

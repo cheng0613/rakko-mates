@@ -1,16 +1,53 @@
 import { useState, type ReactNode } from 'react';
 
-interface Block {
-  kind: 'heading' | 'code' | 'ul' | 'ol' | 'quote' | 'paragraph';
+export interface MarkdownBlock {
+  kind: 'heading' | 'code' | 'ul' | 'ol' | 'quote' | 'table' | 'hr' | 'paragraph';
   level?: number;
   lang?: string;
   text: string;
   items?: string[];
+  headers?: string[];
+  alignments?: Array<'left' | 'center' | 'right'>;
+  rows?: string[][];
 }
 
-function parseBlocks(markdown: string): Block[] {
+export interface CodeToken {
+  kind: 'plain' | 'comment' | 'string' | 'keyword' | 'number' | 'add' | 'del';
+  text: string;
+}
+
+const CODE_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'def', 'default', 'delete',
+  'elif', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'fn', 'for', 'from', 'func', 'function',
+  'if', 'impl', 'import', 'in', 'interface', 'let', 'match', 'mut', 'new', 'nil', 'None', 'null', 'package',
+  'private', 'protected', 'pub', 'public', 'raise', 'readonly', 'return', 'select', 'SELECT', 'FROM',
+  'WHERE', 'INSERT', 'INTO', 'UPDATE', 'DELETE', 'CREATE', 'TABLE', 'JOIN', 'ORDER', 'BY', 'LIMIT',
+  'struct', 'switch', 'throw', 'trait', 'true', 'True', 'False', 'try', 'type', 'typeof', 'undefined',
+  'use', 'var', 'void', 'while', 'with', 'yield',
+]);
+
+function splitTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+function parseTableSeparator(line: string): Array<'left' | 'center' | 'right'> | null {
+  if (!line.includes('|')) return null;
+  const cells = splitTableCells(line);
+  if (cells.length === 0) return null;
+  const aligns: Array<'left' | 'center' | 'right'> = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    if (cell.startsWith(':') && cell.endsWith(':')) aligns.push('center');
+    else if (cell.endsWith(':')) aligns.push('right');
+    else aligns.push('left');
+  }
+  return aligns;
+}
+
+export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
-  const blocks: Block[] = [];
+  const blocks: MarkdownBlock[] = [];
   let i = 0;
 
   while (i < lines.length) {
@@ -33,6 +70,29 @@ function parseBlocks(markdown: string): Block[] {
       if (i < lines.length) i += 1;
       blocks.push({ kind: 'code', lang, text: codeLines.join('\n') });
       continue;
+    }
+
+    // Horizontal rule --- / *** / ___
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      blocks.push({ kind: 'hr', text: '' });
+      i += 1;
+      continue;
+    }
+
+    // GFM Pipe Table
+    if (line.includes('|') && i + 1 < lines.length) {
+      const alignments = parseTableSeparator(lines[i + 1]!);
+      if (alignments) {
+        const headers = splitTableCells(line);
+        const rows: string[][] = [];
+        i += 2;
+        while (i < lines.length && lines[i]!.trim() !== '' && lines[i]!.includes('|')) {
+          rows.push(splitTableCells(lines[i]!));
+          i += 1;
+        }
+        blocks.push({ kind: 'table', text: '', headers, alignments, rows });
+        continue;
+      }
     }
 
     // Heading #..####
@@ -82,6 +142,8 @@ function parseBlocks(markdown: string): Block[] {
       i < lines.length &&
       lines[i]!.trim() !== '' &&
       !lines[i]!.startsWith('```') &&
+      !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i]!) &&
+      !(lines[i]!.includes('|') && i + 1 < lines.length && parseTableSeparator(lines[i + 1]!) !== null) &&
       !/^#{1,4}\s+/.test(lines[i]!) &&
       !lines[i]!.startsWith('> ') &&
       !/^\s*[-*]\s+/.test(lines[i]!) &&
@@ -96,9 +158,62 @@ function parseBlocks(markdown: string): Block[] {
   return blocks;
 }
 
+/** Lightweight zero-dependency syntax tokenizer styled exclusively via design-system semantic tokens. */
+export function tokenizeCode(code: string, lang: string): CodeToken[] {
+  const normLang = lang.trim().toLowerCase();
+  if (normLang === 'diff' || normLang === 'patch') {
+    const out: CodeToken[] = [];
+    const lines = code.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const l = lines[i]!;
+      const suffix = i < lines.length - 1 ? '\n' : '';
+      if (l.startsWith('+') && !l.startsWith('+++')) out.push({ kind: 'add', text: l + suffix });
+      else if (l.startsWith('-') && !l.startsWith('---')) out.push({ kind: 'del', text: l + suffix });
+      else if (l.startsWith('@@')) out.push({ kind: 'keyword', text: l + suffix });
+      else out.push({ kind: 'plain', text: l + suffix });
+    }
+    return out;
+  }
+
+  const hashComments = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'yaml', 'yml', 'toml', 'ps1', 'powershell', 'dockerfile']);
+  const sqlComments = normLang === 'sql';
+  const tokenRe = hashComments.has(normLang)
+    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+    : sqlComments
+      ? /(--[^\n]*|'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+      : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+  const tokens: CodeToken[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(code)) !== null) {
+    if (m.index > last) {
+      tokens.push({ kind: 'plain', text: code.slice(last, m.index) });
+    }
+    const val = m[0];
+    if (val.startsWith('//') || val.startsWith('/*') || val.startsWith('#') || val.startsWith('--')) {
+      tokens.push({ kind: 'comment', text: val });
+    } else if (val.startsWith('"') || val.startsWith("'") || val.startsWith('`')) {
+      tokens.push({ kind: 'string', text: val });
+    } else if (/^\d/.test(val)) {
+      tokens.push({ kind: 'number', text: val });
+    } else if (CODE_KEYWORDS.has(val)) {
+      tokens.push({ kind: 'keyword', text: val });
+    } else {
+      tokens.push({ kind: 'plain', text: val });
+    }
+    last = m.index + val.length;
+  }
+  if (last < code.length) {
+    tokens.push({ kind: 'plain', text: code.slice(last) });
+  }
+  return tokens;
+}
+
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+  const tokenRe =
+    /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let k = 0;
@@ -115,6 +230,10 @@ function renderInline(text: string): ReactNode[] {
       );
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
       nodes.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+      nodes.push(<del key={k++}>{tok.slice(2, -2)}</del>);
+    } else if (tok.startsWith('*') && tok.endsWith('*')) {
+      nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     } else if (tok.startsWith('[')) {
       const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
       if (lm) {
@@ -137,6 +256,7 @@ function renderInline(text: string): ReactNode[] {
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const tokens = tokenizeCode(code, lang);
   const copy = () => {
     void navigator.clipboard?.writeText(code).then(() => {
       setCopied(true);
@@ -152,20 +272,62 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         </button>
       </div>
       <pre className="rk-md-pre font-mono">
-        <code>{code}</code>
+        <code>
+          {tokens.map((t, idx) =>
+            t.kind === 'plain' ? (
+              t.text
+            ) : (
+              <span key={idx} className={`rk-tok-${t.kind}`}>
+                {t.text}
+              </span>
+            ),
+          )}
+        </code>
       </pre>
     </div>
   );
 }
 
-/** XSS-safe Markdown renderer with fenced code blocks and one-click copy (Phase 1C). */
+/** XSS-safe Markdown renderer with GFM tables, inline formatting, token highlighting, and one-click copy (A3-04). */
 export function MarkdownView({ content }: { content: string }) {
-  const blocks = parseBlocks(content);
+  const blocks = parseMarkdownBlocks(content);
   return (
     <div className="rk-md">
       {blocks.map((b, idx) => {
         if (b.kind === 'code') {
           return <CodeBlock key={idx} lang={b.lang ?? ''} code={b.text} />;
+        }
+        if (b.kind === 'hr') {
+          return <hr key={idx} className="rk-md-hr" />;
+        }
+        if (b.kind === 'table') {
+          const aligns = b.alignments ?? [];
+          return (
+            <div key={idx} className="rk-md-table-wrap">
+              <table className="rk-md-table">
+                <thead>
+                  <tr>
+                    {(b.headers ?? []).map((h, ci) => (
+                      <th key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
+                        {renderInline(h)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(b.rows ?? []).map((row, ri) => (
+                    <tr key={ri}>
+                      {(b.headers ?? []).map((_, ci) => (
+                        <td key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
+                          {renderInline(row[ci] ?? '')}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
         }
         if (b.kind === 'heading') {
           const cls = `rk-md-h${b.level ?? 3}`;

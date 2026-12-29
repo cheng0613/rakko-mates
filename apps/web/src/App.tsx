@@ -5,8 +5,12 @@ import {
   type HostedAppInstallSummary,
   type PermissionMode,
   type ProjectSourceKind,
+  type QueuedTurnRecord,
   type ReasoningEffort,
   type RuntimeKind,
+  type SessionCheckpointRecord,
+  type SessionSearchHit,
+  type SessionWorkLedger,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -195,6 +199,7 @@ export function App() {
   const [hostedInstalls, setHostedInstalls] = useState<HostedAppInstallSummary[]>([]);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+  const [cmdSearchHits, setCmdSearchHits] = useState<SessionSearchHit[]>([]);
 
   // Left Sidebar Resizable + Mini Rail (210..380px, snap <150px -> 64px)
   const [sbWidth, setSbWidth] = useState(256);
@@ -253,6 +258,9 @@ export function App() {
   const [activeTools, setActiveTools] = useState<Array<{ toolCallId: string; toolName: string }>>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [sessionStats, setSessionStats] = useState<SessionStatsSummary | null>(null);
+  const [workLedger, setWorkLedger] = useState<SessionWorkLedger | null>(null);
+  const [queuedTurns, setQueuedTurns] = useState<QueuedTurnRecord[]>([]);
+  const [checkpoints, setCheckpoints] = useState<SessionCheckpointRecord[]>([]);
 
   // Approvals, questions, audits
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
@@ -530,14 +538,21 @@ export function App() {
   const refreshSessionStats = async (client: RakkoWsClient, sid: string) => {
     if (!sid) {
       setSessionStats(null);
+      setWorkLedger(null);
+      setQueuedTurns([]);
+      setCheckpoints([]);
       return;
     }
-    try {
-      const stats = await client.rpc<SessionStatsSummary>('session-runtime.getSessionStats', { sessionId: sid });
-      setSessionStats(stats);
-    } catch {
-      setSessionStats(null);
-    }
+    const [stats, ledgerRes, queueRes, cpRes] = await Promise.all([
+      client.rpc<SessionStatsSummary>('session-runtime.getSessionStats', { sessionId: sid }).catch(() => null),
+      client.rpc<SessionWorkLedger>('session-runtime.getWorkLedger', { sessionId: sid }).catch(() => null),
+      client.rpc<QueuedTurnRecord[]>('session-runtime.listQueuedTurns', { sessionId: sid }).catch(() => []),
+      client.rpc<SessionCheckpointRecord[]>('session-runtime.listCheckpoints', { sessionId: sid }).catch(() => []),
+    ]);
+    setSessionStats(stats);
+    setWorkLedger(ledgerRes);
+    setQueuedTurns(queueRes);
+    setCheckpoints(cpRes);
   };
 
   const subscribeToSession = (client: RakkoWsClient, sessionId: string) => {
@@ -594,6 +609,14 @@ export function App() {
           setStreamingText('');
           setStreamingThinking('');
           setActiveTools([]);
+        }
+        return;
+      }
+
+      if (ev.topic === 'turn.queue.updated') {
+        const payload = ev.data as { items?: QueuedTurnRecord[] };
+        if (Array.isArray(payload?.items)) {
+          setQueuedTurns(payload.items);
         }
         return;
       }
@@ -762,6 +785,9 @@ export function App() {
     setActiveTools([]);
     setIsStreaming(false);
     setSessionStats(null);
+    setWorkLedger(null);
+    setQueuedTurns([]);
+    setCheckpoints([]);
   };
 
   const handleSelectSession = (sid: string) => {
@@ -947,6 +973,72 @@ export function App() {
   const handleSteerTurn = async (message: string) => {
     if (!clientRef.current || !activeSession) return;
     await clientRef.current.rpc('session-runtime.steerTurn', { sessionId: activeSession.id, message });
+  };
+
+  const handleEnqueueTurn = async (prompt: string, attachments: PromptAttachment[]) => {
+    if (!clientRef.current || !activeSession) return;
+    const res = await clientRef.current.rpc<{ queue: QueuedTurnRecord[] }>('session-runtime.enqueueTurn', {
+      sessionId: activeSession.id,
+      prompt,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    });
+    setQueuedTurns(res.queue);
+  };
+
+  const handleUpdateQueuedTurn = async (queueItemId: string, prompt: string) => {
+    if (!clientRef.current || !activeSession) return;
+    await clientRef.current.rpc('session-runtime.updateQueuedTurn', { queueItemId, prompt });
+    const list = await clientRef.current.rpc<QueuedTurnRecord[]>('session-runtime.listQueuedTurns', {
+      sessionId: activeSession.id,
+    });
+    setQueuedTurns(list);
+  };
+
+  const handleCancelQueuedTurn = async (queueItemId: string) => {
+    if (!clientRef.current || !activeSession) return;
+    await clientRef.current.rpc('session-runtime.cancelQueuedTurn', { queueItemId });
+    const list = await clientRef.current.rpc<QueuedTurnRecord[]>('session-runtime.listQueuedTurns', {
+      sessionId: activeSession.id,
+    });
+    setQueuedTurns(list);
+  };
+
+  const handlePromoteQueuedTurnToSteer = async (queueItemId: string) => {
+    if (!clientRef.current || !activeSession) return;
+    await clientRef.current.rpc('session-runtime.promoteQueuedTurnToSteer', { queueItemId });
+    const list = await clientRef.current.rpc<QueuedTurnRecord[]>('session-runtime.listQueuedTurns', {
+      sessionId: activeSession.id,
+    });
+    setQueuedTurns(list);
+  };
+
+  const handleRewindToCheckpoint = async (
+    checkpointId: string,
+    opts: { restoreFiles: boolean; editedPrompt?: string },
+  ) => {
+    if (!clientRef.current || !activeSession) return;
+    const client = clientRef.current;
+    const sid = activeSession.id;
+    await client.rpc('session-runtime.rewindToCheckpoint', {
+      sessionId: sid,
+      checkpointId,
+      restoreFiles: opts.restoreFiles,
+    });
+    subscribeToSession(client, sid);
+    if (rpOpen && rpActiveTab === 'diff') await refreshDiff(activeSession.workingDir);
+    if (opts.editedPrompt?.trim()) {
+      await handleSendPrompt({
+        prompt: opts.editedPrompt.trim(),
+        harness: activeSession.harness,
+        modelGroup: activeSession.modelGroup,
+        ...(activeSession.reasoningEffort ? { reasoningEffort: activeSession.reasoningEffort } : {}),
+        workingDir: activeSession.workingDir,
+        useWorktree: Boolean(activeSession.worktreeId),
+        ...(activeSession.workspaceDriver ? { workspaceDriver: activeSession.workspaceDriver } : {}),
+        permissionMode: activeSession.permissionMode,
+        attachments: [],
+      });
+    }
   };
 
   const handleInterruptTurn = async () => {
@@ -1137,6 +1229,30 @@ export function App() {
     if (!q) return sessions.slice(0, 8);
     return sessions.filter((s) => s.title.toLowerCase().includes(q) || s.workingDir.toLowerCase().includes(q));
   }, [sessions, cmdQuery]);
+
+  // A3-04: Live FTS5 full-text search across historical session conversations inside Ctrl+K palette
+  useEffect(() => {
+    const q = cmdQuery.trim();
+    if (!cmdOpen || q.length < 2 || !clientRef.current || wsState !== 'connected') {
+      setCmdSearchHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void clientRef.current
+        ?.rpc<SessionSearchHit[]>('session-runtime.searchEvents', { query: q, limit: 8 })
+        .then((hits) => {
+          if (!cancelled) setCmdSearchHits(hits);
+        })
+        .catch(() => {
+          if (!cancelled) setCmdSearchHits([]);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cmdOpen, cmdQuery, wsState]);
 
   const topbarTitle =
     mainView === 'apps'
@@ -2105,9 +2221,17 @@ export function App() {
             pendingApprovals={approvals}
             pendingQuestions={questions}
             sessionStats={sessionStats}
+            workLedger={workLedger}
+            queuedTurns={queuedTurns}
+            checkpoints={checkpoints}
             pendingExternalAttachments={externalAttachments}
             onConsumeExternalAttachments={() => setExternalAttachments([])}
             onSendPrompt={handleSendPrompt}
+            onEnqueueTurn={handleEnqueueTurn}
+            onUpdateQueuedTurn={handleUpdateQueuedTurn}
+            onCancelQueuedTurn={handleCancelQueuedTurn}
+            onPromoteQueuedTurnToSteer={handlePromoteQueuedTurnToSteer}
+            onRewindToCheckpoint={handleRewindToCheckpoint}
             onUpdateSession={handleUpdateSession}
             onCompactSession={handleCompactSession}
             onSteerTurn={handleSteerTurn}
@@ -2719,6 +2843,34 @@ export function App() {
                 <span>切换暖纸浅色 / 暖炭深色主题</span>
                 <span className="font-mono">Theme</span>
               </button>
+              {cmdSearchHits.length > 0 && (
+                <>
+                  <div className="rk-pop-group-label" style={{ marginTop: 4 }}>
+                    对话内容全文检索 (FTS5)
+                  </div>
+                  {cmdSearchHits.map((hit) => (
+                    <button
+                      key={`${hit.sessionId}-${hit.seq}`}
+                      type="button"
+                      className="rk-cmd-item rk-cmd-hit"
+                      onClick={() => {
+                        handleSelectSession(hit.sessionId);
+                        setCmdOpen(false);
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="rk-truncate" style={{ fontWeight: 500 }}>
+                          {hit.sessionTitle}
+                        </div>
+                        <div className="rk-cmd-hit-snippet rk-truncate">{hit.snippet}</div>
+                      </div>
+                      <span className="font-mono">
+                        {hit.role} #{hit.seq}
+                      </span>
+                    </button>
+                  ))}
+                </>
+              )}
               {filteredCmdSessions.length > 0 && (
                 <>
                   <div className="rk-pop-group-label" style={{ marginTop: 4 }}>

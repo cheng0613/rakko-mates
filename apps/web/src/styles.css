@@ -2798,6 +2798,181 @@
   line-height: 1.55;
   color: var(--text-primary);
 }
+.rk-md-hr {
+  border: none;
+  border-top: 1px solid var(--border-default);
+  margin: 12px 0;
+}
+.rk-md-table-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border-default);
+  border-radius: 9px;
+  background: var(--surface-elevated);
+}
+.rk-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.rk-md-table th,
+.rk-md-table td {
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  color: var(--text-primary);
+}
+.rk-md-table th {
+  background: var(--surface-subtle);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rk-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.rk-tok-keyword {
+  color: var(--accent);
+  font-weight: 500;
+}
+.rk-tok-string {
+  color: var(--status-success);
+}
+.rk-tok-comment {
+  color: var(--text-tertiary);
+  font-style: italic;
+}
+.rk-tok-number {
+  color: var(--status-warning);
+}
+.rk-tok-add {
+  color: var(--status-success);
+}
+.rk-tok-del {
+  color: var(--status-danger);
+}
+
+/* Stage A3: Turn Queue Dock, Steer Pill, Rewind Box, Work Ledger Popover & FTS5 Hits */
+.rk-queue-dock {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rk-queue-head {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rk-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-elevated);
+}
+.rk-queue-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.rk-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.rk-steer-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rk-steer-pill:hover {
+  background: var(--accent);
+  color: var(--ink-on-solid);
+}
+.rk-turn-rewind-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 3px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.rk-msg-user-wrap:hover .rk-turn-rewind-bar,
+.rk-msg-user-wrap:focus-within .rk-turn-rewind-bar {
+  opacity: 1;
+}
+.rk-rewind-box {
+  margin-top: 6px;
+  width: 100%;
+  max-width: 560px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rk-rewind-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.rk-ledger-popover {
+  right: 0;
+  bottom: calc(100% + 6px);
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rk-ledger-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rk-ledger-list {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rk-cmd-hit {
+  align-items: flex-start;
+  text-align: left;
+  gap: 10px;
+}
+.rk-cmd-hit-snippet {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  margin-top: 2px;
+}
 
 /* Shared Form & App Hosting Compatibility Classes */
 .rk-input,

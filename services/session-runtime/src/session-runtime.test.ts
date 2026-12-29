@@ -441,4 +441,146 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Stage A3 (A3-01..04): maintains Work Ledger + auto-compaction, manages Turn Queue + Steer split, rewinds checkpoints, and serves synced FTS5/CJK search', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-sr-a3-'));
+    const ctx = makeCtx();
+    const snapshotsCreated: string[] = [];
+    const snapshotsRestored: Array<{ dir: string; ref: string }> = [];
+    let snapSeq = 0;
+
+    // contextWindowOverride = 300 -> Turn 1 = 150 (50%), Turn 2 = 300 (100% >= 0.8 threshold -> triggers auto-compaction!)
+    const fake = new FakeHarnessAdapter({
+      kind: 'pi',
+      contextWindowOverride: 300,
+      scripts: [
+        {
+          delayMs: 80,
+          toolCall: { toolName: 'write_file', input: { path: 'src/ledger-demo.ts' }, ok: true },
+          deltas: ['Implemented ledger module and verified 架构约束.'],
+        },
+        {
+          toolCall: { toolName: 'bash', input: { command: 'pnpm test' }, ok: true },
+          deltas: ['All vitest suites passed after queued follow-up.'],
+        },
+        {
+          deltas: ['Rewound branch answer with fresh context.'],
+        },
+      ],
+    });
+    const repo = new SessionRuntimeRepository(':memory:');
+    const queueSnapshots: Array<number> = [];
+    const svc = createSessionRuntimeService({
+      repository: repo,
+      adapters: { pi: fake },
+      autoCompactThresholdRatio: 0.8,
+      checkpointHooks: {
+        createSnapshot: async (dir) => {
+          snapSeq += 1;
+          const ref = `${String(snapSeq).padStart(40, 'a')}`;
+          snapshotsCreated.push(`${dir}:${ref}`);
+          return ref;
+        },
+        restoreSnapshot: async (dir, ref) => {
+          snapshotsRestored.push({ dir, ref });
+          return true;
+        },
+      },
+      onQueueUpdated: (_sid, items) => queueSnapshots.push(items.length),
+    });
+
+    try {
+      const s = await svc.createSession(ctx, { title: 'Stage A3 Depth Session', harness: 'pi', workingDir: tmpDir });
+
+      // Start Turn 1 (slow) while enqueuing Q1, Q2, Q3
+      const turn1Promise = svc.sendTurn(ctx, { sessionId: s.id, prompt: 'First turn: implement ledger' });
+      const q1 = await svc.enqueueTurn(ctx, { sessionId: s.id, prompt: 'Steer me immediately' });
+      const q2 = await svc.enqueueTurn(ctx, { sessionId: s.id, prompt: 'Follow-up run tests' });
+      const q3 = await svc.enqueueTurn(ctx, { sessionId: s.id, prompt: 'Cancel me' });
+      expect(q1.dispatchedImmediately).toBe(false);
+      expect(await svc.listQueuedTurns(ctx, { sessionId: s.id })).toHaveLength(3);
+
+      // Edit Q2, cancel Q3, promote Q1 -> Steer
+      const editedQ2 = await svc.updateQueuedTurn(ctx, {
+        queueItemId: q2.item.id,
+        prompt: 'Follow-up run vitest suite',
+      });
+      expect(editedQ2.prompt).toBe('Follow-up run vitest suite');
+
+      await svc.cancelQueuedTurn(ctx, { queueItemId: q3.item.id });
+      await expect(svc.cancelQueuedTurn(ctx, { queueItemId: q3.item.id })).rejects.toMatchObject({
+        code: 'ALREADY_DISPATCHED',
+      });
+
+      const promoted = await svc.promoteQueuedTurnToSteer(ctx, { queueItemId: q1.item.id });
+      expect(promoted).toEqual({ promoted: true, accepted: true });
+      expect(fake.receivedSteers).toContain('Steer me immediately');
+
+      // Wait for Turn 1 + auto-drained Q2 to finish
+      await turn1Promise;
+      const drainDeadline = Date.now() + 2500;
+      while (fake.receivedPrompts.length < 2 && Date.now() < drainDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      // Wait for Q2 turn to fully settle (auto-compaction runs post-turn 2)
+      const settleDeadline = Date.now() + 2500;
+      while (
+        ((await svc.getSessionRunState(ctx, { sessionId: s.id })).running ||
+          fake.receivedCompactInstructions.length === 0) &&
+        Date.now() < settleDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(fake.receivedPrompts[1]).toBe('Follow-up run vitest suite');
+      expect(await svc.listQueuedTurns(ctx, { sessionId: s.id })).toHaveLength(0);
+      expect(queueSnapshots.length).toBeGreaterThanOrEqual(4);
+
+      // A3-01: Verify Work Ledger & automatic compaction occurred on Turn 2
+      const ledger = await svc.getWorkLedger(ctx, { sessionId: s.id });
+      expect(ledger.filesTouched).toContain('src/ledger-demo.ts');
+      expect(ledger.commandsRun).toContain('pnpm test');
+      expect(ledger.compactedCount).toBe(1);
+      expect(fake.receivedCompactInstructions[0]).toContain('src/ledger-demo.ts');
+
+      // A3-04: FTS5 English + Chinese substring search across session events
+      const enHits = await svc.searchEvents(ctx, { query: 'vitest', sessionId: s.id });
+      expect(enHits.length).toBeGreaterThanOrEqual(1);
+      expect(enHits[0]?.sessionId).toBe(s.id);
+
+      const zhHits = await svc.searchEvents(ctx, { query: '架构约束' });
+      expect(zhHits.some((h) => h.sessionId === s.id)).toBe(true);
+
+      // A3-03: Checkpoints recorded before Turn 1 & Turn 2 -> rewind to Turn 2 checkpoint with file restore
+      const cps = await svc.listCheckpoints(ctx, { sessionId: s.id });
+      expect(cps).toHaveLength(2);
+      const cp2 = cps[1]!;
+      expect(cp2.gitRef).toBeTruthy();
+
+      const rewound = await svc.rewindToCheckpoint(ctx, {
+        sessionId: s.id,
+        checkpointId: cp2.id,
+        restoreFiles: true,
+      });
+      expect(rewound.rewoundToSeq).toBe(cp2.seq);
+      expect(rewound.deletedEvents).toBeGreaterThan(0);
+      expect(rewound.restoredFiles).toBe(true);
+      expect(snapshotsRestored).toEqual([{ dir: tmpDir, ref: cp2.gitRef! }]);
+
+      // FTS5 index must stay synced after rewind (Turn 2-only keyword 'vitest' is gone, Turn 1 '架构约束' remains)
+      const afterRewindVitest = await svc.searchEvents(ctx, { query: 'vitest', sessionId: s.id });
+      expect(afterRewindVitest).toHaveLength(0);
+      const afterRewindZh = await svc.searchEvents(ctx, { query: '架构约束', sessionId: s.id });
+      expect(afterRewindZh.length).toBeGreaterThanOrEqual(1);
+
+      // Rebuilt Pi handle on next turn receives Work Ledger + Rewind Notice
+      await svc.sendTurn(ctx, { sessionId: s.id, prompt: 'Alternative second turn' });
+      expect(fake.receivedSystemAppendices.at(-1)).toContain('src/ledger-demo.ts');
+      expect(fake.receivedPrompts.at(-1)).toContain('[Rakko Rewind Notice]');
+      expect(fake.receivedPrompts.at(-1)).toContain('Alternative second turn');
+    } finally {
+      await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

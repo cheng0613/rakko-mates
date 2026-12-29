@@ -11,3 +11,4 @@ export function createDefaultSoloPiRuntimeManager(repoRoot: string, dataDir: str
 
 export * from './db.js';
 export * from './daemon.js';
+export * from './ops-cli.js';
