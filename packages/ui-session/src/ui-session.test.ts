@@ -68,4 +68,47 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
     expect(diffTokens.some((t) => t.kind === 'del' && t.text.startsWith('-old'))).toBe(true);
     expect(diffTokens.some((t) => t.kind === 'add' && t.text.startsWith('+new'))).toBe(true);
   });
+
+  it('never stalls or loops on streaming partial headings, complex code fences, or any character prefix', () => {
+    const edgeInputs = [
+      '## ',
+      '### ',
+      '```ts:src/app.ts\nconst x = 1;\n```',
+      '````markdown title="nested"\n```js\n1\n```\n````',
+      '| a | b |\n|---|',
+      '> ',
+      '- ',
+      '1. ',
+    ];
+    for (const sample of edgeInputs) {
+      const blocks = parseMarkdownBlocks(sample);
+      expect(blocks.length).toBeGreaterThan(0);
+    }
+
+    const streamingDoc = [
+      '## 《年度复盘》要点汇总',
+      '',
+      '### 一、项目清单',
+      '',
+      '| # | 项目 | 状态 |',
+      '|---|---|---|',
+      '| 1 | AI 平台 | 已上线 |',
+      '',
+      '```ts:demo.ts title="example"',
+      'export const ok = true;',
+      '```',
+      '',
+      '> 结论：**可复用**',
+      '',
+      '- 条目 A',
+      '1. 步骤 1',
+      '---',
+    ].join('\n');
+
+    // Simulate token-by-token streaming from 1 char to full document
+    for (let len = 1; len <= streamingDoc.length; len += 1) {
+      const blocks = parseMarkdownBlocks(streamingDoc.slice(0, len));
+      expect(blocks.length).toBeLessThanOrEqual(len + 1);
+    }
+  });
 });

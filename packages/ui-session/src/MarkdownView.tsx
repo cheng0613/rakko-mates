@@ -57,13 +57,14 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Fenced code block ```lang
-    const fence = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+    // Fenced code block ```lang (including info strings and 4+ backticks)
+    const fence = line.match(/^(`{3,})(.*)$/);
     if (fence) {
-      const lang = fence[1] || '';
+      const fenceTicks = fence[1]!;
+      const lang = (fence[2] ?? '').trim().split(/\s+/)[0] ?? '';
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i]!.startsWith('```')) {
+      while (i < lines.length && !lines[i]!.startsWith(fenceTicks)) {
         codeLines.push(lines[i]!);
         i += 1;
       }
@@ -95,8 +96,8 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       }
     }
 
-    // Heading #..####
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    // Heading #..#### (allows empty text during streaming, e.g. "## ")
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
       blocks.push({ kind: 'heading', level: heading[1]!.length, text: heading[2]! });
       i += 1;
@@ -136,9 +137,12 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Paragraph until next blank or block boundary
+    // Paragraph: always consume at least one line so mismatched/partial syntax can never infinite-loop
     const pLines: string[] = [];
-    while (
+    do {
+      pLines.push(lines[i]!);
+      i += 1;
+    } while (
       i < lines.length &&
       lines[i]!.trim() !== '' &&
       !lines[i]!.startsWith('```') &&
@@ -148,10 +152,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       !lines[i]!.startsWith('> ') &&
       !/^\s*[-*]\s+/.test(lines[i]!) &&
       !/^\s*\d+\.\s+/.test(lines[i]!)
-    ) {
-      pLines.push(lines[i]!);
-      i += 1;
-    }
+    );
     blocks.push({ kind: 'paragraph', text: pLines.join('\n') });
   }
 
