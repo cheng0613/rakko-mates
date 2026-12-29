@@ -4157,3 +4157,226 @@
   display: flex;
   flex-direction: column;
 }
+
+/* =========================================================
+   Stage B2 · LoopForge SOP Visual Workbench (@rakko/ui-workflow)
+   ========================================================= */
+.rk-wf-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  overflow: hidden;
+}
+.rk-wf-topbar {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.rk-wf-notice {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 4px 10px;
+  max-width: 420px;
+}
+.rk-wf-designer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.rk-wf-left-rail {
+  width: 230px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+.rk-wf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rk-wf-list-item {
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rk-wf-list-item.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.rk-wf-palette {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.rk-wf-canvas-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.rk-wf-toolbar {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rk-wf-canvas-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.rk-wf-flow-wrap {
+  flex: 1;
+  min-width: 300px;
+  min-height: 320px;
+  background: var(--surface);
+}
+.rk-wf-flow-wrap .react-flow__controls button {
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  border-color: var(--border-default);
+}
+.rk-wf-yaml-pane {
+  width: 340px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rk-wf-yaml-editor {
+  flex: 1;
+  min-height: 240px;
+  width: 100%;
+  resize: none;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  padding: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  outline: none;
+}
+.rk-wf-inspector {
+  width: 280px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+.rk-wf-field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.rk-wf-node {
+  min-width: 175px;
+  max-width: 220px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rk-wf-node.selected {
+  border-color: var(--accent);
+}
+.rk-wf-node.st-succeeded {
+  border-color: var(--status-success);
+}
+.rk-wf-node.st-failed {
+  border-color: var(--status-danger);
+}
+.rk-wf-node.st-waiting_human {
+  border-color: var(--status-warning);
+}
+.rk-wf-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rk-wf-node-kind {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+.rk-wf-node-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.rk-wf-node-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.rk-wf-handle {
+  width: 8px;
+  height: 8px;
+  background: var(--accent);
+  border: 1px solid var(--surface-elevated);
+}
+.rk-wf-runs-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.rk-wf-run-detail {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.rk-wf-two-col {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+  align-items: start;
+}

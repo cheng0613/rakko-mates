@@ -18,6 +18,7 @@
   "dependencies": {
     "@rakko/contracts": "workspace:*",
     "@rakko/service-kit": "workspace:*",
+    "@rakko/state-machines": "workspace:*",
     "zod": "^3.24.4"
   }
 }

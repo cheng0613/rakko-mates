@@ -1,0 +1,272 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { WorkflowDslV1Schema, type RequestContext, type WorkflowDslV1 } from '@rakko/contracts';
+import { HttpRpcTransport } from '@rakko/service-kit';
+import {
+  WorkflowOrchestratorRepository,
+  createWorkflowOrchestratorService,
+  workflowDslToYaml,
+  yamlToWorkflowDsl,
+} from './index.js';
+import { startWorkflowOrchestratorServer } from './server.js';
+
+function makeCtx(overrides?: Partial<RequestContext>): RequestContext {
+  return {
+    traceId: 'tr_wf_test',
+    orgId: 'org_solo',
+    workspaceId: 'ws_solo',
+    actorUserId: 'usr_solo',
+    actorRole: 'owner',
+    ...overrides,
+  };
+}
+
+describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine)', () => {
+  it('WT-01 & WT-02: round-trips Workflow DSL v1 <-> YAML losslessly and rejects unbounded DAG cycles', async () => {
+    const dsl: WorkflowDslV1 = WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug: 'feature-sop', name: 'Feature Delivery SOP', version: 1, visibility: 'workspace' },
+      inputs: { requirement: { type: 'string', required: true } },
+      nodes: [
+        { id: 'plan', type: 'teammate_agent', label: 'Plan', config: { prompt: 'Plan {{ inputs.requirement }}' }, ui: { x: 40, y: 120 } },
+        { id: 'build', type: 'orca_team', label: 'Build', config: { goal: '{{ nodes.plan.output.text }}' }, ui: { x: 320, y: 120 } },
+        { id: 'test', type: 'deterministic', label: 'Test', config: { kind: 'script', command: 'echo ok' }, ui: { x: 600, y: 120 } },
+        { id: 'gate', type: 'human_gate', label: 'Review', config: { mode: 'approve_reject' }, ui: { x: 880, y: 120 } },
+      ],
+      edges: [
+        { from: 'plan', to: 'build' },
+        { from: 'build', to: 'test' },
+        { from: 'test', to: 'gate' },
+        { from: 'gate', to: 'build', condition: 'loop:rework' },
+      ],
+    });
+
+    const yamlText = workflowDslToYaml(dsl);
+    const roundTripped = yamlToWorkflowDsl(yamlText);
+    expect(roundTripped).toEqual(dsl);
+
+    // Unbounded cycle without loop: prefix MUST throw DAG_CYCLE_DETECTED
+    const badYaml = workflowDslToYaml({
+      ...dsl,
+      edges: [
+        { from: 'plan', to: 'build' },
+        { from: 'build', to: 'plan' },
+      ],
+    });
+    expect(() => yamlToWorkflowDsl(badYaml)).toThrowError(/Cycle detected/);
+  });
+
+  it('WT-03 & WT-11: persists checkpoints across restart, supports human_gate reject_to_node preserving workspace files & sibling branches, deterministic exit-code gating, Preview extraction, and workspaceRunId borrowing', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-wf-b2-'));
+    const dbFile = path.join(tmpDir, 'wf.sqlite');
+    const workDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.writeFileSync(path.join(workDir, 'keep-me.txt'), 'preserved across rework\n', 'utf8');
+
+    const executedNodes: string[] = [];
+    let scriptShouldFail = true;
+
+    const makeRuntime = () => ({
+      async runAgentNode(_ctx: RequestContext, input: { nodeId: string; prompt: string }) {
+        executedNodes.push(input.nodeId);
+        return { text: `output-of-${input.nodeId}`, output: { summary: `ok-${input.nodeId}` }, costMicros: 1000 };
+      },
+      async runShellCommand(_ctx: RequestContext, input: { command: string }) {
+        executedNodes.push('test_gate');
+        if (scriptShouldFail) {
+          return { exitCode: 1, stdout: '', stderr: 'unit test failed' };
+        }
+        return { exitCode: 0, stdout: 'all tests green', stderr: '' };
+      },
+      async extractPreviewToSandbox(_ctx: RequestContext, input: { nodeId: string; title: string }) {
+        executedNodes.push(input.nodeId);
+        return { previewUrl: `http://127.0.0.1:3742/apps/preview-${input.nodeId}`, assetUri: 'asset://prj_1/ast_prev' };
+      },
+    });
+
+    const dsl = WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug: 'loopforge-flow', name: 'LoopForge Pipeline' },
+      nodes: [
+        { id: 'plan', type: 'teammate_agent', config: { prompt: 'Design feature' } },
+        { id: 'docs_branch', type: 'teammate_agent', config: { prompt: 'Write docs' } },
+        { id: 'code_branch', type: 'teammate_agent', config: { prompt: 'Implement code' } },
+        { id: 'test_gate', type: 'deterministic', config: { kind: 'script', command: 'pnpm test' } },
+        { id: 'preview', type: 'deterministic', config: { kind: 'preview_extract', title: 'UI Preview', htmlContent: '<h1>Hi</h1>' } },
+        { id: 'review_gate', type: 'human_gate', config: { mode: 'diff_review' } },
+        { id: 'finish', type: 'control', config: { kind: 'pass' } },
+      ],
+      edges: [
+        { from: 'plan', to: 'docs_branch' },
+        { from: 'plan', to: 'code_branch' },
+        { from: 'code_branch', to: 'test_gate' },
+        { from: 'test_gate', to: 'preview' },
+        { from: 'docs_branch', to: 'review_gate' },
+        { from: 'preview', to: 'review_gate' },
+        { from: 'review_gate', to: 'finish', condition: "decision == 'approved'" },
+        { from: 'review_gate', to: 'code_branch', condition: 'loop:rework' },
+      ],
+    });
+
+    const ctx = makeCtx();
+    try {
+      const repo1 = new WorkflowOrchestratorRepository(dbFile);
+      const svc1 = createWorkflowOrchestratorService({ repository: repo1, runtime: makeRuntime() });
+      await svc1.saveWorkflow(ctx, { definition: dsl, publish: true });
+
+      // 1. First run fails deterministically at test_gate (exitCode=1) while docs_branch succeeded!
+      const run1 = await svc1.startRun(ctx, { slugOrId: 'loopforge-flow', workingDir: workDir });
+      expect(run1.run.status).toBe('failed');
+      expect(run1.steps.find((s) => s.nodeId === 'docs_branch')?.status).toBe('succeeded');
+      expect(run1.steps.find((s) => s.nodeId === 'test_gate')?.status).toBe('failed');
+
+      // Borrow workspace via workspaceRunId, fix code, close & simulate daemon restart!
+      const bound = await svc1.bindWorkspaceRun(ctx, { runId: run1.run.id, workspaceRunId: 'ses_borrowed_1' });
+      expect(bound.workspaceRunId).toBe('ses_borrowed_1');
+      repo1.close();
+
+      // 2. WT-03: Reopen on same SQLite DB after restart -> resumeRun skips plan & docs_branch & code_branch!
+      scriptShouldFail = false;
+      executedNodes.length = 0;
+      const repo2 = new WorkflowOrchestratorRepository(dbFile);
+      const svc2 = createWorkflowOrchestratorService({ repository: repo2, runtime: makeRuntime() });
+      const resumed = await svc2.resumeRun(ctx, { runId: run1.run.id });
+      expect(resumed.run.status).toBe('waiting_human');
+      expect(resumed.run.pendingGateNodeId).toBe('review_gate');
+      expect(executedNodes).toEqual(['test_gate', 'preview']); // plan/docs/code NOT re-executed!
+      expect(resumed.run.previewUrls).toContain('http://127.0.0.1:3742/apps/preview-preview');
+
+      // 3. WT-11: human_gate reject_to_node('code_branch') reworks ONLY code_branch -> test_gate -> preview -> review_gate,
+      //    preserving docs_branch Checkpoint AND workspace files on disk!
+      executedNodes.length = 0;
+      const reworked = await svc2.resolveHumanGate(ctx, {
+        runId: run1.run.id,
+        decision: 'reject_to_node',
+        targetNodeId: 'code_branch',
+        comment: 'Please tighten error handling',
+      });
+      expect(reworked.run.status).toBe('waiting_human');
+      expect(executedNodes).toEqual(['code_branch', 'test_gate', 'preview']); // docs_branch & plan untouched!
+      expect(fs.readFileSync(path.join(workDir, 'keep-me.txt'), 'utf8')).toContain('preserved across rework');
+
+      // 4. Approve human_gate -> finish succeeds!
+      const done = await svc2.resolveHumanGate(ctx, {
+        runId: run1.run.id,
+        decision: 'approve',
+        comment: 'LGTM',
+      });
+      expect(done.run.status).toBe('succeeded');
+      repo2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('WT-04 & WT-05: supports $0 Replay-from-Node Checkpoint reuse, CALL_DEPTH_EXCEEDED guard, and BUDGET_CAP_EXCEEDED freeze + resume', async () => {
+    const repo = new WorkflowOrchestratorRepository(':memory:');
+    const executed: string[] = [];
+    const svc = createWorkflowOrchestratorService({
+      repository: repo,
+      runtime: {
+        async runAgentNode(_ctx, input) {
+          executed.push(`${input.nodeId}:${input.prompt}`);
+          return { text: `res:${input.prompt}`, costMicros: 50_000 };
+        },
+        async runOrcaTeamNode(_ctx, input) {
+          executed.push(`orca:${input.nodeId}:depth=${input.callContext.callStackDepth}`);
+          return { teamId: 'tm_sub', summary: 'sub team ok', costMicros: 20_000 };
+        },
+      },
+    });
+    const ctx = makeCtx();
+
+    try {
+      const dsl = WorkflowDslV1Schema.parse({
+        apiVersion: 'rakko.dev/v1',
+        kind: 'Workflow',
+        metadata: { slug: 'replay-flow', name: 'Replay Flow' },
+        limits: { maxBudgetUsd: 1, maxCallDepth: 3 },
+        nodes: [
+          { id: 'step1', type: 'teammate_agent', config: { prompt: 'A' } },
+          { id: 'step2', type: 'teammate_agent', config: { prompt: 'B' } },
+          { id: 'step3', type: 'orca_team', config: { goal: '{{ nodes.step2.output.text }}' } },
+        ],
+        edges: [
+          { from: 'step1', to: 'step2' },
+          { from: 'step2', to: 'step3' },
+        ],
+      });
+      await svc.saveWorkflow(ctx, { definition: dsl, publish: true });
+
+      const baseRun = await svc.startRun(ctx, { slugOrId: 'replay-flow' });
+      expect(baseRun.run.status).toBe('succeeded');
+      expect(baseRun.run.spentMicros).toBe(120_000);
+
+      // WT-04: Replay from step2 with override prompt -> step1 is reused at $0 cost!
+      executed.length = 0;
+      const replayed = await svc.replayFromNode(ctx, {
+        parentRunId: baseRun.run.id,
+        fromNodeId: 'step2',
+        overrideConfig: { prompt: 'B-v2' },
+      });
+      expect(replayed.run.status).toBe('succeeded');
+      expect(replayed.run.parentRunId).toBe(baseRun.run.id);
+      expect(replayed.run.replayFromNodeId).toBe('step2');
+      const step1Reused = replayed.steps.find((s) => s.nodeId === 'step1')!;
+      expect(step1Reused.reusedFromStepId).toBeTruthy();
+      expect(step1Reused.costMicros).toBe(0);
+      expect(executed).toEqual(['step2:B-v2', 'orca:step3:depth=1']);
+      expect(replayed.run.spentMicros).toBe(70_000);
+
+      // WT-05 (Part A): Call depth exceeded (depth 3 -> 4) rejected with CALL_DEPTH_EXCEEDED
+      await expect(
+        svc.startRun(
+          makeCtx({
+            callContext: { rootRunId: 'wfr_root', callStackDepth: 3, maxCallDepth: 3 },
+          }),
+          { slugOrId: 'replay-flow' },
+        ),
+      ).rejects.toMatchObject({ code: 'CALL_DEPTH_EXCEEDED' });
+
+      // WT-05 (Part B): Tight budget freezes run into waiting_human rather than dropping state; top-up resumes cleanly!
+      const tight = await svc.startRun(ctx, { slugOrId: 'replay-flow', budgetCapMicros: 50_000 });
+      expect(tight.run.status).toBe('waiting_human');
+      expect(tight.run.error).toContain('exhausted budget');
+      const toppedUp = await svc.resumeRun(ctx, { runId: tight.run.id, extraBudgetMicros: 200_000 });
+      expect(toppedUp.run.status).toBe('succeeded');
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('SVC-05: boots independently via server.ts, passes /healthz, and serves HttpRpcTransport calls', async () => {
+    const handle = await startWorkflowOrchestratorServer({ internalSecret: 'sec_wf_test' });
+    try {
+      const health = await fetch(`${handle.baseUrl}/healthz`).then((r) => r.json());
+      expect(health).toEqual({ ok: true, service: 'workflow-orchestrator' });
+
+      const rpc = new HttpRpcTransport({
+        baseUrls: { 'workflow-orchestrator': handle.baseUrl },
+        internalSecret: 'sec_wf_test',
+      });
+      const ctx = makeCtx();
+      const saved = await rpc.invoke<{ workflow: { id: string; slug: string } }>('workflow-orchestrator', 'saveWorkflow', ctx, {
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'smoke-sop', name: 'Smoke SOP' },
+          nodes: [{ id: 'n1', type: 'control', config: { kind: 'pass' } }],
+          edges: [],
+        },
+      });
+      expect(saved.workflow.id).toMatch(/^wf_/);
+      expect(saved.workflow.slug).toBe('smoke-sop');
+    } finally {
+      await handle.close();
+    }
+  });
+});

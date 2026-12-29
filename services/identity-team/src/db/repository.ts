@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ID_PREFIXES, createPrefixedId } from '@rakko/contracts';
+import {
+  ID_PREFIXES,
+  createPrefixedId,
+  type TeamBlueprintRecord,
+  type TeammateRecord,
+} from '@rakko/contracts';
 
 export interface SoloTenantRecord {
   orgId: string;
@@ -100,6 +105,36 @@ export class IdentityTeamRepository {
         lease_token TEXT NOT NULL,
         expires_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS id_teammates (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        visibility TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, slug, version)
+      );
+      CREATE INDEX IF NOT EXISTS idx_id_teammates_ws_slug ON id_teammates(workspace_id, slug, version DESC);
+
+      CREATE TABLE IF NOT EXISTS id_team_blueprints (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        visibility TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, slug, version)
+      );
+      CREATE INDEX IF NOT EXISTS idx_id_blueprints_ws_slug ON id_team_blueprints(workspace_id, slug, version DESC);
 
       CREATE TABLE IF NOT EXISTS id_outbox_events (
         id TEXT PRIMARY KEY,
@@ -286,6 +321,168 @@ export class IdentityTeamRepository {
 
   deleteLease(resourceKey: string): void {
     this.db.prepare('DELETE FROM id_control_leases WHERE resource_key = ?').run(resourceKey);
+  }
+
+  // --- B2-02: Versioned Digital Teammates & TeamBlueprints ---
+
+  upsertTeammate(
+    input: Omit<TeammateRecord, 'id' | 'version' | 'createdAtMs' | 'updatedAtMs'>,
+  ): TeammateRecord {
+    const now = Date.now();
+    const latest = this.db
+      .prepare('SELECT MAX(version) AS max_ver FROM id_teammates WHERE workspace_id = ? AND slug = ?')
+      .get(input.workspaceId, input.slug) as { max_ver?: number | null } | undefined;
+    const version = Number(latest?.max_ver ?? 0) + 1;
+    const record: TeammateRecord = {
+      ...input,
+      id: createPrefixedId(ID_PREFIXES.teammate, now),
+      version,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO id_teammates(id, org_id, workspace_id, slug, version, visibility, spec_json, created_by, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.orgId,
+        record.workspaceId,
+        record.slug,
+        record.version,
+        record.visibility,
+        JSON.stringify(record),
+        record.createdBy,
+        record.createdAtMs,
+        record.updatedAtMs,
+      );
+    return record;
+  }
+
+  listTeammates(workspaceId: string, opts?: { includeAllVersions?: boolean }): TeammateRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT spec_json FROM id_teammates
+         WHERE workspace_id = ?
+         ORDER BY slug ASC, version DESC`,
+      )
+      .all(workspaceId) as Array<{ spec_json: string }>;
+    const parsed = rows.map((r) => JSON.parse(r.spec_json) as TeammateRecord);
+    if (opts?.includeAllVersions) return parsed;
+    const seen = new Set<string>();
+    const latest: TeammateRecord[] = [];
+    for (const item of parsed) {
+      if (seen.has(item.slug)) continue;
+      seen.add(item.slug);
+      latest.push(item);
+    }
+    return latest;
+  }
+
+  getTeammate(workspaceId: string, slugOrId: string, version?: number): TeammateRecord | undefined {
+    const row = version
+      ? (this.db
+          .prepare(
+            `SELECT spec_json FROM id_teammates
+             WHERE workspace_id = ? AND (slug = ? OR id = ?) AND version = ? LIMIT 1`,
+          )
+          .get(workspaceId, slugOrId, slugOrId, version) as { spec_json: string } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT spec_json FROM id_teammates
+             WHERE workspace_id = ? AND (slug = ? OR id = ?)
+             ORDER BY version DESC LIMIT 1`,
+          )
+          .get(workspaceId, slugOrId, slugOrId) as { spec_json: string } | undefined);
+    return row ? (JSON.parse(row.spec_json) as TeammateRecord) : undefined;
+  }
+
+  deleteTeammate(workspaceId: string, slugOrId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM id_teammates WHERE workspace_id = ? AND (slug = ? OR id = ?)')
+      .run(workspaceId, slugOrId, slugOrId);
+    return Number(res.changes) > 0;
+  }
+
+  upsertTeamBlueprint(
+    input: Omit<TeamBlueprintRecord, 'id' | 'version' | 'createdAtMs' | 'updatedAtMs'>,
+  ): TeamBlueprintRecord {
+    const now = Date.now();
+    const latest = this.db
+      .prepare('SELECT MAX(version) AS max_ver FROM id_team_blueprints WHERE workspace_id = ? AND slug = ?')
+      .get(input.workspaceId, input.slug) as { max_ver?: number | null } | undefined;
+    const version = Number(latest?.max_ver ?? 0) + 1;
+    const record: TeamBlueprintRecord = {
+      ...input,
+      id: createPrefixedId(ID_PREFIXES.teamBlueprint, now),
+      version,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO id_team_blueprints(id, org_id, workspace_id, slug, version, visibility, spec_json, created_by, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.orgId,
+        record.workspaceId,
+        record.slug,
+        record.version,
+        record.visibility,
+        JSON.stringify(record),
+        record.createdBy,
+        record.createdAtMs,
+        record.updatedAtMs,
+      );
+    return record;
+  }
+
+  listTeamBlueprints(workspaceId: string, opts?: { includeAllVersions?: boolean }): TeamBlueprintRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT spec_json FROM id_team_blueprints
+         WHERE workspace_id = ?
+         ORDER BY slug ASC, version DESC`,
+      )
+      .all(workspaceId) as Array<{ spec_json: string }>;
+    const parsed = rows.map((r) => JSON.parse(r.spec_json) as TeamBlueprintRecord);
+    if (opts?.includeAllVersions) return parsed;
+    const seen = new Set<string>();
+    const latest: TeamBlueprintRecord[] = [];
+    for (const item of parsed) {
+      if (seen.has(item.slug)) continue;
+      seen.add(item.slug);
+      latest.push(item);
+    }
+    return latest;
+  }
+
+  getTeamBlueprint(workspaceId: string, slugOrId: string, version?: number): TeamBlueprintRecord | undefined {
+    const row = version
+      ? (this.db
+          .prepare(
+            `SELECT spec_json FROM id_team_blueprints
+             WHERE workspace_id = ? AND (slug = ? OR id = ?) AND version = ? LIMIT 1`,
+          )
+          .get(workspaceId, slugOrId, slugOrId, version) as { spec_json: string } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT spec_json FROM id_team_blueprints
+             WHERE workspace_id = ? AND (slug = ? OR id = ?)
+             ORDER BY version DESC LIMIT 1`,
+          )
+          .get(workspaceId, slugOrId, slugOrId) as { spec_json: string } | undefined);
+    return row ? (JSON.parse(row.spec_json) as TeamBlueprintRecord) : undefined;
+  }
+
+  deleteTeamBlueprint(workspaceId: string, slugOrId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM id_team_blueprints WHERE workspace_id = ? AND (slug = ? OR id = ?)')
+      .run(workspaceId, slugOrId, slugOrId);
+    return Number(res.changes) > 0;
   }
 
   close(): void {

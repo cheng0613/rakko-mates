@@ -4,7 +4,16 @@ import {
   RakkoError,
   createPrefixedId,
   type ActorRole,
+  type PermissionMode,
   type RequestContext,
+  type RuntimeKind,
+  type TeamBlueprintMember,
+  type TeamBlueprintRecord,
+  type TeammateModelPolicy,
+  type TeammateRecord,
+  type TeammateRoleCategory,
+  type TeammateWorktreeMode,
+  type WorkflowVisibility,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
 import {
@@ -58,6 +67,59 @@ export interface IdentityTeamService {
     input: { action: string; resourceType: string; resourceId: string; metadata?: Record<string, unknown> },
   ): Promise<AuditLogEntry>;
   listAuditLogs(ctx: RequestContext, input?: { limit?: number }): Promise<AuditLogEntry[]>;
+
+  // B2-02: AI Digital Teammates & TeamBlueprints
+  upsertTeammate(
+    ctx: RequestContext,
+    input: {
+      slug: string;
+      displayName: string;
+      avatar?: string | undefined;
+      roleCategory?: TeammateRoleCategory | undefined;
+      visibility?: WorkflowVisibility | undefined;
+      personaPrompt: string;
+      defaultHarness?: RuntimeKind | undefined;
+      modelPolicy?: Partial<TeammateModelPolicy> | undefined;
+      permissionMode?: PermissionMode | undefined;
+      worktreeMode?: TeammateWorktreeMode | undefined;
+      boundSkills?: string[] | undefined;
+      allowedMcpTools?: string[] | '*' | undefined;
+      cuaEnabled?: boolean | undefined;
+      readProjectMemory?: boolean | undefined;
+      writeProjectMemory?: boolean | undefined;
+      dedicatedMemoryScope?: string | undefined;
+    },
+  ): Promise<TeammateRecord>;
+  listTeammates(ctx: RequestContext, input?: { includeAllVersions?: boolean | undefined }): Promise<TeammateRecord[]>;
+  getTeammate(
+    ctx: RequestContext,
+    input: { slugOrId: string; version?: number | undefined },
+  ): Promise<TeammateRecord>;
+  deleteTeammate(ctx: RequestContext, input: { slugOrId: string }): Promise<{ deleted: boolean }>;
+
+  upsertTeamBlueprint(
+    ctx: RequestContext,
+    input: {
+      slug: string;
+      name: string;
+      description?: string | undefined;
+      visibility?: WorkflowVisibility | undefined;
+      leadTeammateSlug?: string | undefined;
+      members: TeamBlueprintMember[];
+      defaultBudgetCapMicros?: number | undefined;
+      defaultBatchWindowMs?: number | undefined;
+      collaborationRules?: string | undefined;
+    },
+  ): Promise<TeamBlueprintRecord>;
+  listTeamBlueprints(
+    ctx: RequestContext,
+    input?: { includeAllVersions?: boolean | undefined },
+  ): Promise<TeamBlueprintRecord[]>;
+  getTeamBlueprint(
+    ctx: RequestContext,
+    input: { slugOrId: string; version?: number | undefined },
+  ): Promise<TeamBlueprintRecord>;
+  deleteTeamBlueprint(ctx: RequestContext, input: { slugOrId: string }): Promise<{ deleted: boolean }>;
 }
 
 export function createIdentityTeamService(deps: IdentityTeamServiceDeps): IdentityTeamService {
@@ -243,6 +305,185 @@ export function createIdentityTeamService(deps: IdentityTeamServiceDeps): Identi
     async listAuditLogs(ctx, input) {
       return repository.listAuditLogs(ctx.workspaceId, input?.limit ?? 50);
     },
+
+    // --- B2-02: AI Digital Teammates & TeamBlueprints ---
+
+    async upsertTeammate(ctx, input) {
+      if (ROLE_RANK[ctx.actorRole] < ROLE_RANK.builder) {
+        throw new RakkoError('FORBIDDEN', 'Requires builder role or above to author teammates', { traceId: ctx.traceId });
+      }
+      const visibility = input.visibility ?? 'workspace';
+      if (visibility === 'org' && ROLE_RANK[ctx.actorRole] < ROLE_RANK.admin) {
+        throw new RakkoError('FORBIDDEN', 'Only admin or owner can publish org-wide teammates', { traceId: ctx.traceId });
+      }
+      const slug = input.slug
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (slug.length < 2) {
+        throw new RakkoError('INVALID_PARAMS', `Invalid teammate slug "${input.slug}"`, { traceId: ctx.traceId });
+      }
+      const rec = repository.upsertTeammate({
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        slug,
+        displayName: input.displayName.trim() || slug,
+        ...(input.avatar ? { avatar: input.avatar } : {}),
+        roleCategory: input.roleCategory ?? 'developer',
+        visibility,
+        personaPrompt: input.personaPrompt,
+        defaultHarness: input.defaultHarness ?? 'pi',
+        modelPolicy: {
+          primaryRoute: input.modelPolicy?.primaryRoute ?? 'standard',
+          fallbackRoutes: input.modelPolicy?.fallbackRoutes ?? [],
+          ...(input.modelPolicy?.reasoningEffort ? { reasoningEffort: input.modelPolicy.reasoningEffort } : {}),
+        },
+        permissionMode: input.permissionMode ?? 'workspace-write',
+        worktreeMode: input.worktreeMode ?? 'isolated_worktree',
+        boundSkills: input.boundSkills ?? [],
+        allowedMcpTools: input.allowedMcpTools ?? '*',
+        cuaEnabled: Boolean(input.cuaEnabled),
+        readProjectMemory: input.readProjectMemory ?? true,
+        writeProjectMemory: input.writeProjectMemory ?? false,
+        ...(input.dedicatedMemoryScope ? { dedicatedMemoryScope: input.dedicatedMemoryScope } : {}),
+        createdBy: ctx.actorUserId,
+      });
+      repository.appendAuditLog({
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        actorUserId: ctx.actorUserId,
+        traceId: ctx.traceId,
+        action: 'teammate.upserted',
+        resourceType: 'teammate',
+        resourceId: rec.id,
+        metadata: { slug: rec.slug, version: rec.version, visibility: rec.visibility },
+      });
+      return rec;
+    },
+
+    async listTeammates(ctx, input) {
+      return repository.listTeammates(ctx.workspaceId, {
+        ...(input?.includeAllVersions ? { includeAllVersions: true } : {}),
+      });
+    },
+
+    async getTeammate(ctx, input) {
+      const rec = repository.getTeammate(ctx.workspaceId, input.slugOrId, input.version);
+      if (!rec) {
+        throw new RakkoError('NOT_FOUND', `Teammate "${input.slugOrId}" not found`, { traceId: ctx.traceId });
+      }
+      return rec;
+    },
+
+    async deleteTeammate(ctx, input) {
+      if (ROLE_RANK[ctx.actorRole] < ROLE_RANK.builder) {
+        throw new RakkoError('FORBIDDEN', 'Requires builder role or above to delete teammates', { traceId: ctx.traceId });
+      }
+      const deleted = repository.deleteTeammate(ctx.workspaceId, input.slugOrId);
+      if (deleted) {
+        repository.appendAuditLog({
+          orgId: ctx.orgId,
+          workspaceId: ctx.workspaceId,
+          actorUserId: ctx.actorUserId,
+          traceId: ctx.traceId,
+          action: 'teammate.deleted',
+          resourceType: 'teammate',
+          resourceId: input.slugOrId,
+          metadata: {},
+        });
+      }
+      return { deleted };
+    },
+
+    async upsertTeamBlueprint(ctx, input) {
+      if (ROLE_RANK[ctx.actorRole] < ROLE_RANK.builder) {
+        throw new RakkoError('FORBIDDEN', 'Requires builder role or above to author team blueprints', {
+          traceId: ctx.traceId,
+        });
+      }
+      const visibility = input.visibility ?? 'workspace';
+      if (visibility === 'org' && ROLE_RANK[ctx.actorRole] < ROLE_RANK.admin) {
+        throw new RakkoError('FORBIDDEN', 'Only admin or owner can publish org-wide blueprints', {
+          traceId: ctx.traceId,
+        });
+      }
+      const slug = input.slug
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (slug.length < 2 || !input.members || input.members.length === 0) {
+        throw new RakkoError('INVALID_PARAMS', 'TeamBlueprint requires valid slug and at least 1 member', {
+          traceId: ctx.traceId,
+        });
+      }
+      const rec = repository.upsertTeamBlueprint({
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        slug,
+        name: input.name.trim() || slug,
+        ...(input.description ? { description: input.description } : {}),
+        visibility,
+        ...(input.leadTeammateSlug ? { leadTeammateSlug: input.leadTeammateSlug } : {}),
+        members: input.members.map((m) => ({
+          teammateSlug: m.teammateSlug,
+          ...(m.label ? { label: m.label } : {}),
+          count: Math.max(1, Math.min(8, m.count ?? 1)),
+          ...(m.overridePermission ? { overridePermission: m.overridePermission } : {}),
+          ...(m.worktreeMode ? { worktreeMode: m.worktreeMode } : {}),
+        })),
+        ...(input.defaultBudgetCapMicros !== undefined ? { defaultBudgetCapMicros: input.defaultBudgetCapMicros } : {}),
+        defaultBatchWindowMs: input.defaultBatchWindowMs ?? 1500,
+        ...(input.collaborationRules ? { collaborationRules: input.collaborationRules } : {}),
+        createdBy: ctx.actorUserId,
+      });
+      repository.appendAuditLog({
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        actorUserId: ctx.actorUserId,
+        traceId: ctx.traceId,
+        action: 'team_blueprint.upserted',
+        resourceType: 'team_blueprint',
+        resourceId: rec.id,
+        metadata: { slug: rec.slug, version: rec.version, memberCount: rec.members.length },
+      });
+      return rec;
+    },
+
+    async listTeamBlueprints(ctx, input) {
+      return repository.listTeamBlueprints(ctx.workspaceId, {
+        ...(input?.includeAllVersions ? { includeAllVersions: true } : {}),
+      });
+    },
+
+    async getTeamBlueprint(ctx, input) {
+      const rec = repository.getTeamBlueprint(ctx.workspaceId, input.slugOrId, input.version);
+      if (!rec) {
+        throw new RakkoError('NOT_FOUND', `TeamBlueprint "${input.slugOrId}" not found`, { traceId: ctx.traceId });
+      }
+      return rec;
+    },
+
+    async deleteTeamBlueprint(ctx, input) {
+      if (ROLE_RANK[ctx.actorRole] < ROLE_RANK.builder) {
+        throw new RakkoError('FORBIDDEN', 'Requires builder role or above to delete blueprints', { traceId: ctx.traceId });
+      }
+      const deleted = repository.deleteTeamBlueprint(ctx.workspaceId, input.slugOrId);
+      if (deleted) {
+        repository.appendAuditLog({
+          orgId: ctx.orgId,
+          workspaceId: ctx.workspaceId,
+          actorUserId: ctx.actorUserId,
+          traceId: ctx.traceId,
+          action: 'team_blueprint.deleted',
+          resourceType: 'team_blueprint',
+          resourceId: input.slugOrId,
+          metadata: {},
+        });
+      }
+      return { deleted };
+    },
   };
 }
 
@@ -283,5 +524,29 @@ export function registerIdentityTeamEndpoints(registry: ServiceRegistry, service
   );
   registry.register('identity-team', 'listAuditLogs', (ctx, i) =>
     service.listAuditLogs(ctx, i as { limit?: number } | undefined),
+  );
+  registry.register('identity-team', 'upsertTeammate', (ctx, i) =>
+    service.upsertTeammate(ctx, i as Parameters<IdentityTeamService['upsertTeammate']>[1]),
+  );
+  registry.register('identity-team', 'listTeammates', (ctx, i) =>
+    service.listTeammates(ctx, i as { includeAllVersions?: boolean } | undefined),
+  );
+  registry.register('identity-team', 'getTeammate', (ctx, i) =>
+    service.getTeammate(ctx, i as { slugOrId: string; version?: number }),
+  );
+  registry.register('identity-team', 'deleteTeammate', (ctx, i) =>
+    service.deleteTeammate(ctx, i as { slugOrId: string }),
+  );
+  registry.register('identity-team', 'upsertTeamBlueprint', (ctx, i) =>
+    service.upsertTeamBlueprint(ctx, i as Parameters<IdentityTeamService['upsertTeamBlueprint']>[1]),
+  );
+  registry.register('identity-team', 'listTeamBlueprints', (ctx, i) =>
+    service.listTeamBlueprints(ctx, i as { includeAllVersions?: boolean } | undefined),
+  );
+  registry.register('identity-team', 'getTeamBlueprint', (ctx, i) =>
+    service.getTeamBlueprint(ctx, i as { slugOrId: string; version?: number }),
+  );
+  registry.register('identity-team', 'deleteTeamBlueprint', (ctx, i) =>
+    service.deleteTeamBlueprint(ctx, i as { slugOrId: string }),
   );
 }

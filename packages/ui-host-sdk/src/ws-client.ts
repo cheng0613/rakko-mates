@@ -46,6 +46,12 @@ interface OrcaTeamSubEntry {
   onEvent: (event: StreamEventMessage) => void;
 }
 
+interface WorkflowRunSubEntry {
+  subscriptionId: string;
+  runId: string;
+  onEvent: (event: StreamEventMessage) => void;
+}
+
 interface PtySubEntry {
   onData: (text: string) => void;
   onExit?: (exitCode: number) => void;
@@ -97,6 +103,7 @@ export class RakkoWsClient {
   >();
   private readonly sessionSubs = new Map<string, SessionSubEntry>();
   private readonly orcaTeamSubs = new Map<string, OrcaTeamSubEntry>();
+  private readonly workflowRunSubs = new Map<string, WorkflowRunSubEntry>();
   private readonly seenSeqBySub = new Map<string, Set<number>>();
   private readonly ptySubs = new Map<string, PtySubEntry>();
 
@@ -159,6 +166,13 @@ export class RakkoWsClient {
             type: 'stream.subscribe',
             subscriptionId: tsub.subscriptionId,
             channel: { kind: 'orca_team', teamId: tsub.teamId },
+          });
+        }
+        for (const wfSub of this.workflowRunSubs.values()) {
+          this.sendFrame({
+            type: 'stream.subscribe',
+            subscriptionId: wfSub.subscriptionId,
+            channel: { kind: 'workflow_run', runId: wfSub.runId },
           });
         }
         if (!settled) {
@@ -244,6 +258,16 @@ export class RakkoWsClient {
       const tsub = this.orcaTeamSubs.get(frame.subscriptionId);
       if (tsub) {
         tsub.onEvent({
+          subscriptionId: frame.subscriptionId,
+          topic: frame.topic,
+          ...(frame.seq !== undefined ? { seq: frame.seq } : {}),
+          data: frame.data,
+        });
+        return;
+      }
+      const wfSub = this.workflowRunSubs.get(frame.subscriptionId);
+      if (wfSub) {
+        wfSub.onEvent({
           subscriptionId: frame.subscriptionId,
           topic: frame.topic,
           ...(frame.seq !== undefined ? { seq: frame.seq } : {}),
@@ -366,6 +390,24 @@ export class RakkoWsClient {
     }
     return () => {
       this.orcaTeamSubs.delete(subscriptionId);
+      if (this.ws && this.ws.readyState === WS_OPEN) {
+        this.sendFrame({ type: 'stream.unsubscribe', subscriptionId });
+      }
+    };
+  }
+
+  subscribeWorkflowRun(runId: string, onEvent: (event: StreamEventMessage) => void): () => void {
+    const subscriptionId = `sub_wf_${this.nextSubId++}`;
+    this.workflowRunSubs.set(subscriptionId, { subscriptionId, runId, onEvent });
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendFrame({
+        type: 'stream.subscribe',
+        subscriptionId,
+        channel: { kind: 'workflow_run', runId },
+      });
+    }
+    return () => {
+      this.workflowRunSubs.delete(subscriptionId);
       if (this.ws && this.ws.readyState === WS_OPEN) {
         this.sendFrame({ type: 'stream.unsubscribe', subscriptionId });
       }

@@ -15,6 +15,7 @@
     { "path": "../../services/knowledge-memory" },
     { "path": "../../services/model-gateway" },
     { "path": "../../services/orca-coordinator" },
+    { "path": "../../services/workflow-orchestrator" },
     { "path": "../../services/workspace-node" },
     { "path": "../../services/session-runtime" }
   ]

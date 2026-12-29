@@ -5,12 +5,18 @@ import {
   CapturedTextBuffer,
   acceptWorkerDispatch,
   archiveWorker,
+  buildScheduleFireKey,
   cancelQueuedMessage,
   completeTaskAndUnlock,
+  computeDownstreamNodes,
+  computeNextCronTimestamp,
+  computeUpstreamAncestors,
   createInitialTaskBoard,
   createInitialWorkerState,
   dequeueNextPending,
   diffAppCapabilities,
+  evaluateEdgeCondition,
+  evaluateSafeTemplate,
   guardNestedCall,
   hibernateWorker,
   holdQueuedMessage,
@@ -250,5 +256,56 @@ describe('@rakko/state-machines', () => {
       'mcpTools',
       'networkDomains',
     ]);
+  });
+
+  it('evaluates safe workflow templates, conditions, upstream/downstream subgraphs, and 5-field cron schedules (WT-01 / WT-04 / KM-06)', () => {
+    const scope = {
+      inputs: { repo: 'rakko-mates', retries: 2 },
+      nodes: { plan: { output: { summary: 'Auth Spec', tasks: ['api', 'ui'] } } },
+      secrets: { API_KEY: 'top-secret' },
+    };
+    expect(evaluateSafeTemplate('Build {{ inputs.repo }}: {{ nodes.plan.output.summary }}', scope)).toBe(
+      'Build rakko-mates: Auth Spec',
+    );
+    expect(evaluateSafeTemplate('{{ nodes.plan.output.tasks[1] }}', scope)).toBe('ui');
+    // Secrets are redacted unless explicitly allowed at execution sink
+    expect(evaluateSafeTemplate('{{ secrets.API_KEY }}', scope)).toBe('[REDACTED_SECRET]');
+    expect(evaluateSafeTemplate('{{ secrets.API_KEY }}', scope, { allowSecrets: true })).toBe('top-secret');
+    // Code injection and prototype traversal blocked
+    expect(() => evaluateSafeTemplate('{{ process.exit(1) }}', scope)).toThrow();
+    expect(() => evaluateSafeTemplate('{{ inputs.__proto__ }}', scope)).toThrow();
+
+    expect(evaluateEdgeCondition("status == 'succeeded' && output.exitCode == 0", { status: 'succeeded', output: { exitCode: 0 } })).toBe(true);
+    expect(evaluateEdgeCondition("decision == 'approved'", { status: 'succeeded', decision: 'rejected' })).toBe(false);
+
+    const dsl = WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug: 'diamond-flow' },
+      nodes: [
+        { id: 'plan', type: 'teammate_agent' },
+        { id: 'backend', type: 'orca_team' },
+        { id: 'frontend', type: 'teammate_agent' },
+        { id: 'test', type: 'deterministic' },
+        { id: 'gate', type: 'human_gate' },
+      ],
+      edges: [
+        { from: 'plan', to: 'backend' },
+        { from: 'plan', to: 'frontend' },
+        { from: 'backend', to: 'test' },
+        { from: 'frontend', to: 'test' },
+        { from: 'test', to: 'gate' },
+        { from: 'gate', to: 'backend', condition: 'loop:rework' },
+      ],
+    });
+    expect([...computeUpstreamAncestors(dsl, 'test')].sort()).toEqual(['backend', 'frontend', 'plan']);
+    // Reworking from backend touches backend -> test -> gate, leaving frontend untouched!
+    expect([...computeDownstreamNodes(dsl, 'backend')].sort()).toEqual(['backend', 'gate', 'test']);
+
+    // 5-field cron next match + deterministic fire key
+    const base = Date.UTC(2026, 11, 29, 8, 59, 10);
+    const next = computeNextCronTimestamp('0 9 * * *', base);
+    expect(next).toBe(Date.UTC(2026, 11, 29, 9, 0, 0));
+    expect(buildScheduleFireKey('sch_1', next)).toBe(`sch_1:${Math.floor(next / 1000)}`);
   });
 });

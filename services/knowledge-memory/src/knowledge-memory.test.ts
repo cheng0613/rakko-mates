@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -646,6 +647,131 @@ process.stdin.on('data', (chunk) => {
     } finally {
       repo.close();
       fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('B2-03 (KM-06 / KM-07): enforces schedule fire_key idempotency, concurrency_policy=skip, and webhook HMAC + ±5m replay guard', async () => {
+    let now = Date.UTC(2026, 11, 29, 8, 59, 0);
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    let fireCount = 0;
+    let holdRunningResolve: (() => void) | null = null;
+    const svc = createKnowledgeMemoryService({
+      repository: repo,
+      nowMs: () => now,
+      onScheduleFire: async (_ctx, sched) => {
+        fireCount += 1;
+        if (sched.name === 'Long Job') {
+          await new Promise<void>((resolve) => {
+            holdRunningResolve = resolve;
+          });
+        }
+        return `executed:${sched.name}`;
+      },
+    });
+    const ctx = makeCtx();
+
+    try {
+      // 1. KM-06: Cron fire_key idempotency across repeated ticks / restarts
+      const cronSched = await svc.scheduleUpsert(ctx, {
+        name: 'Morning Sync',
+        triggerKind: 'cron',
+        cronExpr: '0 9 * * *',
+        actionKind: 'run_workflow',
+        actionConfig: { workflowSlug: 'daily-check' },
+      });
+      expect(cronSched.nextRunAtMs).toBe(Date.UTC(2026, 11, 29, 9, 0, 0));
+
+      now = Date.UTC(2026, 11, 29, 9, 0, 5);
+      const runs1 = await svc.tickSchedules(ctx);
+      expect(runs1).toHaveLength(1);
+      expect(runs1[0]?.status).toBe('succeeded');
+      expect(fireCount).toBe(1);
+
+      // Replaying the exact same fire_key is idempotently deduplicated
+      const dup = await svc.scheduleTriggerManual(ctx, {
+        scheduleId: cronSched.id,
+        fireKey: runs1[0]!.fireKey,
+      });
+      expect(dup.fired).toBe(false);
+      expect(dup.duplicate).toBe(true);
+      expect(fireCount).toBe(1);
+
+      // 2. KM-06: concurrency_policy='skip' blocks overlapping execution
+      const longSched = await svc.scheduleUpsert(ctx, {
+        name: 'Long Job',
+        triggerKind: 'interval',
+        intervalSec: 60,
+        concurrencyPolicy: 'skip',
+        actionKind: 'run_workflow',
+        actionConfig: { workflowSlug: 'slow-flow' },
+      });
+      const firstRunPromise = svc.scheduleTriggerManual(ctx, { scheduleId: longSched.id, fireKey: 'long:1' });
+      // Wait microtask for claim to hit DB
+      await new Promise((r) => setTimeout(r, 10));
+      const skipped = await svc.scheduleTriggerManual(ctx, { scheduleId: longSched.id, fireKey: 'long:2' });
+      expect(skipped.fired).toBe(false);
+      expect(skipped.run?.status).toBe('skipped');
+      (holdRunningResolve as (() => void) | null)?.();
+      const firstDone = await firstRunPromise;
+      expect(firstDone.fired).toBe(true);
+      expect(firstDone.run?.status).toBe('succeeded');
+
+      // 3. KM-07: Webhook HMAC-SHA256 + ±5 minute replay window
+      const whSecret = 'whsec_test_signing_key_2026';
+      const whSched = await svc.scheduleUpsert(ctx, {
+        name: 'GitHub PR Hook',
+        triggerKind: 'webhook',
+        webhookSecret: whSecret,
+        actionKind: 'run_workflow',
+        actionConfig: { workflowSlug: 'pr-review' },
+      });
+      expect(whSched.webhookSecretSet).toBe(true);
+
+      const rawBody = JSON.stringify({ pr: 108, action: 'opened' });
+      const tsSec = Math.floor(now / 1000);
+      const validSig = crypto.createHmac('sha256', whSecret).update(`${tsSec}.${rawBody}`).digest('hex');
+
+      // Bad signature -> 403 FORBIDDEN
+      await expect(
+        svc.scheduleTriggerWebhook(ctx, {
+          scheduleId: whSched.id,
+          rawBody,
+          signatureHex: '00'.repeat(32),
+          timestampSec: tsSec,
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      // Stale timestamp (> 5 min) -> 401 UNAUTHORIZED
+      const staleTs = tsSec - 600;
+      const staleSig = crypto.createHmac('sha256', whSecret).update(`${staleTs}.${rawBody}`).digest('hex');
+      await expect(
+        svc.scheduleTriggerWebhook(ctx, {
+          scheduleId: whSched.id,
+          rawBody,
+          signatureHex: staleSig,
+          timestampSec: staleTs,
+        }),
+      ).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+
+      // Valid signature within window -> fires once, replay with exact same body+ts deduplicated!
+      const okWh = await svc.scheduleTriggerWebhook(ctx, {
+        scheduleId: whSched.id,
+        rawBody,
+        signatureHex: `sha256=${validSig}`,
+        timestampSec: tsSec,
+      });
+      expect(okWh.fired).toBe(true);
+      const replayWh = await svc.scheduleTriggerWebhook(ctx, {
+        scheduleId: whSched.id,
+        rawBody,
+        signatureHex: validSig,
+        timestampSec: tsSec,
+      });
+      expect(replayWh.fired).toBe(false);
+      expect(replayWh.duplicate).toBe(true);
+    } finally {
+      svc.stopSchedulerLoop();
+      repo.close();
     }
   });
 });
