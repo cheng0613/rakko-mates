@@ -1,5 +1,6 @@
 # 方案 3：Pi 默认基座、多 Harness 与 Model Proxy 详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：纳入 Stage A Pi 深度控制力（真多模态传图、`ask_user_question_async` 工具直通、Auto-Compaction 自动压缩与工作台账、Turn Queue + Steer 分流、项目 `AGENTS.md` 自动注入与审批持久化，对齐 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)）  
 > **所属服务**：`services/session-runtime` + `services/model-gateway`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[01-orca-collaboration.md](./01-orca-collaboration.md)、[02-workflow-and-teams.md](./02-workflow-and-teams.md)
 

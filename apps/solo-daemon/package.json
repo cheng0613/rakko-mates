@@ -5,9 +5,26 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "rakko": "./dist/cli.js"
+  },
+  "scripts": {
+    "start": "node ./dist/cli.js"
+  },
   "dependencies": {
+    "@rakko/app-sdk": "workspace:*",
     "@rakko/contracts": "workspace:*",
+    "@rakko/service-app-hosting": "workspace:*",
+    "@rakko/service-identity-team": "workspace:*",
     "@rakko/service-kit": "workspace:*",
-    "@rakko/service-session-runtime": "workspace:*"
+    "@rakko/service-knowledge-memory": "workspace:*",
+    "@rakko/service-model-gateway": "workspace:*",
+    "@rakko/service-session-runtime": "workspace:*",
+    "@rakko/service-workspace-node": "workspace:*",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@rakko/ui-host-sdk": "workspace:*",
+    "@types/ws": "^8.18.2"
   }
 }

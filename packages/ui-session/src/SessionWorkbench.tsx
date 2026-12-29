@@ -1,0 +1,2980 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type MouseEvent } from 'react';
+import {
+  microsToUsd,
+  type PermissionMode,
+  type ProjectSourceKind,
+  type QueuedTurnRecord,
+  type ReasoningEffort,
+  type RuntimeKind,
+  type SessionCheckpointRecord,
+  type SessionWorkLedger,
+  type SidebarTagColor,
+  type WorkspaceDriverCapability,
+  type WorkspaceDriverKind,
+} from '@rakko/contracts';
+import type { HostShellBridge, StreamEventMessage } from '@rakko/ui-host-sdk';
+import { MarkdownView } from './MarkdownView.js';
+import { TurnScrubber, type ScrubberTurnItem } from './TurnScrubber.js';
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  harness: RuntimeKind;
+  modelGroup: string;
+  reasoningEffort?: ReasoningEffort;
+  workingDir: string;
+  worktreeId?: string;
+  workspaceDriver?: WorkspaceDriverKind;
+  projectId?: string;
+  isPinned?: boolean;
+  archivedAtMs?: number;
+  isUnread?: boolean;
+  isMuted?: boolean;
+  tagColor?: SidebarTagColor;
+  permissionMode: PermissionMode;
+  status: string;
+  updatedAtMs?: number;
+}
+
+export interface HarnessOption {
+  kind: RuntimeKind;
+  installed: boolean;
+  source: 'managed' | 'path' | 'unavailable';
+  version?: string;
+  binaryPath?: string;
+  capabilities?: {
+    supportsSteer?: boolean;
+    supportsResume?: boolean;
+    supportsNativeMcp?: boolean;
+    supportsPolicyHook?: boolean;
+    supportsCompact?: boolean;
+  };
+}
+
+export interface ModelCatalogEntry {
+  providerId: string;
+  protocol: string;
+  modelId: string;
+  modelGroup: string;
+}
+
+export interface HostedAppRefItem {
+  appId: string;
+  slug: string;
+  name: string;
+  version: string;
+  channel?: string;
+}
+
+export interface PendingApprovalItem {
+  id: string;
+  sessionId: string;
+  toolName: string;
+  inputJson?: string;
+  riskLevel: string;
+  reason: string;
+}
+
+export interface AsyncQuestionItem {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  options: string[];
+  status: 'pending' | 'answered';
+  answer?: string;
+}
+
+export interface SessionStatsSummary {
+  inputTokens: number;
+  outputTokens: number;
+  contextTokens: number;
+  contextWindow: number;
+  messageCount: number;
+}
+
+export interface PromptAttachment {
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  textExcerpt?: string;
+}
+
+export interface SessionWorkbenchProps {
+  bridge: HostShellBridge;
+  connected: boolean;
+  activeSession: SessionSummary | null;
+  defaultWorkingDir?: string;
+  defaultIsGit?: boolean;
+  defaultSourceKind?: ProjectSourceKind;
+  defaultDriver?: WorkspaceDriverKind;
+  defaultRepoUrl?: string;
+  driverCapabilities?: WorkspaceDriverCapability[];
+  activeProjectName?: string;
+  worktreeBranch?: string;
+  availableHarnesses: HarnessOption[];
+  modelGroups: string[];
+  modelCatalog?: ModelCatalogEntry[];
+  recentSessions?: Array<{ id: string; title: string }>;
+  installedApps?: HostedAppRefItem[];
+  budgetSummary?: { spentMicros: number; dailyLimitMicros?: number };
+  events: StreamEventMessage[];
+  streamingText: string;
+  streamingThinking?: string;
+  activeTools?: Array<{ toolCallId: string; toolName: string }>;
+  isStreaming: boolean;
+  pendingApprovals: PendingApprovalItem[];
+  pendingQuestions?: AsyncQuestionItem[];
+  sessionStats?: SessionStatsSummary | null;
+  workLedger?: SessionWorkLedger | null;
+  queuedTurns?: QueuedTurnRecord[];
+  checkpoints?: SessionCheckpointRecord[];
+  pendingExternalAttachments?: PromptAttachment[];
+  onConsumeExternalAttachments?: () => void;
+  onSendPrompt: (opts: {
+    prompt: string;
+    harness: RuntimeKind;
+    modelGroup: string;
+    reasoningEffort?: ReasoningEffort;
+    workingDir: string;
+    useWorktree: boolean;
+    workspaceDriver?: WorkspaceDriverKind;
+    permissionMode: PermissionMode;
+    attachments: PromptAttachment[];
+  }) => Promise<void>;
+  onEnqueueTurn?: (prompt: string, attachments: PromptAttachment[]) => Promise<void>;
+  onUpdateQueuedTurn?: (queueItemId: string, prompt: string) => Promise<void>;
+  onCancelQueuedTurn?: (queueItemId: string) => Promise<void>;
+  onPromoteQueuedTurnToSteer?: (queueItemId: string) => Promise<void>;
+  onRewindToCheckpoint?: (
+    checkpointId: string,
+    opts: { restoreFiles: boolean; editedPrompt?: string },
+  ) => Promise<void>;
+  onUpdateSession?: (patch: {
+    title?: string;
+    modelGroup?: string;
+    reasoningEffort?: ReasoningEffort;
+    permissionMode?: PermissionMode;
+  }) => Promise<void>;
+  onCompactSession?: () => Promise<void>;
+  onSteerTurn?: (message: string) => Promise<void>;
+  onInterruptTurn?: () => Promise<void>;
+  onSwitchHarness: (toHarness: RuntimeKind) => Promise<void>;
+  onResolveApproval: (
+    approvalId: string,
+    decision: 'approved' | 'denied',
+    opts?: { scope?: 'once' | 'session'; reason?: string },
+  ) => Promise<void>;
+  onAnswerQuestion?: (questionId: string, answer: string) => Promise<void>;
+  onSearchFiles?: (workingDir: string, query: string) => Promise<string[]>;
+  onReadFileExcerpt?: (workingDir: string, relPath: string) => Promise<string | null>;
+  onOpenHostedApp?: (appId: string) => void;
+  onOpenModelSettings?: () => void;
+  onSelectSessionRef?: (sessionId: string) => void;
+  onNewTask?: () => void;
+}
+
+interface ToolStepItem {
+  toolCallId: string;
+  toolName: string;
+  input?: unknown;
+  output?: unknown;
+  status: 'running' | 'ok' | 'error';
+}
+
+interface RenderedTurn {
+  id: string;
+  turnId?: string;
+  kind: 'user' | 'assistant' | 'system';
+  harness?: string;
+  text: string;
+  thinking?: string;
+  error?: string;
+  costMicros?: number;
+  createdAtMs?: number;
+  attachments?: Array<{ name: string; mimeType: string }>;
+  tools: ToolStepItem[];
+}
+
+const EFFORT_STEPS: ReadonlyArray<{ key: ReasoningEffort; label: string; rec: string; pct: number }> = [
+  { key: 'low', label: '低', rec: '', pct: 0 },
+  { key: 'medium', label: '中', rec: '', pct: 33.3 },
+  { key: 'high', label: '高', rec: '· 推荐', pct: 66.6 },
+  { key: 'xhigh', label: '极高', rec: '· 深度', pct: 100 },
+];
+
+const HARNESS_DISPLAY: Record<RuntimeKind, { name: string; letter: string }> = {
+  pi: { name: 'Pi', letter: '✦' },
+  opencode: { name: 'OpenCode', letter: 'O' },
+  'claude-code': { name: 'Claude Code', letter: 'C' },
+  codex: { name: 'Codex', letter: 'X' },
+  acp: { name: 'ACP', letter: 'A' },
+  'cua-external': { name: 'CUA', letter: 'U' },
+};
+
+const GROUP_DESCRIPTIONS: Record<string, { label: string; hint: string; effort: string }> = {
+  fast: { label: 'fast · 极速轻量', hint: '低延迟补全与轻量问答', effort: '低' },
+  standard: { label: 'standard · 默认均衡', hint: '日常编码、重构与工具编排', effort: '高' },
+  expert: { label: 'expert · 深度推理', hint: '复杂架构设计与疑难排错', effort: '极高' },
+  'vision-cua': { label: 'vision-cua · 多模态视觉', hint: '截图识别与界面分析', effort: '中' },
+};
+
+function extractForgePreviewCard(output: unknown): {
+  appId: string;
+  slug: string;
+  version: string;
+  releaseId?: string;
+  previewUrl?: string;
+  preflightOk?: boolean;
+} | null {
+  if (!output || typeof output !== 'object') return null;
+  const rec = output as Record<string, unknown>;
+  let candidate: Record<string, unknown> | null = null;
+  if (rec.details && typeof rec.details === 'object') {
+    candidate = rec.details as Record<string, unknown>;
+  } else if (typeof rec.appId === 'string' && typeof rec.slug === 'string') {
+    candidate = rec;
+  } else if (Array.isArray(rec.content)) {
+    for (const part of rec.content as Array<Record<string, unknown>>) {
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        try {
+          const parsed = JSON.parse(part.text) as Record<string, unknown>;
+          if (parsed && typeof parsed.appId === 'string' && typeof parsed.slug === 'string') {
+            candidate = parsed;
+            break;
+          }
+        } catch {
+          // Ignore non-JSON text
+        }
+      }
+    }
+  }
+  if (!candidate || typeof candidate.appId !== 'string' || typeof candidate.slug !== 'string') return null;
+  const preflight = candidate.preflight as { ok?: boolean } | undefined;
+  return {
+    appId: candidate.appId,
+    slug: candidate.slug,
+    version: typeof candidate.version === 'string' ? candidate.version : 'draft',
+    ...(typeof candidate.releaseId === 'string' ? { releaseId: candidate.releaseId } : {}),
+    ...(typeof candidate.previewUrl === 'string' && candidate.previewUrl ? { previewUrl: candidate.previewUrl } : {}),
+    ...(preflight && typeof preflight.ok === 'boolean' ? { preflightOk: preflight.ok } : {}),
+  };
+}
+
+function formatCompactJson(value: unknown, maxLen = 220): string {
+  try {
+    const raw = typeof value === 'string' ? value : JSON.stringify(value);
+    if (!raw) return '';
+    return raw.length > maxLen ? `${raw.slice(0, maxLen)}…` : raw;
+  } catch {
+    return String(value);
+  }
+}
+
+function formatClock(ms?: number): string {
+  if (!ms) return '刚刚';
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function formatDurationMinSec(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+export function formatCompactTokens(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 1000) return `${(safe / 1000).toFixed(1)}k tok`;
+  return `${safe} tok`;
+}
+
+export function formatTpsCompact(tps: number): string {
+  const safe = Math.max(0, tps);
+  return safe >= 10 ? `${Math.round(safe)} tok/s` : `${safe.toFixed(1)} tok/s`;
+}
+
+export function buildSparklineSvgPaths(
+  samples: readonly number[],
+  width = 112,
+  height = 46,
+): { linePoints: string; areaPoints: string } {
+  const list = samples.length >= 2 ? samples : [0, ...samples, samples[0] ?? 0];
+  const maxVal = Math.max(10, ...list);
+  const padX = 2;
+  const topY = 8;
+  const baseY = height - 3;
+  const spanX = width - padX * 2;
+  const spanY = baseY - topY;
+  const coords = list.map((v, i) => {
+    const x = padX + (i / Math.max(1, list.length - 1)) * spanX;
+    const y = baseY - (Math.max(0, v) / maxVal) * spanY;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const linePoints = coords.join(' ');
+  const areaPoints = `${linePoints} ${(width - padX).toFixed(1)},${baseY} ${padX},${baseY}`;
+  return { linePoints, areaPoints };
+}
+
+export function computeAnchoredPopoverPos(
+  anchor: { left: number; right: number; top: number; bottom: number },
+  pop: { width: number; height: number },
+  viewport: { width: number; height: number },
+  opts: { align: 'left' | 'right'; preferSide: 'above' | 'below'; gap?: number; margin?: number },
+): { left: number; top: number; maxHeight: number; side: 'above' | 'below' } {
+  const gap = opts.gap ?? 8;
+  const margin = opts.margin ?? 12;
+  const spaceAbove = Math.max(0, anchor.top - margin - gap);
+  const spaceBelow = Math.max(0, viewport.height - anchor.bottom - margin - gap);
+
+  let side: 'above' | 'below';
+  if (opts.preferSide === 'below') {
+    side = spaceBelow >= pop.height || spaceBelow >= spaceAbove ? 'below' : 'above';
+  } else {
+    side = spaceAbove >= pop.height || spaceAbove >= spaceBelow ? 'above' : 'below';
+  }
+
+  const availH = side === 'below' ? spaceBelow : spaceAbove;
+  const maxHeight = Math.max(180, Math.min(Math.floor(availH), Math.max(180, viewport.height - margin * 2)));
+  const effectiveH = Math.min(pop.height, maxHeight);
+  const rawTop = side === 'below' ? anchor.bottom + gap : anchor.top - gap - effectiveH;
+  const top = Math.max(margin, Math.min(rawTop, Math.max(margin, viewport.height - effectiveH - margin)));
+
+  const effectiveW = Math.min(pop.width, Math.max(180, viewport.width - margin * 2));
+  const rawLeft = opts.align === 'right' ? anchor.right - effectiveW : anchor.left;
+  const left = Math.max(margin, Math.min(rawLeft, Math.max(margin, viewport.width - effectiveW - margin)));
+
+  return { left: Math.round(left), top: Math.round(top), maxHeight, side };
+}
+
+function describeToolAction(toolName: string, input?: unknown): { verb: string; target: string } {
+  const lower = toolName.toLowerCase();
+  const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+  const rawPath =
+    (typeof obj?.path === 'string' && obj.path) ||
+    (typeof obj?.filePath === 'string' && obj.filePath) ||
+    (typeof obj?.file === 'string' && obj.file) ||
+    (typeof obj?.command === 'string' && obj.command.slice(0, 42)) ||
+    '';
+  const shortTarget = rawPath ? rawPath.split(/[\\/]/).pop() || rawPath : toolName;
+  if (lower.includes('edit') || lower.includes('write') || lower.includes('patch')) {
+    return { verb: '编辑', target: shortTarget };
+  }
+  if (lower.includes('read') || lower.includes('view') || lower.includes('grep') || lower.includes('find')) {
+    return { verb: '读取', target: shortTarget };
+  }
+  if (lower.includes('bash') || lower.includes('exec') || lower.includes('shell') || lower.includes('run')) {
+    return { verb: '执行', target: shortTarget };
+  }
+  return { verb: '调用', target: shortTarget };
+}
+
+const PERMISSION_LABELS: Record<PermissionMode, string> = {
+  'read-only': '只读模式',
+  'workspace-write': '工作区写入',
+  'full-access': '完全访问',
+};
+
+function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn[] {
+  const turns: RenderedTurn[] = [];
+  let pendingTools: ToolStepItem[] = [];
+
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]!;
+    const d = (ev.data ?? {}) as Record<string, unknown>;
+    const createdAtMs = typeof d.createdAtMs === 'number' ? d.createdAtMs : undefined;
+
+    if (ev.topic === 'tool.call.started') {
+      pendingTools.push({
+        toolCallId: String(d.toolCallId ?? `tc_${i}`),
+        toolName: String(d.toolName ?? 'tool'),
+        input: d.input,
+        status: 'running',
+      });
+      continue;
+    }
+
+    if (ev.topic === 'tool.call.completed') {
+      const id = String(d.toolCallId ?? '');
+      const existing = pendingTools.find((t) => t.toolCallId === id && id !== '');
+      if (existing) {
+        existing.status = d.ok === false ? 'error' : 'ok';
+        existing.output = d.output;
+      } else {
+        pendingTools.push({
+          toolCallId: id || `tc_${i}`,
+          toolName: String(d.toolName ?? 'tool'),
+          output: d.output,
+          status: d.ok === false ? 'error' : 'ok',
+        });
+      }
+      continue;
+    }
+
+    if (ev.topic === 'session.handover.completed') {
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text: `已切换执行引擎：${String(d.fromHarness ?? '')} → ${String(d.toHarness ?? '')}`,
+        tools: [],
+      });
+      continue;
+    }
+
+    if (ev.topic === 'turn.interrupted') {
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text: '当前执行已由用户停止。',
+        tools: pendingTools,
+      });
+      pendingTools = [];
+      continue;
+    }
+
+    if (ev.topic === 'approval.requested' || ev.topic === 'approval.resolved') {
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text:
+          ev.topic === 'approval.requested'
+            ? `安全门禁拦截：${String(d.toolName ?? '')} — ${String(d.reason ?? '')}`
+            : `权限审批结果：${String(d.toolName ?? '')} → ${d.status === 'approved' ? '已批准' : '已拒绝'}${d.scope === 'session' ? '（本会话放行）' : ''}`,
+        tools: [],
+      });
+      continue;
+    }
+
+    if (ev.topic === 'question.async.created' || ev.topic === 'question.async.answered') {
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text:
+          ev.topic === 'question.async.created'
+            ? `Agent 提问：${String(d.prompt ?? '')}`
+            : `已回复提问：${String(d.answer ?? '')}`,
+        tools: [],
+      });
+      continue;
+    }
+
+    const role = String(d.role ?? 'system');
+    if (role === 'user') {
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        ...(typeof d.turnId === 'string' && d.turnId ? { turnId: d.turnId } : {}),
+        kind: 'user',
+        text: String(d.text ?? ''),
+        ...(createdAtMs ? { createdAtMs } : {}),
+        ...(Array.isArray(d.attachments)
+          ? { attachments: d.attachments as Array<{ name: string; mimeType: string }> }
+          : {}),
+        tools: [],
+      });
+      continue;
+    }
+
+    if (role === 'assistant') {
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'assistant',
+        ...(typeof d.harness === 'string' ? { harness: d.harness } : {}),
+        text: String(d.text ?? ''),
+        ...(typeof d.thinking === 'string' && d.thinking ? { thinking: d.thinking } : {}),
+        ...(typeof d.error === 'string' && d.error ? { error: d.error } : {}),
+        ...(typeof d.costMicros === 'number' ? { costMicros: d.costMicros } : {}),
+        ...(createdAtMs ? { createdAtMs } : {}),
+        tools: pendingTools,
+      });
+      pendingTools = [];
+      continue;
+    }
+
+    turns.push({
+      id: `ev_${ev.seq ?? i}`,
+      kind: 'system',
+      text: typeof d.error === 'string' ? '' : String(d.text ?? ''),
+      ...(typeof d.error === 'string' ? { error: d.error } : {}),
+      tools: pendingTools,
+    });
+    pendingTools = [];
+  }
+
+  if (pendingTools.length > 0) {
+    turns.push({
+      id: 'pending_tools',
+      kind: 'assistant',
+      text: '',
+      tools: pendingTools,
+    });
+  }
+  return turns;
+}
+
+/** Build turn-level entries for Cindy's left-edge quick-jump ruler (user prompt + paired assistant excerpt). */
+export function buildScrubberItems(turns: readonly RenderedTurn[], fallbackHarness = '本机工作台'): ScrubberTurnItem[] {
+  const items: ScrubberTurnItem[] = [];
+  for (let i = 0; i < turns.length; i += 1) {
+    const t = turns[i]!;
+    if (t.kind !== 'user') continue;
+    let reply = '';
+    for (let j = i + 1; j < turns.length; j += 1) {
+      const next = turns[j]!;
+      if (next.kind === 'user') break;
+      if (next.kind === 'assistant' && next.text.trim()) {
+        reply = next.text.replace(/\s+/g, ' ').trim();
+        break;
+      }
+    }
+    items.push({
+      id: t.id,
+      index: items.length,
+      prompt: t.text.replace(/\s+/g, ' ').trim() || '（附件消息）',
+      reply,
+      timeLabel: formatClock(t.createdAtMs),
+      sourceLabel: fallbackHarness,
+    });
+  }
+  return items;
+}
+
+type OpenPopover = 'plus' | 'perm' | 'model' | 'effort' | 'ws' | 'ledger' | 'new-node' | 'new-mode' | null;
+
+interface LiveRunTelemetry {
+  startedAtMs: number;
+  elapsedSec: number;
+  currentTps: number;
+  lastTps: number;
+  avgTps: number;
+  peakTps: number;
+  outputTokens: number;
+  samples: number[];
+}
+
+/**
+ * Cindy-style autonomous single-session workbench UI (UX-08 / SVC-08 compliant).
+ * Strictly uses @rakko/design-system CSS tokens and @rakko/ui-host-sdk HostShellBridge.
+ */
+export function SessionWorkbench(props: SessionWorkbenchProps) {
+  const {
+    bridge,
+    connected,
+    activeSession,
+    defaultWorkingDir = '.',
+    defaultIsGit = false,
+    defaultSourceKind = 'local_dir',
+    defaultDriver = 'local_worktree',
+    defaultRepoUrl,
+    driverCapabilities = [],
+    activeProjectName,
+    worktreeBranch,
+    availableHarnesses,
+    modelGroups,
+    modelCatalog = [],
+    recentSessions = [],
+    installedApps = [],
+    budgetSummary,
+    events,
+    streamingText,
+    streamingThinking = '',
+    activeTools = [],
+    isStreaming,
+    pendingApprovals,
+    pendingQuestions = [],
+    sessionStats,
+    workLedger = null,
+    queuedTurns = [],
+    checkpoints = [],
+    pendingExternalAttachments = [],
+    onConsumeExternalAttachments,
+    onSendPrompt,
+    onEnqueueTurn,
+    onUpdateQueuedTurn,
+    onCancelQueuedTurn,
+    onPromoteQueuedTurnToSteer,
+    onRewindToCheckpoint,
+    onUpdateSession,
+    onCompactSession,
+    onSteerTurn,
+    onInterruptTurn,
+    onSwitchHarness,
+    onResolveApproval,
+    onAnswerQuestion,
+    onSearchFiles,
+    onReadFileExcerpt,
+    onOpenHostedApp,
+    onOpenModelSettings,
+    onSelectSessionRef,
+    onNewTask,
+  } = props;
+
+  const [draft, setDraft] = useState('');
+  const [harness, setHarness] = useState<RuntimeKind>(activeSession?.harness ?? 'pi');
+  const [modelGroup, setModelGroup] = useState<string>(activeSession?.modelGroup ?? 'standard');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(activeSession?.reasoningEffort ?? 'high');
+  const [workingDir, setWorkingDir] = useState<string>(activeSession?.workingDir ?? defaultWorkingDir);
+  const [useWorktree, setUseWorktree] = useState(false);
+  const [workspaceDriver, setWorkspaceDriver] = useState<WorkspaceDriverKind>(
+    activeSession?.workspaceDriver ?? defaultDriver,
+  );
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(
+    activeSession?.permissionMode ?? 'workspace-write',
+  );
+  const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
+  const [denyReasons, setDenyReasons] = useState<Record<string, string>>({});
+  const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
+  const [atSuggestions, setAtSuggestions] = useState<string[]>([]);
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
+
+  // Cindy Composer Popovers & Search State
+  const [openPop, setOpenPop] = useState<OpenPopover>(null);
+  const [popPos, setPopPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+  const popAnchorRef = useRef<HTMLElement | null>(null);
+  const activePopRef = useRef<HTMLDivElement | null>(null);
+  const [plusQuery, setPlusQuery] = useState('');
+  const [plusFileHits, setPlusFileHits] = useState<string[]>([]);
+  const [modelSearch, setModelSearch] = useState('');
+  const [modelRailFilter, setModelRailFilter] = useState<'all' | RuntimeKind>('pi');
+  const [micActive, setMicActive] = useState(false);
+  const [micNotice, setMicNotice] = useState('');
+  const [activeScrubberIdx, setActiveScrubberIdx] = useState(0);
+  const [flashedTurnId, setFlashedTurnId] = useState<string | null>(null);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState('');
+  const [rewindTargetId, setRewindTargetId] = useState<string | null>(null);
+  const [rewindPromptDraft, setRewindPromptDraft] = useState('');
+  const [rewindRestoreFiles, setRewindRestoreFiles] = useState(true);
+  const [rewindBusy, setRewindBusy] = useState(false);
+
+  // Cindy Live Working Trace + Telemetry Card + New-Task Mode State
+  const [traceCollapsed, setTraceCollapsed] = useState(false);
+  const [expandedThinkingIds, setExpandedThinkingIds] = useState<Record<string, boolean>>({});
+  const [telemetryPinned, setTelemetryPinned] = useState(false);
+  const [newTaskMode, setNewTaskMode] = useState<'chat' | 'orca' | 'goal'>('chat');
+  const [telemetry, setTelemetry] = useState<LiveRunTelemetry | null>(null);
+  const streamMetricsRef = useRef<{
+    startedAtMs: number;
+    lastSampleMs: number;
+    lastCharCount: number;
+    baseOutputTokens: number;
+    peakTps: number;
+    samples: number[];
+  }>({
+    startedAtMs: 0,
+    lastSampleMs: 0,
+    lastCharCount: 0,
+    baseOutputTokens: 0,
+    peakTps: 0,
+    samples: [],
+  });
+  const streamTextLenRef = useRef(0);
+  streamTextLenRef.current = streamingText.length + streamingThinking.length;
+  const sessionOutputTokRef = useRef(0);
+  sessionOutputTokRef.current = sessionStats?.outputTokens ?? 0;
+
+  // Reset telemetry when switching sessions
+  useEffect(() => {
+    setTelemetry(null);
+    setTelemetryPinned(false);
+    setTraceCollapsed(false);
+  }, [activeSession?.id]);
+
+  // Live elapsed timer & rolling tok/s telemetry while streaming (never resets mid-turn on stats refresh)
+  useEffect(() => {
+    if (!isStreaming) {
+      if (streamMetricsRef.current.startedAtMs > 0) {
+        const now = Date.now();
+        const elapsedSec = Math.max(1, Math.round((now - streamMetricsRef.current.startedAtMs) / 1000));
+        const estTok = Math.max(
+          Math.round(streamTextLenRef.current / 3.2),
+          Math.max(0, sessionOutputTokRef.current - streamMetricsRef.current.baseOutputTokens),
+        );
+        const avg = Math.round((estTok / elapsedSec) * 10) / 10;
+        const peak = Math.max(streamMetricsRef.current.peakTps, avg);
+        const totalTok = Math.max(sessionOutputTokRef.current, streamMetricsRef.current.baseOutputTokens + estTok);
+        setTelemetry((prev) => ({
+          startedAtMs: streamMetricsRef.current.startedAtMs,
+          elapsedSec,
+          currentTps: avg,
+          lastTps: prev?.currentTps ?? avg,
+          avgTps: avg,
+          peakTps: peak,
+          outputTokens: totalTok,
+          samples: streamMetricsRef.current.samples.length >= 2 ? [...streamMetricsRef.current.samples] : [avg, avg],
+        }));
+        streamMetricsRef.current.startedAtMs = 0;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    streamMetricsRef.current = {
+      startedAtMs: now,
+      lastSampleMs: now,
+      lastCharCount: 0,
+      baseOutputTokens: sessionOutputTokRef.current,
+      peakTps: 0,
+      samples: [],
+    };
+    setTraceCollapsed(false);
+    setTelemetry({
+      startedAtMs: now,
+      elapsedSec: 0,
+      currentTps: 0,
+      lastTps: 0,
+      avgTps: 0,
+      peakTps: 0,
+      outputTokens: sessionOutputTokRef.current,
+      samples: [0, 0],
+    });
+
+    const timer = setInterval(() => {
+      const m = streamMetricsRef.current;
+      if (!m.startedAtMs) return;
+      const tickNow = Date.now();
+      const elapsedFloat = Math.max(0.3, (tickNow - m.startedAtMs) / 1000);
+      const dtSec = Math.max(0.25, (tickNow - m.lastSampleMs) / 1000);
+      const totalChars = streamTextLenRef.current;
+      const deltaChars = Math.max(0, totalChars - m.lastCharCount);
+      const instTps = deltaChars > 0 ? Math.round((deltaChars / 3.2 / dtSec) * 10) / 10 : 0;
+      const elapsedSec = Math.max(1, Math.floor((tickNow - m.startedAtMs) / 1000));
+      const turnTok = totalChars > 0 ? Math.max(1, Math.round(totalChars / 3.2)) : 0;
+      const avgTps = turnTok > 0 ? Math.round((turnTok / elapsedFloat) * 10) / 10 : 0;
+      const liveTps = instTps > 0 ? instTps : avgTps;
+      const peakTps = Math.max(m.peakTps, liveTps, avgTps);
+      const nextSamples = [...m.samples, liveTps].slice(-14);
+      m.lastSampleMs = tickNow;
+      m.lastCharCount = totalChars;
+      m.peakTps = peakTps;
+      m.samples = nextSamples;
+      setTelemetry({
+        startedAtMs: m.startedAtMs,
+        elapsedSec,
+        currentTps: liveTps,
+        lastTps: liveTps,
+        avgTps,
+        peakTps,
+        outputTokens: m.baseOutputTokens + turnTok,
+        samples: nextSamples,
+      });
+    }, 800);
+    return () => clearInterval(timer);
+  }, [isStreaming]);
+
+  // React immediately as first streaming tokens arrive so tok/s never lags at 0.0
+  useEffect(() => {
+    if (!isStreaming) return;
+    const m = streamMetricsRef.current;
+    if (!m.startedAtMs) return;
+    const totalChars = streamingText.length + streamingThinking.length;
+    if (totalChars <= 0) return;
+    const now = Date.now();
+    const elapsedFloat = Math.max(0.25, (now - m.startedAtMs) / 1000);
+    const turnTok = Math.max(1, Math.round(totalChars / 3.2));
+    const avgTps = Math.round((turnTok / elapsedFloat) * 10) / 10;
+    const peakTps = Math.max(m.peakTps, avgTps);
+    m.peakTps = peakTps;
+    setTelemetry((prev) => ({
+      startedAtMs: m.startedAtMs,
+      elapsedSec: Math.max(prev?.elapsedSec ?? 0, Math.floor((now - m.startedAtMs) / 1000)),
+      currentTps: prev && prev.currentTps > 0 ? prev.currentTps : avgTps,
+      lastTps: prev && prev.lastTps > 0 ? prev.lastTps : avgTps,
+      avgTps,
+      peakTps,
+      outputTokens: m.baseOutputTokens + turnTok,
+      samples: prev && prev.samples.length >= 2 ? prev.samples : [0, avgTps],
+    }));
+  }, [isStreaming, streamingText.length, streamingThinking.length]);
+
+  const canvasRef = useRef<HTMLElement | null>(null);
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const speechRef = useRef<{ stop: () => void } | null>(null);
+
+  useEffect(() => {
+    if (!activeSession) {
+      setWorkingDir(defaultWorkingDir);
+      setWorkspaceDriver(defaultDriver);
+    }
+  }, [defaultWorkingDir, defaultDriver, activeSession]);
+
+  useEffect(() => {
+    if (pendingExternalAttachments.length > 0) {
+      setAttachments((prev) => [...prev, ...pendingExternalAttachments]);
+      onConsumeExternalAttachments?.();
+    }
+  }, [pendingExternalAttachments, onConsumeExternalAttachments]);
+
+  // Close popovers on outside click or Escape
+  useEffect(() => {
+    const onDocClick = (e: globalThis.MouseEvent) => {
+      if (composerWrapRef.current && !composerWrapRef.current.contains(e.target as Node)) {
+        setOpenPop(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPop(null);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  const getAnchoredPopConfig = (kind: 'plus' | 'perm' | 'model' | 'effort') => {
+    const estSize: Record<'plus' | 'perm' | 'model' | 'effort', { width: number; height: number; align: 'left' | 'right' }> = {
+      plus: { width: 344, height: 340, align: 'left' },
+      perm: { width: 268, height: 170, align: 'left' },
+      model: { width: 416, height: 410, align: 'right' },
+      effort: { width: 292, height: 145, align: 'right' },
+    };
+    return {
+      ...estSize[kind],
+      preferSide: (activeSession ? 'above' : 'below') as 'above' | 'below',
+    };
+  };
+
+  const toggleAnchoredPop = (kind: 'plus' | 'perm' | 'model' | 'effort', anchorEl: HTMLElement) => {
+    if (openPop === kind) {
+      setOpenPop(null);
+      setPopPos(null);
+      popAnchorRef.current = null;
+      return;
+    }
+    popAnchorRef.current = anchorEl;
+    const cfg = getAnchoredPopConfig(kind);
+    const r = anchorEl.getBoundingClientRect();
+    const pos = computeAnchoredPopoverPos(
+      { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+      { width: cfg.width, height: cfg.height },
+      { width: window.innerWidth, height: window.innerHeight },
+      { align: cfg.align, preferSide: cfg.preferSide },
+    );
+    setPopPos({ left: pos.left, top: pos.top, maxHeight: pos.maxHeight });
+    setOpenPop(kind);
+  };
+
+  // Re-measure anchored composer popover after DOM layout & on window resize so it never clips or drifts
+  useLayoutEffect(() => {
+    if (openPop !== 'plus' && openPop !== 'perm' && openPop !== 'model' && openPop !== 'effort') {
+      return;
+    }
+    const recompute = () => {
+      const anchor = popAnchorRef.current;
+      const pop = activePopRef.current;
+      if (!anchor || !pop) return;
+      const cfg = getAnchoredPopConfig(openPop);
+      const ar = anchor.getBoundingClientRect();
+      const pr = pop.getBoundingClientRect();
+      const targetH = openPop === 'model' ? Math.max(cfg.height, pr.height) : pr.height || cfg.height;
+      const targetW = pr.width || cfg.width;
+      const next = computeAnchoredPopoverPos(
+        { left: ar.left, right: ar.right, top: ar.top, bottom: ar.bottom },
+        { width: targetW, height: targetH },
+        { width: window.innerWidth, height: window.innerHeight },
+        { align: cfg.align, preferSide: cfg.preferSide },
+      );
+      setPopPos((prev) =>
+        prev && prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight
+          ? prev
+          : { left: next.left, top: next.top, maxHeight: next.maxHeight },
+      );
+    };
+    recompute();
+    window.addEventListener('resize', recompute);
+    return () => window.removeEventListener('resize', recompute);
+  }, [openPop, activeSession?.id, plusQuery, modelSearch]);
+
+  const effectiveHarness = activeSession?.harness ?? harness;
+  const effectiveModelGroup = activeSession?.modelGroup ?? modelGroup;
+  const effectiveEffort = activeSession?.reasoningEffort ?? reasoningEffort;
+  const effectivePermission = activeSession?.permissionMode ?? permissionMode;
+  const effectiveWorkingDir = activeSession?.workingDir ?? workingDir;
+
+  const harnessOptions: HarnessOption[] =
+    availableHarnesses.length > 0
+      ? availableHarnesses
+      : [
+          { kind: 'pi', installed: true, source: 'managed' },
+          { kind: 'opencode', installed: false, source: 'unavailable' },
+          { kind: 'claude-code', installed: false, source: 'unavailable' },
+          { kind: 'codex', installed: false, source: 'unavailable' },
+          { kind: 'acp', installed: false, source: 'unavailable' },
+        ];
+  const activeHarnessMeta = harnessOptions.find((h) => h.kind === effectiveHarness);
+  const groupOptions = modelGroups.length > 0 ? modelGroups : ['fast', 'standard', 'expert', 'vision-cua'];
+
+  const turns = useMemo(() => groupEventsIntoTurns(events), [events]);
+  const checkpointsByTurnId = useMemo(() => {
+    const map = new Map<string, SessionCheckpointRecord>();
+    for (const cp of checkpoints) {
+      map.set(cp.turnId, cp);
+    }
+    return map;
+  }, [checkpoints]);
+  const scrubberItems = useMemo(
+    () => buildScrubberItems(turns, `${HARNESS_DISPLAY[effectiveHarness]?.name ?? effectiveHarness} · 本机`),
+    [turns, effectiveHarness],
+  );
+
+  const lastUserPrompt = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      if (turns[i]?.kind === 'user' && turns[i]!.text.trim()) return turns[i]!.text;
+    }
+    return '';
+  }, [turns]);
+
+  // Live workspace file lookup when typing inside "+" menu search box
+  useEffect(() => {
+    if (openPop !== 'plus' || !plusQuery.trim() || !onSearchFiles || !connected) {
+      setPlusFileHits([]);
+      return;
+    }
+    let cancelled = false;
+    void onSearchFiles(effectiveWorkingDir || '.', plusQuery.trim())
+      .then((files) => {
+        if (!cancelled) setPlusFileHits(files.slice(0, 6));
+      })
+      .catch(() => {
+        if (!cancelled) setPlusFileHits([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [openPop, plusQuery, onSearchFiles, connected, effectiveWorkingDir]);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+    if (scrubberItems.length > 0) setActiveScrubberIdx(scrubberItems.length - 1);
+  }, [turns.length, streamingText, streamingThinking, activeTools.length, isStreaming, scrubberItems.length]);
+
+  const handleCanvasScroll = () => {
+    const el = canvasRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+
+    if (scrubberItems.length > 0) {
+      const rect = el.getBoundingClientRect();
+      const focusY = rect.top + rect.height * 0.35;
+      let best = 0;
+      let bestDist = Infinity;
+      scrubberItems.forEach((item, idx) => {
+        const node = el.querySelector<HTMLElement>(`[data-turn-anchor="${item.id}"]`);
+        if (!node) return;
+        const d = Math.abs(node.getBoundingClientRect().top - focusY);
+        if (d < bestDist) {
+          bestDist = d;
+          best = idx;
+        }
+      });
+      setActiveScrubberIdx(best);
+    }
+  };
+
+  const handleJumpToTurn = (turnId: string, idx: number) => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const node = el.querySelector<HTMLElement>(`[data-turn-anchor="${turnId}"]`);
+    if (node) {
+      stickToBottomRef.current = false;
+      node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setActiveScrubberIdx(idx);
+      setFlashedTurnId(turnId);
+      setTimeout(() => setFlashedTurnId((cur) => (cur === turnId ? null : cur)), 1100);
+    }
+  };
+
+  const handleDraftChange = (val: string) => {
+    setDraft(val);
+    const m = val.match(/(?:^|\s)@([^\s@]{1,64})$/);
+    if (m && onSearchFiles && connected) {
+      void onSearchFiles(effectiveWorkingDir || '.', m[1]!).then(setAtSuggestions).catch(() => setAtSuggestions([]));
+    } else if (atSuggestions.length > 0) {
+      setAtSuggestions([]);
+    }
+  };
+
+  const attachWorkspaceFile = async (relPath: string, insertMention = false) => {
+    if (insertMention) {
+      setDraft((prev) => prev.replace(/@[^\s@]{1,64}$/, `@${relPath} `));
+      setAtSuggestions([]);
+    }
+    if (onReadFileExcerpt) {
+      const excerpt = await onReadFileExcerpt(effectiveWorkingDir || '.', relPath);
+      if (excerpt !== null) {
+        setAttachments((prev) =>
+          prev.some((a) => a.name === relPath)
+            ? prev
+            : [...prev, { name: relPath, mimeType: 'text/plain', textExcerpt: excerpt.slice(0, 8000) }],
+        );
+      }
+    }
+  };
+
+  const readFileAsAttachment = (file: File) => {
+    const reader = new FileReader();
+    if (file.type.startsWith('image/')) {
+      reader.onload = () => {
+        setAttachments((prev) => [
+          ...prev,
+          { name: file.name || 'pasted-image.png', mimeType: file.type, dataUrl: String(reader.result ?? '') },
+        ]);
+      };
+      reader.readAsDataURL(file);
+    } else {
+      reader.onload = () => {
+        setAttachments((prev) => [
+          ...prev,
+          {
+            name: file.name,
+            mimeType: file.type || 'text/plain',
+            textExcerpt: String(reader.result ?? '').slice(0, 12_000),
+          },
+        ]);
+      };
+      reader.readAsText(file);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          readFileAsAttachment(file);
+        }
+      }
+    }
+  };
+
+  const handleFilePick = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files) return;
+    for (const f of files) readFileAsAttachment(f);
+    e.target.value = '';
+  };
+
+  const handleScreenCapture = async () => {
+    setOpenPop(null);
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setMicNotice('当前浏览器不支持直接截屏，可使用 Ctrl+V 粘贴截图');
+      setTimeout(() => setMicNotice(''), 3000);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      const video = document.createElement('video');
+      video.srcObject = stream;
+      await video.play();
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(video.videoWidth || 1280, 1600);
+      canvas.height = Math.round((canvas.width / (video.videoWidth || 1280)) * (video.videoHeight || 720));
+      const ctx = canvas.getContext('2d');
+      ctx?.drawImage(video, 0, 0, canvas.width, canvas.height);
+      stream.getTracks().forEach((t) => t.stop());
+      const dataUrl = canvas.toDataURL('image/png');
+      setAttachments((prev) => [...prev, { name: `screenshot-${Date.now()}.png`, mimeType: 'image/png', dataUrl }]);
+    } catch {
+      // User cancelled capture dialog
+    }
+  };
+
+  const toggleVoiceInput = () => {
+    if (micActive && speechRef.current) {
+      speechRef.current.stop();
+      speechRef.current = null;
+      setMicActive(false);
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SpeechCtor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (!SpeechCtor) {
+      setMicNotice('当前浏览器未提供 Web Speech 语音识别接口');
+      setTimeout(() => setMicNotice(''), 2800);
+      return;
+    }
+    const rec = new SpeechCtor();
+    rec.lang = 'zh-CN';
+    rec.interimResults = false;
+    rec.onresult = (ev) => {
+      const last = ev.results[ev.results.length - 1]?.[0]?.transcript ?? '';
+      if (last) setDraft((prev) => (prev ? `${prev} ${last}` : last));
+    };
+    rec.onerror = () => {
+      setMicActive(false);
+      speechRef.current = null;
+    };
+    rec.onend = () => {
+      setMicActive(false);
+      speechRef.current = null;
+    };
+    speechRef.current = rec;
+    setMicActive(true);
+    rec.start();
+  };
+
+  const handleSubmit = async (overridePrompt?: string) => {
+    const text = (overridePrompt ?? draft).trim();
+    if (!text) return;
+
+    if (!overridePrompt && text.startsWith('/')) {
+      const cmd = text.toLowerCase();
+      setDraft('');
+      setAtSuggestions([]);
+      if (cmd === '/compact' && onCompactSession) {
+        await onCompactSession();
+        return;
+      }
+      if (cmd === '/clear' && onNewTask) {
+        onNewTask();
+        return;
+      }
+      if (cmd === '/diff') {
+        bridge.openRightSidebar('diff');
+        return;
+      }
+      if (cmd === '/terminal') {
+        bridge.openRightSidebar('terminal');
+        return;
+      }
+      if (cmd === '/files') {
+        bridge.openRightSidebar('files');
+        return;
+      }
+    }
+
+    if (!overridePrompt) setDraft('');
+    setAtSuggestions([]);
+    setOpenPop(null);
+    stickToBottomRef.current = true;
+
+    if (isStreaming) {
+      const toSend = [...attachments];
+      setAttachments([]);
+      if (onEnqueueTurn) {
+        await onEnqueueTurn(text, toSend);
+        return;
+      }
+      if (onSteerTurn) {
+        await onSteerTurn(text);
+        return;
+      }
+      return;
+    }
+    const toSend = [...attachments];
+    setAttachments([]);
+    await onSendPrompt({
+      prompt: text,
+      harness: effectiveHarness,
+      modelGroup: effectiveModelGroup,
+      reasoningEffort: effectiveEffort,
+      workingDir: effectiveWorkingDir.trim() || '.',
+      useWorktree: !activeSession && (useWorktree || defaultSourceKind === 'git_repo'),
+      workspaceDriver: activeSession?.workspaceDriver ?? workspaceDriver,
+      permissionMode: effectivePermission,
+      attachments: toSend,
+    });
+  };
+
+  const handleSelectHarnessModel = async (nextHarness: RuntimeKind, nextGroup: string) => {
+    setHarness(nextHarness);
+    setModelGroup(nextGroup);
+    setOpenPop(null);
+    if (activeSession && connected) {
+      if (nextHarness !== activeSession.harness) {
+        await onSwitchHarness(nextHarness);
+      }
+      if (onUpdateSession && nextGroup !== activeSession.modelGroup) {
+        await onUpdateSession({ modelGroup: nextGroup });
+      }
+    }
+  };
+
+  const handlePermissionChange = async (nextPerm: PermissionMode) => {
+    setPermissionMode(nextPerm);
+    setOpenPop(null);
+    if (activeSession && connected && onUpdateSession && nextPerm !== activeSession.permissionMode) {
+      await onUpdateSession({ permissionMode: nextPerm });
+    }
+  };
+
+  const handleEffortChange = async (nextEffort: ReasoningEffort) => {
+    setReasoningEffort(nextEffort);
+    if (activeSession && connected && onUpdateSession && nextEffort !== activeSession.reasoningEffort) {
+      await onUpdateSession({ reasoningEffort: nextEffort });
+    }
+  };
+
+  const handleEffortSliderClick = (e: MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const idx = Math.round(ratio * (EFFORT_STEPS.length - 1));
+    const chosen = EFFORT_STEPS[idx];
+    if (chosen) void handleEffortChange(chosen.key);
+  };
+
+  const contextPct =
+    sessionStats && sessionStats.contextWindow > 0
+      ? Math.min(100, Math.round((sessionStats.contextTokens / sessionStats.contextWindow) * 100))
+      : 0;
+  const ringCircumference = 44;
+  const ringOffset = ringCircumference * (1 - contextPct / 100);
+
+  const activeEffortMeta = EFFORT_STEPS.find((s) => s.key === effectiveEffort) ?? EFFORT_STEPS[2]!;
+  const matchedCatalogModel = modelCatalog.find((m) => m.modelGroup === effectiveModelGroup);
+  const compactModelLabel = `${HARNESS_DISPLAY[effectiveHarness]?.name ?? effectiveHarness} · ${
+    matchedCatalogModel ? matchedCatalogModel.modelId.split('/').pop() : effectiveModelGroup
+  }`;
+
+  const workspaceShortName = (() => {
+    const cleaned = (effectiveWorkingDir || '.').replace(/[\\/]+$/, '');
+    const dirLabel =
+      !cleaned || cleaned === '.'
+        ? activeProjectName || 'rakko-mates'
+        : cleaned.split(/[\\/]/).pop() || cleaned;
+    if (worktreeBranch) return `${dirLabel} (${worktreeBranch})`;
+    return dirLabel;
+  })();
+
+  const budgetRemainingPct =
+    budgetSummary?.dailyLimitMicros && budgetSummary.dailyLimitMicros > 0
+      ? Math.max(0, Math.min(100, ((budgetSummary.dailyLimitMicros - budgetSummary.spentMicros) / budgetSummary.dailyLimitMicros) * 100))
+      : null;
+
+  const isLockedPerm = effectivePermission !== 'full-access';
+
+  const filteredSessionsForPlus = useMemo(() => {
+    const q = plusQuery.trim().toLowerCase();
+    if (!q) return [];
+    return recentSessions.filter((s) => s.title.toLowerCase().includes(q)).slice(0, 4);
+  }, [plusQuery, recentSessions]);
+
+  const filteredAppsForPlus = useMemo(() => {
+    const q = plusQuery.trim().toLowerCase();
+    return installedApps.filter(
+      (a) => !q || a.name.toLowerCase().includes(q) || a.slug.toLowerCase().includes(q),
+    );
+  }, [plusQuery, installedApps]);
+
+  // Build two-pane model list filtered by left rail harness + search box
+  const visibleHarnessGroups = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    const targets = modelRailFilter === 'all' ? harnessOptions : harnessOptions.filter((h) => h.kind === modelRailFilter);
+    return targets
+      .map((h) => {
+        const rows = groupOptions
+          .map((g) => {
+            const cat = modelCatalog.find((c) => c.modelGroup === g);
+            const meta = GROUP_DESCRIPTIONS[g] ?? { label: g, hint: '', effort: '高' };
+            const title = cat ? `${cat.modelId.split('/').pop()} (${g})` : meta.label;
+            const sub = cat ? `${cat.providerId} · ${cat.protocol}` : meta.hint;
+            return { group: g, title, sub, effort: meta.effort };
+          })
+          .filter(
+            (r) =>
+              !q ||
+              r.title.toLowerCase().includes(q) ||
+              r.sub.toLowerCase().includes(q) ||
+              h.kind.toLowerCase().includes(q),
+          );
+        return { harness: h, rows };
+      })
+      .filter((entry) => entry.rows.length > 0);
+  }, [harnessOptions, modelRailFilter, groupOptions, modelCatalog, modelSearch]);
+
+  // Derive live trace steps (from pending_tools turn + activeTools)
+  const pendingToolsTurn = turns.length > 0 && turns[turns.length - 1]?.id === 'pending_tools' ? turns[turns.length - 1] : null;
+  const visibleTurns = isStreaming && pendingToolsTurn ? turns.slice(0, -1) : turns;
+  const liveTraceTools: ToolStepItem[] = useMemo(() => {
+    const merged: ToolStepItem[] = pendingToolsTurn ? [...pendingToolsTurn.tools] : [];
+    for (const at of activeTools) {
+      if (!merged.some((t) => t.toolCallId === at.toolCallId)) {
+        merged.push({ toolCallId: at.toolCallId, toolName: at.toolName, status: 'running' });
+      }
+    }
+    return merged;
+  }, [pendingToolsTurn, activeTools]);
+
+  const liveThoughtLine = useMemo(() => {
+    const lines = streamingThinking
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return lines[lines.length - 1] ?? '';
+  }, [streamingThinking]);
+
+  const sparklinePaths = useMemo(
+    () => buildSparklineSvgPaths(telemetry?.samples ?? [0, 0]),
+    [telemetry?.samples],
+  );
+
+  const dockerCap = driverCapabilities.find((c) => c.kind === 'docker_sandbox');
+  const dockerReady = dockerCap ? dockerCap.available : false;
+  const newNodePillLabel =
+    workspaceDriver === 'docker_sandbox'
+      ? 'Docker 沙箱'
+      : useWorktree || defaultSourceKind === 'git_repo'
+        ? '本机 · Worktree'
+        : '本机';
+  const newModePillLabel = newTaskMode === 'orca' ? '协同' : newTaskMode === 'goal' ? '目标' : '对话';
+
+  const composerBoxNode = (
+    <div className={activeSession ? 'rk-composer-box' : 'rk-new-composer-box'}>
+      {atSuggestions.length > 0 && (
+        <div className="rk-at-menu" role="listbox" aria-label="引用文件建议">
+          {atSuggestions.slice(0, 8).map((file) => (
+            <button
+              key={file}
+              type="button"
+              className="rk-pop-item font-mono"
+              onClick={() => void attachWorkspaceFile(file, true)}
+            >
+              @{file}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {attachments.length > 0 && (
+        <div className="rk-composer-chips">
+          {attachments.map((att, idx) => (
+            <span key={`${att.name}-${idx}`} className="rk-ctx-chip font-mono">
+              <span>{att.name}</span>
+              <button
+                type="button"
+                aria-label={`移除 ${att.name}`}
+                onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== idx))}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* POPOVER 1: "+" Universal Context / Search / Plugins Menu */}
+      {openPop === 'plus' && (
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-plus-popover"
+          role="menu"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
+          <div className="rk-pop-search-wrap">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              className="rk-pop-search-input"
+              autoFocus
+              placeholder="输入关键字搜索文件和任务"
+              value={plusQuery}
+              onChange={(e) => setPlusQuery(e.target.value)}
+            />
+          </div>
+
+          {plusFileHits.length > 0 && (
+            <>
+              <div className="rk-pop-group-label">工作区文件</div>
+              <div className="rk-plus-list">
+                {plusFileHits.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    className="rk-plus-item font-mono"
+                    onClick={() => {
+                      void attachWorkspaceFile(f, false);
+                      setOpenPop(null);
+                      setPlusQuery('');
+                    }}
+                  >
+                    <span>📄 {f}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {filteredSessionsForPlus.length > 0 && (
+            <>
+              <div className="rk-pop-group-label">匹配的历史会话</div>
+              <div className="rk-plus-list">
+                {filteredSessionsForPlus.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="rk-plus-item"
+                    onClick={() => {
+                      onSelectSessionRef?.(s.id);
+                      setOpenPop(null);
+                      setPlusQuery('');
+                    }}
+                  >
+                    <span className="rk-truncate">{s.title}</span>
+                    <span className="rk-plus-hint">跳转</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {!plusQuery.trim() && (
+            <>
+              <div className="rk-pop-group-label">添加</div>
+              <div className="rk-plus-list">
+                <button
+                  type="button"
+                  className="rk-plus-item"
+                  onClick={() => {
+                    setOpenPop(null);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                  </svg>
+                  <span>添加文件、图片或文本...</span>
+                </button>
+                <button type="button" className="rk-plus-item" onClick={() => void handleScreenCapture()}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                    <circle cx="6" cy="6" r="3" />
+                    <circle cx="6" cy="18" r="3" />
+                    <line x1="20" y1="4" x2="8.12" y2="15.88" />
+                    <line x1="14.47" y1="14.48" x2="20" y2="20" />
+                    <line x1="8.12" y1="8.12" x2="12" y2="12" />
+                  </svg>
+                  <span>截图...</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-plus-item"
+                  onClick={() => {
+                    setOpenPop(null);
+                    setMicNotice('Orca 多 Agent 协同模式将在 Stage B (module/orca/main) 接入');
+                    setTimeout(() => setMicNotice(''), 3000);
+                  }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                    <circle cx="9" cy="7" r="4" />
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                  </svg>
+                  <span>协同模式</span>
+                  <span className="rk-plus-hint">Orca · Stage B</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-plus-item"
+                  onClick={() => {
+                    setOpenPop(null);
+                    bridge.openRightSidebar('files');
+                  }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span>浏览工作区文件</span>
+                  <span className="rk-plus-hint">右侧栏</span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {filteredAppsForPlus.length > 0 && (
+            <>
+              <div className="rk-plus-divider" />
+              <div className="rk-pop-group-label">已安装的托管应用</div>
+              <div className="rk-plus-list">
+                {filteredAppsForPlus.map((app) => (
+                  <button
+                    key={app.appId}
+                    type="button"
+                    className="rk-plus-item"
+                    onClick={() => {
+                      setDraft((prev) => `${prev ? `${prev} ` : ''}$${app.slug} `);
+                      onOpenHostedApp?.(app.appId);
+                      setOpenPop(null);
+                    }}
+                  >
+                    <span className="rk-plugin-sq">❖</span>
+                    <span className="rk-truncate">{app.name}</span>
+                    <span className="rk-plus-hint font-mono">v{app.version}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* POPOVER 2: Permission Lock Popover */}
+      {openPop === 'perm' && (
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-perm-popover"
+          role="menu"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
+          <div className="rk-pop-group-label">会话执行权限（宿主硬门禁）</div>
+          {(
+            [
+              { mode: 'read-only', label: '🔒 只读模式', badge: '禁写' },
+              { mode: 'workspace-write', label: '🔒 工作区写入', badge: '推荐 · 高危审批' },
+              { mode: 'full-access', label: '🔓 完全访问 (Full Access)', badge: '无拦截' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.mode}
+              type="button"
+              className={`rk-pop-item${effectivePermission === item.mode ? ' selected' : ''}`}
+              onClick={() => void handlePermissionChange(item.mode)}
+            >
+              <span>{item.label}</span>
+              <span className="rk-pop-badge">{item.badge}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* POPOVER 3: Two-Pane Harness/Provider + Model Picker */}
+      {openPop === 'model' && (
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-model-popover"
+          role="dialog"
+          aria-label="选择执行引擎与模型"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
+          <div className="rk-mp-body">
+            <div className="rk-mp-rail">
+              <button
+                type="button"
+                className={`rk-mp-rail-btn${modelRailFilter === 'all' ? ' active' : ''}`}
+                title="全部引擎与模型"
+                onClick={() => setModelRailFilter('all')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                </svg>
+              </button>
+              {harnessOptions.map((h) => {
+                const disp = HARNESS_DISPLAY[h.kind] ?? { name: h.kind, letter: h.kind[0]?.toUpperCase() ?? 'H' };
+                return (
+                  <button
+                    key={h.kind}
+                    type="button"
+                    className={`rk-mp-rail-btn${modelRailFilter === h.kind ? ' active' : ''}`}
+                    title={`${disp.name} (${h.installed ? (h.source === 'managed' ? '受管' : '本机') : '未安装'})`}
+                    onClick={() => setModelRailFilter(h.kind)}
+                  >
+                    {h.kind === 'pi' ? (
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" />
+                      </svg>
+                    ) : (
+                      <span className="rk-mp-rail-letter">{disp.letter}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rk-mp-main">
+              <div className="rk-pop-search-wrap" style={{ height: 34 }}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" />
+                </svg>
+                <input
+                  className="rk-pop-search-input"
+                  autoFocus
+                  placeholder="搜索模型或引擎..."
+                  value={modelSearch}
+                  onChange={(e) => setModelSearch(e.target.value)}
+                />
+              </div>
+              <div className="rk-mp-list">
+                {visibleHarnessGroups.map(({ harness: h, rows }) => (
+                  <div key={h.kind}>
+                    <div className="rk-mp-group-head">
+                      <span>{HARNESS_DISPLAY[h.kind]?.name ?? h.kind}</span>
+                      <span className="rk-mp-group-quota">
+                        {h.source === 'managed' ? `受管 ${h.version ?? ''}` : h.installed ? `本机 ${h.version ?? ''}` : '未安装'}
+                      </span>
+                    </div>
+                    {rows.map((r) => {
+                      const isSelected = effectiveHarness === h.kind && effectiveModelGroup === r.group;
+                      return (
+                        <button
+                          key={`${h.kind}-${r.group}`}
+                          type="button"
+                          className={`rk-mp-model-row${isSelected ? ' selected' : ''}`}
+                          onClick={() => void handleSelectHarnessModel(h.kind, r.group)}
+                        >
+                          <div className="rk-mp-model-left">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style={{ marginTop: 3 }}>
+                              <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" />
+                            </svg>
+                            <div>
+                              <div className="rk-mp-model-name">{r.title}</div>
+                              {r.sub && <div className="rk-mp-model-sub">{r.sub}</div>}
+                            </div>
+                          </div>
+                          <span className="rk-mp-model-tag">{r.effort}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+                {visibleHarnessGroups.length === 0 && <div className="rk-empty-muted">未找到匹配的模型</div>}
+              </div>
+            </div>
+          </div>
+          <div className="rk-mp-footer">
+            <button
+              type="button"
+              className="rk-mp-config-btn"
+              onClick={() => {
+                setOpenPop(null);
+                if (onOpenModelSettings) onOpenModelSettings();
+                else bridge.openRightSidebar('gateway');
+              }}
+            >
+              + 配置模型供应商与路由
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* POPOVER 4: Reasoning Effort 4-Step Slider Card */}
+      {openPop === 'effort' && (
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-effort-popover"
+          role="dialog"
+          aria-label="调节推理强度"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
+          <div className="rk-eff-head">
+            <span className="rk-eff-label">推理强度</span>
+            <span className="rk-eff-value">
+              <span className="rk-eff-dot" />
+              <span>{activeEffortMeta.label}</span>
+              {activeEffortMeta.rec && <span className="rk-eff-rec">{activeEffortMeta.rec}</span>}
+            </span>
+          </div>
+          <div className="rk-eff-slider-wrap" onClick={handleEffortSliderClick}>
+            <div className="rk-eff-track">
+              <div className="rk-eff-fill" style={{ width: `${activeEffortMeta.pct}%` }} />
+              <div className="rk-eff-ticks">
+                {EFFORT_STEPS.map((st) => (
+                  <span key={st.key} className="rk-eff-tick-dot" />
+                ))}
+              </div>
+              <div className="rk-eff-thumb" style={{ left: `${activeEffortMeta.pct}%` }} />
+            </div>
+          </div>
+          <div className="rk-eff-foot">
+            <span>更快</span>
+            <span>更智能</span>
+          </div>
+        </div>
+      )}
+
+      <textarea
+        className={activeSession ? 'rk-composer-input' : 'rk-new-composer-input'}
+        rows={activeSession ? 1 : 2}
+        placeholder={
+          micActive
+            ? '正在聆听语音输入…（再次点击麦克风停止）'
+            : !activeSession
+              ? '你好，Rakko!'
+              : '继续聊一聊...'
+        }
+        value={draft}
+        onChange={(e) => handleDraftChange(e.target.value)}
+        onPaste={handlePaste}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            void handleSubmit();
+          }
+        }}
+      />
+
+      <input ref={fileInputRef} type="file" multiple hidden onChange={handleFilePick} />
+
+      <div className="rk-composer-bar">
+        <div className="rk-composer-left">
+          <button
+            type="button"
+            className={`rk-c-icon-btn${openPop === 'plus' ? ' active' : ''}`}
+            title="添加文件、截图、搜索任务或引用托管应用"
+            aria-label="添加上下文或插件"
+            onClick={(e) => toggleAnchoredPop('plus', e.currentTarget)}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+
+          {activeSession ? (
+            <button
+              type="button"
+              className={`rk-c-icon-btn${openPop === 'perm' ? ' active' : ''}`}
+              title={`会话权限档位：${PERMISSION_LABELS[effectivePermission]}`}
+              aria-label="权限档位选择"
+              onClick={(e) => toggleAnchoredPop('perm', e.currentTarget)}
+            >
+              {isLockedPerm ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 7.8-1.2" />
+                </svg>
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`rk-new-perm-btn${openPop === 'perm' ? ' active' : ''}`}
+              title={`会话权限档位：${PERMISSION_LABELS[effectivePermission]}`}
+              aria-label="权限档位选择"
+              onClick={(e) => toggleAnchoredPop('perm', e.currentTarget)}
+            >
+              {isLockedPerm ? (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+              ) : (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 7.8-1.2" />
+                </svg>
+              )}
+              <span>{PERMISSION_LABELS[effectivePermission]}</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+          )}
+        </div>
+
+        <div className="rk-composer-right">
+          <div className={`rk-me-pill${openPop === 'model' || openPop === 'effort' ? ' open' : ''}`}>
+            <button
+              type="button"
+              className="rk-me-model-btn"
+              title="切换执行引擎与模型"
+              aria-label="Harness 与模型选择"
+              onClick={(e) => {
+                setModelRailFilter(effectiveHarness);
+                toggleAnchoredPop('model', e.currentTarget);
+              }}
+            >
+              {activeSession ? (
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" />
+                </svg>
+              ) : (
+                <span className="rk-new-model-tag-sq">M</span>
+              )}
+              <span className="rk-truncate" style={{ maxWidth: 180 }}>
+                {compactModelLabel}
+              </span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            {activeSession && <span className="rk-me-dot">·</span>}
+            <button
+              type="button"
+              className={`rk-me-effort-btn${openPop === 'effort' ? ' active' : ''}`}
+              title="调节推理强度"
+              aria-label="推理强度"
+              onClick={(e) => toggleAnchoredPop('effort', e.currentTarget)}
+            >
+              {!activeSession && <span className="rk-new-effort-pi">π</span>}
+              <span>{activeEffortMeta.label}</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className={`rk-mic-circle${micActive ? ' recording' : ''}`}
+            title={micActive ? '停止语音输入' : '语音输入'}
+            aria-label="语音输入"
+            onClick={toggleVoiceInput}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+              <rect x="9" y="2" width="6" height="12" rx="3" />
+              <path d="M5 10a7 7 0 0 0 14 0" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+          </button>
+
+          {isStreaming &&
+            draft.trim() &&
+            onEnqueueTurn &&
+            onSteerTurn &&
+            activeHarnessMeta?.capabilities?.supportsSteer !== false && (
+              <button
+                type="button"
+                className="rk-steer-pill"
+                title="不排队，立即注入正在运行的 Agent 进行纠偏 (Steer)"
+                onClick={() => {
+                  const msg = draft.trim();
+                  if (!msg) return;
+                  setDraft('');
+                  void onSteerTurn(msg);
+                }}
+              >
+                插话
+              </button>
+            )}
+
+          {isStreaming && onInterruptTurn && !draft.trim() ? (
+            <button
+              type="button"
+              className="rk-send-circle is-running"
+              title="停止当前执行"
+              aria-label="停止"
+              onClick={() => void onInterruptTurn()}
+            >
+              <span className="rk-send-inner-cap">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor">
+                  <rect x="2" y="2" width="12" height="12" rx="2.5" />
+                </svg>
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`rk-send-circle${!activeSession && !draft.trim() ? ' muted-ready' : ''}`}
+              title={isStreaming ? (onEnqueueTurn ? '排入队列 (Enter)' : '插话 (Steer)') : '发送 (Enter)'}
+              aria-label={isStreaming ? (onEnqueueTurn ? '排入队列' : '插话') : '发送'}
+              disabled={
+                isStreaming &&
+                !onEnqueueTurn &&
+                (!onSteerTurn || activeHarnessMeta?.capabilities?.supportsSteer === false || !draft.trim())
+              }
+              onClick={() => void handleSubmit()}
+            >
+              <span className="rk-send-inner-cap">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M3.4 20.4 21.85 12.5a.55.55 0 0 0 0-1L3.4 3.6a.55.55 0 0 0-.77.56l1.4 6.23a.55.55 0 0 0 .48.43L14.2 12l-9.69 1.18a.55.55 0 0 0-.48.43l-1.4 6.23a.55.55 0 0 0 .77.56z" />
+                </svg>
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  // ================= VIEW A: CINDY-EXACT CENTERED NEW-TASK CANVAS =================
+  if (!activeSession) {
+    return (
+      <div className="rk-session-stage">
+        <div className="rk-empty-stage">
+          <div ref={composerWrapRef} className="rk-new-center-col">
+            {micNotice && <div className="rk-inline-toast" style={{ marginBottom: 8 }}>{micNotice}</div>}
+
+            <div className="rk-new-brand-row">
+              <div className="rk-new-brand-mark">
+                <span className="rk-new-brand-avatar" aria-hidden="true">
+                  RK
+                </span>
+                <span className="rk-new-brand-wordmark">
+                  RAKKO<span className="rk-new-brand-dot" />
+                </span>
+              </div>
+
+              <div className="rk-new-context-pills">
+                {/* Node & Workspace Mode Pill ("本机 ⌄") */}
+                <div className={`rk-new-pill-wrap${openPop === 'new-node' ? ' open' : ''}`}>
+                  <button
+                    type="button"
+                    className="rk-new-ctx-pill"
+                    title="选择执行节点、工作目录与隔离模式"
+                    onClick={() => setOpenPop((p) => (p === 'new-node' ? null : 'new-node'))}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                      <rect x="2" y="3" width="20" height="14" rx="2" />
+                      <line x1="8" y1="21" x2="16" y2="21" />
+                      <line x1="12" y1="17" x2="12" y2="21" />
+                    </svg>
+                    <span>{newNodePillLabel}</span>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                  {openPop === 'new-node' && (
+                    <div className="rk-new-pill-menu" role="menu">
+                      <div className="rk-pop-group-label">工作目录 / 仓库</div>
+                      <div style={{ padding: '2px 6px 6px' }}>
+                        <input
+                          className="rk-field font-mono"
+                          aria-label="工作目录"
+                          placeholder="工作目录"
+                          value={defaultSourceKind === 'git_repo' && defaultRepoUrl ? defaultRepoUrl : workingDir}
+                          readOnly={defaultSourceKind === 'git_repo'}
+                          onChange={(e) => setWorkingDir(e.target.value)}
+                        />
+                      </div>
+                      <div className="rk-pop-group-label">执行节点与隔离模式</div>
+                      {defaultSourceKind !== 'git_repo' && (
+                        <button
+                          type="button"
+                          className={`rk-pop-item${workspaceDriver === 'local_worktree' && !useWorktree ? ' selected' : ''}`}
+                          onClick={() => {
+                            setWorkspaceDriver('local_worktree');
+                            setUseWorktree(false);
+                            setOpenPop(null);
+                          }}
+                        >
+                          <span>🖥 本机 · 当前目录</span>
+                          <span className="rk-pop-badge">Solo</span>
+                        </button>
+                      )}
+                      {(defaultIsGit || defaultSourceKind === 'git_repo') && (
+                        <button
+                          type="button"
+                          className={`rk-pop-item${workspaceDriver === 'local_worktree' && (useWorktree || defaultSourceKind === 'git_repo') ? ' selected' : ''}`}
+                          onClick={() => {
+                            setWorkspaceDriver('local_worktree');
+                            setUseWorktree(true);
+                            setOpenPop(null);
+                          }}
+                        >
+                          <span>🌿 本机 · 隔离 Worktree</span>
+                          <span className="rk-pop-badge">推荐</span>
+                        </button>
+                      )}
+                      {(defaultIsGit || defaultSourceKind === 'git_repo') && (
+                        <button
+                          type="button"
+                          className={`rk-pop-item${workspaceDriver === 'docker_sandbox' ? ' selected' : ''}`}
+                          disabled={!dockerReady}
+                          title={dockerCap?.detail ?? '需要本机 Docker Desktop / Engine'}
+                          onClick={() => {
+                            setWorkspaceDriver('docker_sandbox');
+                            setUseWorktree(true);
+                            setOpenPop(null);
+                          }}
+                        >
+                          <span>🐳 Docker 容器沙箱</span>
+                          <span className="rk-pop-badge">{dockerReady ? '就绪' : '未就绪'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="rk-pop-item"
+                        disabled
+                        title="Stage D 云端团队版支持同网段 LAN 与成员共享节点"
+                      >
+                        <span>📡 同网段 LAN / 共享节点</span>
+                        <span className="rk-pop-badge">Stage D</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Task Mode Pill ("对话 ⌄") */}
+                <div className={`rk-new-pill-wrap${openPop === 'new-mode' ? ' open' : ''}`}>
+                  <button
+                    type="button"
+                    className="rk-new-ctx-pill"
+                    title="切换单会话、Orca 多 Agent 协同或长周期目标"
+                    onClick={() => setOpenPop((p) => (p === 'new-mode' ? null : 'new-mode'))}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                    </svg>
+                    <span>{newModePillLabel}</span>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                  {openPop === 'new-mode' && (
+                    <div className="rk-new-pill-menu" role="menu">
+                      <div className="rk-pop-group-label">任务执行模式</div>
+                      <button
+                        type="button"
+                        className={`rk-pop-item${newTaskMode === 'chat' ? ' selected' : ''}`}
+                        onClick={() => {
+                          setNewTaskMode('chat');
+                          setOpenPop(null);
+                        }}
+                      >
+                        <span>💬 对话</span>
+                        <span className="rk-pop-badge">单会话</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`rk-pop-item${newTaskMode === 'orca' ? ' selected' : ''}`}
+                        onClick={() => {
+                          setNewTaskMode('orca');
+                          setOpenPop(null);
+                          setMicNotice('Orca 多 Agent 协同编排将在 Stage B 接入，当前以单会话启动');
+                          setTimeout(() => setMicNotice(''), 2800);
+                        }}
+                      >
+                        <span>👥 Orca 协同</span>
+                        <span className="rk-pop-badge">Stage B</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`rk-pop-item${newTaskMode === 'goal' ? ' selected' : ''}`}
+                        onClick={() => {
+                          setNewTaskMode('goal');
+                          setOpenPop(null);
+                          setMicNotice('长周期自主目标编排将在 Stage B 接入，当前以单会话启动');
+                          setTimeout(() => setMicNotice(''), 2800);
+                        }}
+                      >
+                        <span>◎ 长周期目标</span>
+                        <span className="rk-pop-badge">Stage B</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {composerBoxNode}
+
+            {/* 4 Minimalist Borderless Quick Prompt Suggestions (Exact Cindy New-Task Screen) */}
+            <div className="rk-new-quick-list">
+              <button
+                type="button"
+                className="rk-new-quick-row"
+                onClick={() => setDraft('看看当前项目的核心源码结构，帮我梳理模块边界并检查最近改动')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="16 18 22 12 16 6" />
+                  <polyline points="8 6 2 12 8 18" />
+                  <line x1="14" y1="4" x2="10" y2="20" />
+                </svg>
+                <span>看看 {activeProjectName || 'rakko-mates'} 自己的源码</span>
+              </button>
+              <button
+                type="button"
+                className="rk-new-quick-row"
+                onClick={() => setDraft('帮我用 rakko_app_forge 创建一个零构建微应用草稿并完成清单自检')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="9" cy="9" r="1.5" />
+                  <path d="m21 15-5-5L5 21" />
+                </svg>
+                <span>把这批想法做成可托管的微应用</span>
+              </button>
+              <button
+                type="button"
+                className="rk-new-quick-row"
+                onClick={() => setDraft('审查当前工作区的 Git Diff、运行单元测试并总结风险点')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2" />
+                  <path d="M18 14h-8" />
+                  <path d="M15 18h-5" />
+                  <path d="M10 6h8v4h-8V6Z" />
+                </svg>
+                <span>审查当前仓库改动并跑回归测试</span>
+              </button>
+              <button
+                type="button"
+                className="rk-new-quick-row"
+                onClick={() => setDraft('找出当前仓库还没处理的待办项和潜在架构违规')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z" />
+                </svg>
+                <span>找出当前仓库还没处理的待办与架构边界问题</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rk-session-stage">
+      <div className="rk-chat-body-wrap">
+        {scrubberItems.length > 0 && (
+          <TurnScrubber items={scrubberItems} activeIndex={activeScrubberIdx} onJumpTo={handleJumpToTurn} />
+        )}
+
+        <section ref={canvasRef} className="rk-canvas" onScroll={handleCanvasScroll}>
+          <div className="rk-canvas-inner">
+
+            {pendingApprovals.length > 0 && (
+              <div className="rk-approval-card">
+                <div className="rk-approval-head">
+                  <span className="rk-approval-title">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    </svg>
+                    权限门禁确认（执行已暂停等待裁决）
+                  </span>
+                  <span className="rk-pill-warn tabular-nums">{pendingApprovals.length} 项待处理</span>
+                </div>
+                {pendingApprovals.map((apr) => (
+                  <div key={apr.id} className="rk-approval-row">
+                    <div className="rk-approval-meta">
+                      <span className="font-mono">{apr.toolName}</span>
+                      <span className="rk-pill-warn">[{apr.riskLevel}]</span>
+                      <span>{apr.reason}</span>
+                    </div>
+                    {apr.inputJson && (
+                      <code className="rk-approval-cmd font-mono">{formatCompactJson(apr.inputJson, 260)}</code>
+                    )}
+                    <input
+                      className="rk-field"
+                      placeholder="可选：填写拒绝理由或给 Agent 的替代建议..."
+                      value={denyReasons[apr.id] ?? ''}
+                      onChange={(e) => setDenyReasons((prev) => ({ ...prev, [apr.id]: e.target.value }))}
+                    />
+                    <div className="rk-capsules">
+                      <button
+                        type="button"
+                        className="rk-btn-solid"
+                        onClick={() => void onResolveApproval(apr.id, 'approved', { scope: 'once' })}
+                      >
+                        允许本次
+                      </button>
+                      <button
+                        type="button"
+                        className="rk-btn-outline"
+                        onClick={() => void onResolveApproval(apr.id, 'approved', { scope: 'session' })}
+                      >
+                        本会话允许
+                      </button>
+                      <button
+                        type="button"
+                        className="rk-btn-danger"
+                        onClick={() =>
+                          void onResolveApproval(apr.id, 'denied', {
+                            reason: denyReasons[apr.id]?.trim() || 'Denied by user',
+                          })
+                        }
+                      >
+                        拒绝
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {pendingQuestions.length > 0 && onAnswerQuestion && (
+              <div className="rk-approval-card" data-kind="question">
+                <div className="rk-approval-head">
+                  <strong className="rk-card-title">Agent 需要你的决策输入</strong>
+                  <span className="rk-pill tabular-nums">{pendingQuestions.length} 项</span>
+                </div>
+                {pendingQuestions.map((q) => (
+                  <div key={q.id} className="rk-approval-row">
+                    <div>{q.prompt}</div>
+                    {q.options.length > 0 && (
+                      <div className="rk-capsules">
+                        {q.options.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            className="rk-btn-outline"
+                            onClick={() => void onAnswerQuestion(q.id, opt)}
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="rk-capsules">
+                      <input
+                        className="rk-field"
+                        placeholder="或输入自定义回复..."
+                        value={questionDrafts[q.id] ?? ''}
+                        onChange={(e) => setQuestionDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                      />
+                      <button
+                        type="button"
+                        className="rk-btn-solid"
+                        onClick={() => {
+                          const ans = (questionDrafts[q.id] ?? '').trim();
+                          if (ans) void onAnswerQuestion(q.id, ans);
+                        }}
+                      >
+                        回复
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="rk-thread">
+              {visibleTurns.map((turn) => {
+                if (turn.kind === 'user') {
+                  const cp = turn.turnId ? checkpointsByTurnId.get(turn.turnId) : undefined;
+                  const isRewindOpen = Boolean(cp && rewindTargetId === cp.id);
+                  return (
+                    <div
+                      key={turn.id}
+                      data-turn-anchor={turn.id}
+                      className={`rk-msg-user-wrap${flashedTurnId === turn.id ? ' rk-flash-target' : ''}`}
+                    >
+                      <article className="rk-msg-user">
+                        <div className="rk-msg-body">{turn.text}</div>
+                        {turn.attachments && turn.attachments.length > 0 && (
+                          <div className="rk-capsules" style={{ marginTop: 6 }}>
+                            {turn.attachments.map((att, idx) => (
+                              <span key={idx} className="rk-pill font-mono">
+                                {att.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                      {!isStreaming && cp && onRewindToCheckpoint && (
+                        <div className="rk-turn-rewind-bar">
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            title="回溯到此轮之前（可编辑重跑并还原工作区代码快照）"
+                            onClick={() => {
+                              if (isRewindOpen) {
+                                setRewindTargetId(null);
+                              } else {
+                                setRewindTargetId(cp.id);
+                                setRewindPromptDraft(turn.text);
+                                setRewindRestoreFiles(Boolean(cp.gitRef));
+                              }
+                            }}
+                          >
+                            {isRewindOpen ? '收起回溯' : cp.gitRef ? '回溯 / 编辑重跑 (含快照)' : '回溯 / 编辑重跑'}
+                          </button>
+                        </div>
+                      )}
+                      {isRewindOpen && cp && onRewindToCheckpoint && (
+                        <div className="rk-rewind-box">
+                          <div className="rk-approval-head">
+                            <strong style={{ fontSize: 12 }}>从该轮检查点回溯</strong>
+                            <span className="rk-pill font-mono">seq ≤ {cp.seq}</span>
+                          </div>
+                          <textarea
+                            className="rk-field"
+                            rows={2}
+                            value={rewindPromptDraft}
+                            onChange={(e) => setRewindPromptDraft(e.target.value)}
+                          />
+                          {cp.gitRef && (
+                            <label className="rk-rewind-check">
+                              <input
+                                type="checkbox"
+                                checked={rewindRestoreFiles}
+                                onChange={(e) => setRewindRestoreFiles(e.target.checked)}
+                              />
+                              <span>同时还原该轮前的代码文件快照 ({cp.gitRef.slice(0, 7)})</span>
+                            </label>
+                          )}
+                          <div className="rk-capsules">
+                            <button
+                              type="button"
+                              className="rk-btn-solid"
+                              disabled={rewindBusy || !rewindPromptDraft.trim()}
+                              onClick={async () => {
+                                setRewindBusy(true);
+                                try {
+                                  const nextPrompt = rewindPromptDraft.trim();
+                                  setRewindTargetId(null);
+                                  await onRewindToCheckpoint(cp.id, {
+                                    restoreFiles: Boolean(cp.gitRef) && rewindRestoreFiles,
+                                    editedPrompt: nextPrompt,
+                                  });
+                                } finally {
+                                  setRewindBusy(false);
+                                }
+                              }}
+                            >
+                              回溯并重发
+                            </button>
+                            <button
+                              type="button"
+                              className="rk-btn-outline"
+                              disabled={rewindBusy}
+                              onClick={async () => {
+                                setRewindBusy(true);
+                                try {
+                                  setDraft(rewindPromptDraft);
+                                  setRewindTargetId(null);
+                                  await onRewindToCheckpoint(cp.id, {
+                                    restoreFiles: Boolean(cp.gitRef) && rewindRestoreFiles,
+                                  });
+                                } finally {
+                                  setRewindBusy(false);
+                                }
+                              }}
+                            >
+                              仅回溯并填回输入框
+                            </button>
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => setRewindTargetId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                if (turn.kind === 'system') {
+                  return (
+                    <div key={turn.id} className={turn.error ? 'rk-notice rk-notice-error' : 'rk-notice'}>
+                      <span>{turn.error ? `执行失败：${turn.error}` : turn.text}</span>
+                      {turn.error && lastUserPrompt && !isStreaming && (
+                        <button
+                          type="button"
+                          className="rk-btn-outline"
+                          onClick={() => void handleSubmit(lastUserPrompt)}
+                        >
+                          重试上一轮
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+
+                const completedCount = turn.tools.filter((t) => t.status === 'ok').length;
+                const forgeCards = turn.tools
+                  .filter((t) => t.toolName === 'app_pack_draft' && t.status === 'ok')
+                  .map((t) => extractForgePreviewCard(t.output))
+                  .filter((c): c is NonNullable<ReturnType<typeof extractForgePreviewCard>> => c !== null);
+
+                return (
+                  <article key={turn.id} className="rk-msg-assistant">
+                    {turn.thinking && (
+                      <div>
+                        <button
+                          type="button"
+                          className="rk-work-summary-btn"
+                          onClick={() =>
+                            setExpandedThinkingIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                          }
+                        >
+                          <span className="rk-work-dot" />
+                          <span>思考过程</span>
+                          <svg
+                            className="rk-wt-chev"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="m9 18 6-6-6-6" />
+                          </svg>
+                        </button>
+                        {expandedThinkingIds[turn.id] && (
+                          <div className="rk-thinking-text">{turn.thinking}</div>
+                        )}
+                      </div>
+                    )}
+
+                    {turn.tools.length > 0 && (
+                      <details className="rk-step-card">
+                        <summary className="rk-step-card-head tabular-nums">
+                          <span className="rk-step-count">
+                            {completedCount}/{turn.tools.length}
+                          </span>
+                          <span>
+                            ·{' '}
+                            {turn.tools
+                              .map((t) => t.toolName)
+                              .slice(0, 3)
+                              .join(' · ')}
+                            {turn.tools.length > 3 ? ` 等 ${turn.tools.length} 步` : ''}
+                          </span>
+                        </summary>
+                        <div className="rk-step-card-body">
+                          {turn.tools.map((tool, ti) => (
+                            <div key={`${tool.toolCallId}-${ti}`} className="rk-tool-step">
+                              <div className="rk-approval-meta">
+                                <span
+                                  className={
+                                    tool.status === 'error'
+                                      ? 'rk-step-icon-err'
+                                      : tool.status === 'running'
+                                        ? 'rk-step-icon-run'
+                                        : 'rk-step-icon-ok'
+                                  }
+                                >
+                                  {tool.status === 'error' ? '✕' : tool.status === 'running' ? '●' : '✓'}
+                                </span>
+                                <span className="font-mono">{tool.toolName}</span>
+                                {tool.input !== undefined && (
+                                  <span className="font-mono rk-truncate">{formatCompactJson(tool.input, 100)}</span>
+                                )}
+                              </div>
+                              {tool.output !== undefined && (
+                                <details className="rk-details">
+                                  <summary>输出详情</summary>
+                                  <pre className="rk-pre font-mono">{formatCompactJson(tool.output, 1500)}</pre>
+                                </details>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+
+                    {forgeCards.length > 0 && (
+                      <div className="rk-approval-card" data-kind="app-preview">
+                        {forgeCards.map((card) => (
+                          <div key={`${card.appId}-${card.version}`} className="rk-approval-row">
+                            <div className="rk-approval-head">
+                              <strong className="rk-card-title">
+                                微应用草稿已打包 · <span className="font-mono">{card.slug}</span>
+                              </strong>
+                              <span className="rk-pill-ok tabular-nums">v{card.version}</span>
+                            </div>
+                            <div className="rk-approval-meta">
+                              <span>{card.preflightOk === false ? '自检存在告警' : 'Pre-flight 清单自检通过'}</span>
+                              {card.releaseId && <span className="font-mono">{card.releaseId}</span>}
+                            </div>
+                            <div className="rk-capsules">
+                              {onOpenHostedApp && (
+                                <button
+                                  type="button"
+                                  className="rk-btn-solid"
+                                  onClick={() => onOpenHostedApp(card.appId)}
+                                >
+                                  在右侧栏预览 / 安装
+                                </button>
+                              )}
+                              {card.previewUrl && (
+                                <a
+                                  href={card.previewUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="rk-btn-outline"
+                                >
+                                  隔离沙箱新窗打开
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {turn.error && (
+                      <div className="rk-notice rk-notice-error">
+                        <span>{turn.error}</span>
+                        {lastUserPrompt && !isStreaming && (
+                          <button
+                            type="button"
+                            className="rk-btn-outline"
+                            onClick={() => void handleSubmit(lastUserPrompt)}
+                          >
+                            重试
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {turn.text && <MarkdownView content={turn.text} />}
+
+                    {turn.text && (
+                      <div className="rk-msg-footer">
+                        <span className="font-mono">{turn.harness ?? effectiveHarness}</span>
+                        {turn.costMicros !== undefined && (
+                          <span className="tabular-nums">${microsToUsd(turn.costMicros).toFixed(5)}</span>
+                        )}
+                        <button
+                          type="button"
+                          className="rk-btn-ghost-sm"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(turn.text).then(() => {
+                              setCopiedTurnId(turn.id);
+                              setTimeout(() => setCopiedTurnId(null), 1500);
+                            });
+                          }}
+                        >
+                          {copiedTurnId === turn.id ? '已复制' : '复制'}
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+
+              {isStreaming && (
+                <article className="rk-msg-assistant rk-msg-live">
+                  {/* Cindy Live Working Trace Timeline (Exact Image 1) */}
+                  <div className={`rk-working-trace${traceCollapsed ? ' collapsed' : ''}`}>
+                    <button
+                      type="button"
+                      className="rk-wt-head tabular-nums"
+                      onClick={() => setTraceCollapsed((c) => !c)}
+                      title="展开 / 收起实时工作步骤与思考摘要"
+                    >
+                      <span className="rk-wt-spinner" />
+                      <span className="rk-wt-head-label">正在工作...</span>
+                      <span className="rk-wt-head-time">{formatDurationMinSec(telemetry?.elapsedSec ?? 0)}</span>
+                      <svg
+                        className="rk-wt-chev"
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.9"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="m9 18 6-6-6-6" />
+                      </svg>
+                    </button>
+
+                    {!traceCollapsed && (
+                      <div className="rk-wt-steps">
+                        {liveTraceTools.map((tool, ti) => {
+                          const desc = describeToolAction(tool.toolName, tool.input);
+                          return (
+                            <div key={`${tool.toolCallId}-${ti}`} className="rk-wt-step">
+                              <span>{desc.verb}</span>
+                              <button
+                                type="button"
+                                className="rk-wt-file-chip font-mono"
+                                onClick={() => bridge.openRightSidebar('files')}
+                                title={formatCompactJson(tool.input, 200) || tool.toolName}
+                              >
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                  <path d="M14 2v6h6" />
+                                </svg>
+                                <span className="rk-truncate" style={{ maxWidth: 220 }}>
+                                  {desc.target}
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                        <div className="rk-wt-step thinking">
+                          <span className="rk-wt-thought-text">
+                            {liveThoughtLine || 'Analyzing workspace context and reasoning through next steps...'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {streamingText && <MarkdownView content={streamingText} />}
+                </article>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* ================= CINDY-EXACT COMPOSER DOCK ================= */}
+      <div className="rk-composer-dock">
+        <div ref={composerWrapRef} className="rk-composer-wrap">
+          {micNotice && <div className="rk-inline-toast">{micNotice}</div>}
+
+          {/* Running Status + Elapsed & Throughput Telemetry Bar (Exact Images 1 & 2) */}
+          {(isStreaming || telemetry) && (
+            <div className="rk-composer-running-bar">
+              <div className={`rk-cr-left${isStreaming ? '' : ' idle'}`}>
+                {isStreaming && (
+                  <svg
+                    className="rk-cr-spark"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+                    <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
+                  </svg>
+                )}
+                <span>{isStreaming ? '运行中...' : '上一轮已完成'}</span>
+              </div>
+
+              {telemetry && (
+                <div className={`rk-cr-telemetry-wrap${telemetryPinned ? ' open' : ''}`}>
+                  <button
+                    type="button"
+                    className="rk-cr-telemetry-btn tabular-nums"
+                    title="悬停或点击查看吞吐速率与累计输出用量明细"
+                    onClick={() => setTelemetryPinned((v) => !v)}
+                  >
+                    <span>{formatDurationMinSec(telemetry.elapsedSec)}</span>
+                    <span className="rk-cr-telemetry-dot">·</span>
+                    <span>{formatTpsCompact(telemetry.currentTps)}</span>
+                  </button>
+
+                  <div className="rk-telemetry-popover" role="tooltip">
+                    <div className="rk-tp-top">
+                      <div>
+                        <div className="rk-tp-main-label">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="2 12 6 12 9 4 14 20 17 12 22 12" />
+                          </svg>
+                          <span>上次请求均速</span>
+                        </div>
+                        <div className="rk-tp-big-row tabular-nums">
+                          <span className="rk-tp-big-val">{telemetry.lastTps.toFixed(1)}</span>
+                          <span className="rk-tp-big-unit">tok/s</span>
+                        </div>
+                      </div>
+                      <svg className="rk-tp-sparkline" viewBox="0 0 112 46" aria-label="Token 吞吐趋势图">
+                        <polygon className="rk-tp-spark-area" points={sparklinePaths.areaPoints} />
+                        <polyline className="rk-tp-spark-line" points={sparklinePaths.linePoints} />
+                        <line className="rk-tp-spark-base" x1="2" y1="43" x2="110" y2="43" />
+                      </svg>
+                    </div>
+                    <div className="rk-tp-metrics tabular-nums">
+                      <div className="rk-tp-metric">
+                        <span className="rk-tp-metric-label">本轮平均</span>
+                        <span className="rk-tp-metric-val">{Math.round(telemetry.avgTps)} tok/s</span>
+                      </div>
+                      <div className="rk-tp-metric">
+                        <span className="rk-tp-metric-label">累计输出</span>
+                        <span className="rk-tp-metric-val">{formatCompactTokens(telemetry.outputTokens)}</span>
+                      </div>
+                      <div className="rk-tp-metric">
+                        <span className="rk-tp-metric-label">峰值</span>
+                        <span className="rk-tp-metric-val">{Math.round(telemetry.peakTps)} tok/s</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {queuedTurns.length > 0 && (
+            <div className="rk-queue-dock" aria-label="排队中的后续指令">
+              <div className="rk-queue-head tabular-nums">
+                <span>排队队列（{queuedTurns.length} 条 · 当前轮结束后自动顺序执行）</span>
+              </div>
+              {queuedTurns.map((qItem, qIdx) => {
+                const isEditing = editingQueueId === qItem.id;
+                return (
+                  <div key={qItem.id} className="rk-queue-row">
+                    <span className="rk-pill font-mono">#{qIdx + 1}</span>
+                    {isEditing ? (
+                      <input
+                        className="rk-field"
+                        style={{ flex: 1 }}
+                        value={editingQueueText}
+                        onChange={(e) => setEditingQueueText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && editingQueueText.trim() && onUpdateQueuedTurn) {
+                            void onUpdateQueuedTurn(qItem.id, editingQueueText.trim()).then(() => setEditingQueueId(null));
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span className="rk-queue-text rk-truncate">{qItem.prompt}</span>
+                    )}
+                    <div className="rk-queue-actions">
+                      {isEditing ? (
+                        <>
+                          <button
+                            type="button"
+                            className="rk-btn-solid"
+                            onClick={() => {
+                              if (editingQueueText.trim() && onUpdateQueuedTurn) {
+                                void onUpdateQueuedTurn(qItem.id, editingQueueText.trim()).then(() =>
+                                  setEditingQueueId(null),
+                                );
+                              }
+                            }}
+                          >
+                            保存
+                          </button>
+                          <button type="button" className="rk-btn-ghost-sm" onClick={() => setEditingQueueId(null)}>
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {isStreaming &&
+                            onPromoteQueuedTurnToSteer &&
+                            activeHarnessMeta?.capabilities?.supportsSteer !== false && (
+                              <button
+                                type="button"
+                                className="rk-btn-outline"
+                                title="提前出队并以 Steer 立即纠偏"
+                                onClick={() => void onPromoteQueuedTurnToSteer(qItem.id)}
+                              >
+                                插话
+                              </button>
+                            )}
+                          {onUpdateQueuedTurn && (
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => {
+                                setEditingQueueId(qItem.id);
+                                setEditingQueueText(qItem.prompt);
+                              }}
+                            >
+                              编辑
+                            </button>
+                          )}
+                          {onCancelQueuedTurn && (
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => void onCancelQueuedTurn(qItem.id)}
+                            >
+                              移除
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {composerBoxNode}
+
+          {/* Bottom Strip: Active Session Status Strip */}
+          <div className="rk-status-strip tabular-nums">
+              {openPop === 'ws' && (
+                <div className="rk-popover rk-ws-popover" role="dialog">
+                  <div className="rk-approval-head">
+                    <strong style={{ fontSize: 13 }}>当前会话工作区</strong>
+                    <span
+                      className={
+                        activeSession.workspaceDriver === 'docker_sandbox' || activeSession.worktreeId
+                          ? 'rk-pill-ok'
+                          : 'rk-pill'
+                      }
+                    >
+                      {activeSession.workspaceDriver === 'docker_sandbox'
+                        ? 'Docker 容器沙箱'
+                        : activeSession.worktreeId
+                          ? 'Git Worktree 隔离'
+                          : '本地目录'}
+                    </span>
+                  </div>
+                  <div className="rk-ws-path-box font-mono">
+                    {worktreeBranch && <div>分支：{worktreeBranch}</div>}
+                    <div>目录：{activeSession.workingDir}</div>
+                  </div>
+                  <div className="rk-capsules">
+                    <button
+                      type="button"
+                      className="rk-btn-outline"
+                      style={{ flex: 1, justifyContent: 'center' }}
+                      onClick={() => {
+                        setOpenPop(null);
+                        bridge.openRightSidebar('diff');
+                      }}
+                    >
+                      查看改动 Diff
+                    </button>
+                    {onNewTask && (
+                      <button
+                        type="button"
+                        className="rk-btn-solid"
+                        style={{ flex: 1, justifyContent: 'center' }}
+                        onClick={() => {
+                          setOpenPop(null);
+                          onNewTask();
+                        }}
+                      >
+                        新建隔离任务
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="rk-status-group">
+                <button
+                  type="button"
+                  className="rk-status-chip"
+                  title="查看当前会话绑定的工作目录与 Worktree 状态"
+                  onClick={() => setOpenPop((p) => (p === 'ws' ? null : 'ws'))}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                    <rect x="2" y="3" width="20" height="14" rx="2" />
+                    <line x1="8" y1="21" x2="16" y2="21" />
+                    <line x1="12" y1="17" x2="12" y2="21" />
+                  </svg>
+                  <span className="font-mono rk-truncate" style={{ maxWidth: 200 }}>
+                    {workspaceShortName}
+                  </span>
+                </button>
+                <span className="rk-status-sep">|</span>
+                <button type="button" className="rk-status-chip" onClick={() => bridge.openRightSidebar('files')}>
+                  浏览文件
+                </button>
+              </div>
+
+              <div className="rk-status-group">
+                {openPop === 'ledger' && workLedger && (
+                  <div className="rk-popover rk-ledger-popover" role="dialog" aria-label="会话工作台账">
+                    <div className="rk-approval-head">
+                      <strong style={{ fontSize: 13 }}>工作台账（跨压缩自动保持）</strong>
+                      <span className="rk-pill tabular-nums">压缩 {workLedger.compactedCount} 次</span>
+                    </div>
+                    {workLedger.filesTouched.length > 0 && (
+                      <div className="rk-ledger-section">
+                        <div className="rk-pop-group-label">涉及文件 ({workLedger.filesTouched.length})</div>
+                        <div className="rk-ledger-list font-mono">
+                          {workLedger.filesTouched.slice(-8).map((f) => (
+                            <div key={f} className="rk-truncate">
+                              {f}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {workLedger.commandsRun.length > 0 && (
+                      <div className="rk-ledger-section">
+                        <div className="rk-pop-group-label">最近命令 ({workLedger.commandsRun.length})</div>
+                        <div className="rk-ledger-list font-mono">
+                          {workLedger.commandsRun.slice(-5).map((c) => (
+                            <div key={c} className="rk-truncate">
+                              $ {c}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {workLedger.conclusions.length > 0 && (
+                      <div className="rk-ledger-section">
+                        <div className="rk-pop-group-label">阶段进展</div>
+                        <div className="rk-ledger-list">
+                          {workLedger.conclusions.slice(-4).map((c, idx) => (
+                            <div key={idx} className="rk-truncate">
+                              • {c}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {workLedger &&
+                  (workLedger.filesTouched.length > 0 ||
+                    workLedger.commandsRun.length > 0 ||
+                    workLedger.compactedCount > 0) && (
+                    <button
+                      type="button"
+                      className="rk-status-chip"
+                      title="查看自动维护的工作台账（文件/命令/压缩次数）"
+                      onClick={() => setOpenPop((p) => (p === 'ledger' ? null : 'ledger'))}
+                    >
+                      台账 · {workLedger.filesTouched.length}文件
+                      {workLedger.compactedCount > 0 ? ` · ${workLedger.compactedCount}压` : ''}
+                    </button>
+                  )}
+
+                <button
+                  type="button"
+                  className="rk-status-chip"
+                  onClick={() => (onOpenModelSettings ? onOpenModelSettings() : bridge.openRightSidebar('gateway'))}
+                >
+                  {budgetSummary
+                    ? budgetRemainingPct !== null
+                      ? `今日余量 ${budgetRemainingPct.toFixed(1)}% ($${microsToUsd(budgetSummary.spentMicros).toFixed(4)})`
+                      : `已消费 $${microsToUsd(budgetSummary.spentMicros).toFixed(4)}`
+                    : '预算未限制'}
+                </button>
+                <button
+                  type="button"
+                  className="rk-status-chip rk-ctx-ring"
+                  title={
+                    sessionStats
+                      ? `上下文 ${Math.round(sessionStats.contextTokens / 1000)}k / ${Math.round(sessionStats.contextWindow / 1000)}k · 点击压缩 (/compact)`
+                      : '点击压缩上下文 (/compact)'
+                  }
+                  onClick={() => {
+                    if (onCompactSession && !isStreaming) void onCompactSession();
+                  }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 20 20">
+                    <circle cx="10" cy="10" r="7" fill="none" stroke="var(--border-default)" strokeWidth="2.5" />
+                    <circle
+                      cx="10"
+                      cy="10"
+                      r="7"
+                      fill="none"
+                      stroke="var(--text-primary)"
+                      strokeWidth="2.5"
+                      strokeDasharray={ringCircumference}
+                      strokeDashoffset={ringOffset}
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  <span>{contextPct}%</span>
+                </button>
+              </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

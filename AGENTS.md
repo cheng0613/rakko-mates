@@ -1,18 +1,20 @@
 # AGENTS.md — `rakko-mates` 工程协作宪法
 
-> 本文件是所有开发者与 AI 编码会话在 `rakko-mates` 仓库内工作的**强制前置约束**。动手改代码或写方案前，先对照本文件守住架构红线，再按第 5 节路由表按需读取对应 `docs/specs/xx.md`。
+> **文档版本**：`v1.2` · **更新日期**：`2026-12-29` · **架构基线**：[docs/architecture.md](docs/architecture.md)（`v4.0`）· [ADR-0002](docs/adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)  
+> 本文件是所有开发者与 AI 编码会话在 `rakko-mates` 仓库内工作的**强制前置约束**。动手改代码或写方案前，先对照本文件守住架构红线与执行规矩，再按第 6 节路由表按需读取对应 `docs/specs/xx.md`。
 
 ---
 
 ## 1. 项目定位与当前阶段
 
-- **产品定位**：开源、本地优先、可平滑演进至团队协同的多 Agent 编排与应用托管平台（`Pi` 默认基座 + `Orca` 星型并行协同 + `Workflow` 双驱动先接 Dify 再迁自有引擎 + `CUA` 并行沙箱 + 应用插件托管市场）。
-- **架构形态**：**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**——单机 `apps/solo-daemon`（SQLite WAL + 进程内直调）零配置启动，团队版按需拆为 9 个独立微服务（PostgreSQL Schema-per-Service + NATS JetStream）；前端同样按业务域拆为 7 个独立 `packages/ui-*`，任意 1 个 `services/<x>` + `packages/ui-<x>` + `apps/standalone-shell` 可独立打包成单品应用。
-- **发布切线（防范围蔓延）**：
-  - **v0.1（MVP）= M0 + M1 + M2**（Pi 单会话 + Orca 并行协同 + 现成 Dify Workflow/Agent 优先接入 + Cindy 风格总壳与单模块壳验证）。
-  - **v0.2 = M3 + M4**（自有 Workflow 迁移与 Shadow Run + 多 Harness/Handover + CUA 沙箱 + 应用插件托管 + 知识库/记忆/调度）。
-  - **v0.3 = M5**（团队多用户 Better Auth + PostgreSQL + NATS + `lan_direct` / `member_shared` 同网段与成员互享 + SSH/WSS 节点 + IM 槽）。
-  - 详见 [docs/TODO.md](docs/TODO.md) 与 [docs/specs/12-mvp-cutline-and-testing.md](docs/specs/12-mvp-cutline-and-testing.md)。
+- **产品定位**：开源、本地 Agent Desktop 与云端团队双模共存的企业级多 Agent 编排与应用托管平台（`Pi` 主内核基座 + **本地 Worktree / 云端容器沙箱双模工作区** + **LoopForge 风格确定性 SOP 编排** + `Orca` 星型并行协同 + 应用插件托管市场 + `CUA` 能力）。
+- **架构形态**：**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**——合起来是单机零配置全功能平台（`apps/solo-daemon` + `apps/web` + 未来 `apps/desktop` 薄壳），拆开来每个核心域既是可独立部署的微服务（9 个 `services/*`），也能配极薄壳（`apps/standalone-shell`）独立打包成单品应用（7 个 `packages/ui-*`）。
+- **四阶段发布路线（2026-12-29 · ADR-0002 重排）**：
+  - **Stage A（当前聚焦 · 企业级 Pi 内核 + 双模工作区 + Module 2 收口 + 轻量生态核）**：补齐 P0 断点（真多模态、`ask_user_question_async`、Pi 路径与 `AGENTS.md` 自动注入、审批持久化与重启对账、聊天内嵌应用预览卡、`rakko.ai.stream`/BYOK）+ 双模工作区骨架（`local_dir`/`git_repo` × `local_worktree`/`docker_sandbox` + 沙箱内外分层审批）+ Pi 深度控制力（Auto-Compaction/台账、Turn Queue/Steer、Checkpoint、运维 CLI）+ 轻量 `knowledge-memory`（External MCP + Skills + User/Project 记忆）。
+  - **Stage B（LoopForge 风格自有 SOP 编排 + Orca 多 Agent 协同）**：`workflow-orchestrator` 自有引擎（打回返工/Script 卡关/Preview 直通 Module 2/`workspaceRunId` 借用/Scheduler）+ `orca-coordinator` + `ui-orca` + 轻量 `browser_cdp` 视觉验收 + `apps/standalone-shell` 首次真拆单品验真（`UX-08`）。
+  - **Stage C（正式原生桌面客户端）**：`apps/desktop`（Tauri/Electron 薄壳，内置受管 Node+Pi，托盘/原生选目录/通知/免 Token 鉴权，支持本机 Solo ↔ 云端团队一键切换与共存）。
+  - **Stage D（云端团队分布式与重型扩展）**：Better Auth 5 级 RBAC + PostgreSQL（Schema-per-Service）+ NATS JetStream + `api-gateway` + `node-agent`（`lan_direct` / `member_shared` / Outbound WSS / SSH）+ 企业 IM 渠道 + 按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter`（`dify_app`）与重型桌面 CUA（noVNC）。
+  - 详见 [docs/TODO.md](docs/TODO.md)（`v2.0`）与 [docs/specs/12-mvp-cutline-and-testing.md](docs/specs/12-mvp-cutline-and-testing.md)（`v2.0`）。
 
 ---
 
@@ -27,21 +29,60 @@
 
 ---
 
-## 3. 模块边界与通信硬规则（CI 机械守卫）
+## 3. 模块边界、命名与可拆分通信硬规则（CI 机械守卫）
 
+- **包命名与五层单向依赖（DAG）**：
+  - 后端服务包名统一为 `@rakko/service-<name>`，前端模块包名统一为 `@rakko/ui-<name>`（与 [scripts/check-arch.mjs](scripts/check-arch.mjs) 机械守卫保持一致）。
+  - 模块依赖严格单向向下，禁止反向或同层互引：`L4 装配壳 (apps/*)` → `L3 业务产品域 (orca / workflow / app-hosting)` → `L2 会话与执行域 (session-runtime / cua-sandbox / workspace-node)` → `L1 基础支撑域 (identity-team / model-gateway / knowledge-memory)` → `L0 纯共享基座 (packages/contracts, service-kit, state-machines, design-system, ui-host-sdk)`。
 - **后端 9 个自治服务（`services/*`）**：
-  - 严禁 `services/A` 直接 `import` `services/B` 的源码或 `src/db/*`。
-  - 严禁跨服务数据库 `JOIN` 或读写他服务专属表（每个服务独占 Schema + 自己的 `outbox_events`）。
-  - 同步调他服务只走 `packages/contracts` 定义的 `ServicePort`（经 `packages/service-kit` 的 `InProcessTransport` / `HttpRpcTransport`）；异步解耦走 `Transactional Outbox` + `EventBus`。
-  - `orca-coordinator` ↔ `workflow-orchestrator` 严禁直接互引，一律经 `OrchestrationBridgePort` 解耦保持依赖 DAG 无环。
-- **前端 7 个自治 UI 包（`packages/ui-*`）**：
-  - 每个 `packages/ui-<x>` **只能依赖** `@rakko/contracts`、`@rakko/design-system`、`@rakko/ui-host-sdk` 及第三方基础库，**严禁跨 `packages/ui-*` 直接导入**。
-  - 每个 UI 包导出标准 `ModuleUiManifest`，跨模块跳转/插槽/嵌卡全部走 `HostShellBridge`，确保能直接挂进 `apps/standalone-shell` 独立打包（**UX-08 / SVC-08**）。
-- **唯一账本真源**：所有金额与配额统一使用微美元整数 `cost_micros BIGINT`（1 USD = `1_000_000`），严禁浮点存储；四级联预算预留由 `services/model-gateway` 本地事务原子执行。
+  - **一包两入口**：每个 `services/<name>/` 必须同时维护 `src/index.ts`（供 `apps/solo-daemon` 进程内装配）与 `src/server.ts`（独立起 HTTP/RPC 进程 + `/healthz` + Outbox Relay），随时可独立启动运行（**SVC-05**）。
+  - **零跨服务直引与独占数据层**：严禁 `services/A` 直接 `import` `services/B` 的源码或 `src/db/*`；严禁跨服务数据库 `JOIN` 或读写他服务专属表（每个服务独占表前缀/Schema + 自己的 `outbox_events`）。
+  - **双模通信与开发态序列化防线**：同步调用一律走 `@rakko/contracts` 的 `ServicePort`（经 `@rakko/service-kit` 的 `InProcessTransport` / `HttpRpcTransport`）；`InProcessTransport` 在开发与测试态**必须强制执行 Zod / 结构化克隆边界校验**，严禁跨服务传函数引用、数据库连接或共享可变内存对象（确保切分布式零报错，**SVC-02**）。
+  - **跨服务一致性禁大事务**：即便 Solo 模式共用同一 SQLite 文件，也严禁单数据库事务同时写两个服务的表；跨服务写编排一律走 `Saga + Idempotency-Key + 逆序幂等补偿`（**SVC-04 / SVC-06**），异步联动一律走同事务 `Transactional Outbox` + `EventBus`（**SVC-03**）。
+  - **破除双向循环依赖**：`orca-coordinator` ↔ `workflow-orchestrator` 严禁直接互引，一律经 `OrchestrationBridgePort` 由装配壳注入绑定。
+- **前端 7 个自治 UI 包（`packages/ui-*`）与独立单品壳**：
+  - 每个 `packages/ui-<x>` **只能依赖** `@rakko/contracts`、`@rakko/design-system`、`@rakko/ui-host-sdk` 及第三方基础库，**严禁跨 `packages/ui-*` 直接导入**（**SVC-01 / SVC-08**）。
+  - 每个 UI 包仅导出标准 `ModuleUiManifest`，跨模块跳转/插槽/嵌卡/收件箱接入全部走 `HostShellBridge`。
+  - **独立单品装配原则**：任意 `services/<x>` + `packages/ui-<x>` 装入 `apps/standalone-shell` 独立打包时，其依赖的 L1/L2 基础服务必须仅通过 `ServicePort` 配置切换——支持「内嵌轻单机基座（`InProcessTransport`）」或「直连远端共享服务（`HttpRpcTransport`）」，零总壳代码依赖（**UX-08 / SVC-08**）。
+- **唯一账本真源**：所有金额与配额统一使用微美元整数 `cost_micros BIGINT`（1 USD = `1_000_000`），严禁浮点存储；四级联预算预留由 `services/model-gateway` 本地事务原子执行（**SVC-07**）。
 
 ---
 
-## 4. UI、安全与跨平台禁止清单（Do Not）
+## 4. 分波次实施计划与执行纪律（先合体、锁边界、验真拆、后分布）
+
+> **总策略**：开发运行期**先合体（单机零运维，不在 M0–M4 提前被多容器/NATS/PG 拖慢）**，但架构边界从第一天按**独立模块**机械锁死；通过 **Wave 1 → Wave 4** 逐波交付并真实验证拆分能力。
+
+### 4.1 四阶段实施路线与强制准出门禁（对齐 ADR-0002）
+
+| 阶段 | 对应里程碑与范围 | 核心目标与严格推进顺序 | 强制准出验收（不过不进下一阶段） |
+| --- | --- | --- | --- |
+| **已完成基线** | **M0 + M1 + M3-03 + M4-03** | Monorepo 底座、`identity-team(Solo)`、`model-gateway`、`workspace-node`、`session-runtime`（Pi + 多 Harness/Handover）、`ui-session`、`app-hosting` + `app-sdk` + `ui-app-hosting`（含 Space/Git 同步）与 Cindy 双主题 UI 刷新 | `pnpm check:arch` / `check:licenses` / `tsc -b` / `vitest` 全绿 |
+| **Stage A · 企业级 Pi 内核与双模工作区** *(当前阶段)* | **A1 ~ A6** | ① **A1（P0 断点 + 双模工作区底座）**：真多模态、`ask_user_question_async`、Pi 路径/`AGENTS.md`、审批持久化、Module 2 预览卡/`ai.stream`/BYOK、双模项目（`local_dir`/`git_repo`）与 `WorkspaceDriver`（`local_worktree`/`docker_sandbox`）；<br>② **A2（Pi 深度控制力）**：Auto-Compaction + 工作台账、Turn Queue + Steer 分流、对话/Git Checkpoint 回滚、FTS5 搜索、Markdown 增强与 `backup/restore/doctor` CLI；<br>③ **A3（轻量生态核）**：`knowledge-memory` 首期（External MCP 渐进发现 + Skills + User/Project 长期记忆） | `RT-01 ~ RT-09`、`WN-03 ~ WN-07`、`APP-01 ~ APP-11`、`KM-01 / KM-02 / KM-04 / KM-05`、`SEC-03 / SEC-05` 全绿 |
+| **Stage B · LoopForge SOP 编排 + Orca 协同** | **B1 ~ B4** | ① **B1（LoopForge 风格自有 SOP 引擎）**：`workflow-orchestrator` 7 类节点、打回返工（`reject_to_node`）、确定性 Script 卡关、Preview 直通 Module 2 沙箱、`workspaceRunId` 借用与 `Scheduler` 定时巡检 + Teammates/Blueprints；<br>② **B2（Orca 并行协同）**：`orca-coordinator` + `ui-orca` + **`apps/standalone-shell` 首次真拆单品验真**；<br>③ **B3（轻量 Browser CDP）**：Playwright DOM/截图验收闭环 | `WT-01 ~ WT-05`、`CT-01 ~ CT-10`、`KM-06 / KM-07`、`SVC-05 ~ SVC-08`、**`UX-08`（单品独立打包）**、`UX-02`（4 Worker ≥ 55 FPS）全绿 |
+| **Stage C · 正式原生桌面客户端** | **C1** | 落地 `apps/desktop`（Tauri/Electron 薄壳，内置受管 Node+Pi）：托盘、原生选目录、OS 通知、DPAPI/Keychain 免 Token 鉴权、全局快捷键、安装包与**本机 Solo ↔ 云端团队双模切换** | Windows 11 / macOS 安装包可用、零明文密钥泄露、本地/云端切换无感 |
+| **Stage D · 云端团队分布式与重型扩展** | **D1 ~ D6** *(原 M5+)* | 仅替换基础设施与装配壳：`SQLite → PG Schema-per-Service`、`InProcess → HttpRpc`、`InMemory → NATS JetStream`、`api-gateway + node-agent`、Better Auth 5 级 RBAC、`lan_direct / member_shared / SSH`、企业 IM 渠道；按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter` 与重型桌面 CUA（noVNC） | 零业务域代码重写完成独立微服务部署；`WN-01 ~ WN-09`、`WT-06 ~ WT-11`、`CUA-01 ~ CUA-08`、`SEC-01 ~ SEC-09` 与双库集成测试全绿 |
+
+### 4.2 每个任务与模块开发的 5 条执行铁律（Definition of Done）
+
+1. **契约先行，禁止倒推**：任何跨服务接口、领域事件、错误码或表结构变更，必须先更新 `packages/contracts` 与 [方案 11](docs/specs/11-protocol-and-schema-catalog.md)，再改业务服务与前端。
+2. **默认“明天就要拆开”**：写 `services/*` 时必须同时保持 `index.ts` 与 `server.ts` 可用且不依赖他服务内部状态；写 `packages/ui-*` 时默认它下一秒就会被放进 `apps/standalone-shell` 单独构建。
+3. **以 Design Token 为 UI 基线，做功能必同步考虑 UI 与交互**：每个模块的 UI 必须以 `@rakko/design-system` 双主题语义 Token 与 [DESIGN.md](docs/design-rules/DESIGN.md) 为统一设计基线；做任何功能（含契约与后端接口）时必须同步设计对应的界面呈现与交互闭环（状态流转、流式与错误反馈、审批/待办进 `Attention Inbox`、进 `apps/standalone-shell` 时的独立可用性）。视觉精细度仍按三步节奏推进：`M0` 素颜连线壳 → `M1/M2` 实用切片 → `M2` 末 v0.1 集中视觉精修，`M3–M5` 复用组件库不返工。
+4. **确定性测试优先，不靠真模型碰运气**：状态逻辑放 `packages/state-machines` 配 `fast-check` 属性测试；运行时/Orca/Workflow 集成测试优先使用 `FakeHarnessAdapter` 与黄金 SSE 回放（L1/L2），CI 零联网零 API Key 秒级回归。
+5. **收尾必跑机械门禁**：任何实现任务或提交完成前，必须运行 `pnpm check:arch`、`pnpm check:licenses`、`pnpm typecheck`、`pnpm test`（M0 阶段统一执行 `pnpm verify:m0`）并确保全部通过；严禁跳过或屏蔽门禁规则。
+
+### 4.3 编码极简与反过度设计纪律（Ponytail）
+
+- **启用方式**：在本仓库进行写代码、修 Bug、重构、依赖选型时，默认启用 Cindy 插件 **`ponytail`**（`full` 档位：`ghost_call({ ghost_id: "ponytail", tool: "activate", args: { level: "full" } })`）；代码审查用 `review`，整仓审查用 `audit`，捷径台账用 `debt`。若运行环境无该插件，直接按下方规则执行。
+- **最小完整改动**：
+  1. 先查清改动触及的全部调用方、测试、配置与导出，再以最短、一眼可读的 diff 完整解决（不为“以后可能用到”加抽象、包装层、配置开关或冗余样板）。
+  2. 复用优先级：`已有仓库代码/组件 > 标准库或平台能力 > 已安装依赖 > 最少自写代码`；绝不为几行逻辑新增第三方依赖。
+  3. 已知局限的临时捷径必须留规范注释：`shortcut: <局限>, <何时升级>`，便于后续用 `ponytail` `debt` 统一收敛。
+  4. 非平凡逻辑（分支、循环、解析、金额、安全、新脚本/应用）必须配最小测试或断言自检；编码类回复末尾用 1–2 行注明跳过/未检查项及需要用户知晓的风险。
+- **绝不可砍（Never Cut）**：信任边界校验、防丢数据错误处理、安全与隔离红线、微美元账本精度、本文第 2–3 节的契约与模块边界不变量，以及用户明确要求的功能。
+
+---
+
+## 5. UI、安全与跨平台禁止清单（Do Not）
 
 - **UI 红线（改 UI 前必读 [docs/design-rules/DESIGN.md](docs/design-rules/DESIGN.md)）**：
   - 禁止把左侧栏做成 Harness / CLI 机器列表；左侧栏必须是任务/项目导向 + 可定制业务导航 + 已钉选托管应用，Harness/模型/节点/共享来源收口到输入框底部胶囊栏。
@@ -49,14 +90,14 @@
   - 禁止用 `opacity` 模拟灰阶文字、禁止满屏嵌套阴影卡片、禁止同屏多个竞争性加载动画；UI 数字必须 `tabular-nums`，`font-mono` 仅限代码/Diff/路径/ID/分支名。
 - **安全与运行红线**：
   - 禁止向任何子进程或托管插件透传真实上游 API Key（统一走短期 `sessionToken` + `model-gateway`）。
-  - 禁止使用 Node `readline` 解析 Pi `--mode rpc` 输出（必须使用严格 `\n` LF 分帧，防止 U+2028/U+2029 破坏 JSONL）；Pi 轮次终态必须以 `agent_settled` 为准；npm 包名必须是 `@earendil-works/pi-coding-agent`（不是旧名 `@mariozechner/*`）。
+  - 禁止使用 Node `readline` 解析 Pi `--mode rpc` 输出（必须使用严格 `\n` LF 分帧，防止 U+2028/U+2029 破坏 JSONL）；Pi 轮次终态必须以 `agent_settled` 为准；npm 包名必须是 `@earendil-works/pi-coding-agent`（不是旧名 `@mariozechner/*`），且须通过 `tools/runtimes/pi` 受管安装，禁止写进业务包依赖。
   - 禁止 Orca Worker 写入/修改/删除长期记忆（MCP 网关对 `orcaRole === 'worker'` 硬拒绝）。
   - Solo 本机模式必须绑定 `127.0.0.1` + `local_access_token`（`0600`）+ `Host` / WS `Origin` 白名单。
   - Windows 11 是一等公民：严禁依赖 POSIX-only shell 语法，终止子进程树必须使用 Win32 Job Object / POSIX PGID 防孤儿，文件写入统一 UTF-8 无 BOM 与 LF。
 
 ---
 
-## 5. 按需阅读路由表（改哪块读哪份文档）
+## 6. 按需阅读路由表（改哪块读哪份文档）
 
 | 你要修改或设计的领域 | 必读权威文档 | 对应验收编号 |
 | --- | --- | --- |
@@ -76,10 +117,22 @@
 
 ---
 
-## 6. 提交、变更与防漂移协作流程
+## 7. 提交、变更与防漂移协作流程
 
-1. **Git 提交规范**：所有提交必须遵守 [docs/contributing/git-commit-conventions.md](docs/contributing/git-commit-conventions.md)（`<type>(<scope>): <subject>` + `Task/Tests/ADR` Trailers），本地通过 `pnpm hooks:install` 启用 `.githooks/commit-msg` 与 `pre-commit` 守卫。
-2. **TODO 与编号驱动**：每个功能 PR 必须关联 [docs/TODO.md](docs/TODO.md) 中的任务 ID，并注明新增或验证的验收测试编号（如 `CT-03`、`UX-08`）。
+1. **Git 分支与提交规范**：
+   - **模块分支策略**：每个大的功能模块必须新建独立模块主分支 `module/<模块>/main`（如 `module/contracts/main`、`module/orca/main`）；其下各子功能从对应模块主分支拉出，命名为 `module/<模块>/feature/<特性>`（如 `module/orca/feature/task-board-dag`），完成后先合回 `module/<模块>/main`，验收通过再合回主干（Git `files` 引用后端不允许 `module/<模块>` 与 `module/<模块>/feature/*` 共存，故模块主分支统一带 `/main`）。
+   - **提交信息规范**：所有提交必须遵守 [docs/contributing/git-commit-conventions.md](docs/contributing/git-commit-conventions.md)（`<type>(<scope>): <subject>` + `Task/Tests/ADR` Trailers），本地通过 `pnpm hooks:install` 启用 `.githooks/commit-msg` 与 `pre-commit` 守卫。
+2. **TODO 与编号驱动**：每个功能 PR 必须关联 [docs/TODO.md](docs/TODO.md) 中的任务 ID，并注明新增或验证的验收测试编号（如 `CT-03`、`UX-08`），完成后同步勾选 `docs/TODO.md`。
 3. **先改契约再改实现**：涉及服务接口、事件或表结构调整，先更新 `packages/contracts` 与 [方案 11](docs/specs/11-protocol-and-schema-catalog.md)，再改业务服务与前端。
-4. **重大架构偏离写 ADR**：若实测或 Spike 推翻了既有方案结论，必须在 `docs/adr/000x-<slug>.md` 记录背景与决策，并同步回写对应 Spec，严禁静默绕过规范。
+4. **重大架构偏离写 ADR 与文档版本化**：若实测或 Spike 推翻了既有方案结论，必须在 `docs/adr/000x-<slug>.md` 记录背景与决策，并同步回写对应 Spec 与提升文档版本号（`vMajor.Minor`），同时更新 [docs/architecture.md](docs/architecture.md) 索引表，严禁静默绕过规范。
 5. **验证门禁必过**：合并前必须通过 `typecheck`、架构边界检查（`SVC-01 / SVC-08`）、许可证门禁（`SEC-07`）及受影响模块的 L1/L2 自动化测试。
+
+---
+
+### 文档修订记录（AGENTS.md）
+
+| 版本 | 日期 | 变更摘要 |
+| --- | --- | --- |
+| `v1.2` | `2026-12-29` | 对齐 ADR-0002：升级为 Stage A–D 四阶段路线、纳入 `apps/desktop` 双模壳与双模工作区、增加文档版本化纪律 |
+| `v1.1` | `2026-12-28` | 聚焦 v0.1 模块推进顺序，新增第 4.3 节 Ponytail 编码极简纪律与分支 `/main` 规范 |
+| `v1.0` | `2026-12-20` | 初始工程协作宪法、6 条顶层不变量与机械边界守卫规则 |

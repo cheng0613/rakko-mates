@@ -1,5 +1,6 @@
 # 方案 11：统一协议、服务端口与分服务 Schema 目录（L2 Engineering Catalog）
 
+> **文档版本**：`v1.3` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.3 修订**：增补 Stage A4 `knowledge-memory` 轻量生态核前缀（`mem_` / `skl_` / `mcp_`）、`RequestContext.orcaRole`、`km_project_trusts` 项目信任门禁表与完整 `KnowledgeMemoryPort` 同步契约  
 > **对应实现包**：`packages/contracts` + `packages/service-kit` + 各 `services/*/src/db`  
 > **定位**：M0 编码落地的**唯一工程契约目录**，汇集全系统 ID 规范、错误码、WS 帧、9 大服务 Port、领域事件主题表与分服务数据库归属清单。
 
@@ -21,6 +22,8 @@
 | `bp_` | TeamBlueprint | `que_` | OrcaQueueItem | `shr_` | HostedAppShareLink |
 | `kb_` | KnowledgeBase | `doc_` | KB Document | `sch_` | Schedule |
 | `apr_` | Approval | `qst_` | AsyncQuestion | `sag_` | Saga Instance |
+| `squ_` | SessionQueuedTurn | `chk_` | SessionCheckpoint | `mem_` | MemoryEntry |
+| `skl_` | WorkspaceSkill | `mcp_` | ExternalMcpServer | | |
 
 ### 1.2 统一调用上下文（`RequestContext`）
 
@@ -116,13 +119,13 @@ type ServerWsFrame =
 | --- | --- | --- |
 | **`IdentityTeamPort`** | `identity-team` | `resolveContext`, `checkPermission`, `checkNodeAccess`, `crudTeammate`, `crudTeamBlueprint`, `acquireControlLease`, `renewControlLease`, `releaseControlLease`, `forceTakeoverLease`, `setBudgetPolicy`, `appendAuditLog` |
 | **`ModelGatewayPort`** | `model-gateway` | `issueSessionToken`, `revokeSessionToken`, `registerRunBudget`, `getBudgetStatus`, `listRoutes`, `createProviderShare`, `revokeProviderShare`, `listReceivedShares`, `complete`, `stream`, `recordPassthroughUsage`, `queryUsageLedger` |
-| **`KnowledgeMemoryPort`** | `knowledge-memory` | `getPromptMemoryIndex`, `memoryRead/Search/Write/Delete/Consolidate`, `kbCreate/UploadDoc/DeleteDoc/Search`, `listSkills`, `loadSkill`, `mcpRegister/ListTools/CallTool/ApproveDrift`, `scheduleCrud` |
-| **`WorkspaceNodePort`** | `workspace-node` | `createPairing`, `registerNode`, `discoverLanPeers`, `listNodes`, `revokeNode`, `createShareGrant`, `revokeShareGrant`, `resolveDelegatedRoute`, `createWorktree`, `getWorktreeDiff`, `mergeWorktree`, `removeWorktree`, `openPty`, `checkRemoteProcessAlive` |
+| **`KnowledgeMemoryPort`** | `knowledge-memory` | `getPromptMemoryIndex`, `memoryList/Read/Search/Write/Delete/Consolidate`, `kbCreate/UploadDoc/DeleteDoc/Search`, `listSkills`, `loadSkill`, `saveWorkspaceSkill`, `deleteWorkspaceSkill`, `setProjectTrust`, `listTrustedProjects`, `mcpRegister/ListServers/DeleteServer/SyncTools/ListTools/DescribeTool/CallTool/ApproveDrift`, `scheduleCrud` |
+| **`WorkspaceNodePort`** | `workspace-node` | `createPairing`, `registerNode`, `discoverLanPeers`, `listNodes`, `revokeNode`, `createShareGrant`, `revokeShareGrant`, `resolveDelegatedRoute`, `upsertProject`, `listProjects`, `getDriverCapabilities`, `prepareWorkspaceRun`, `createWorktree`, `getWorktreeDiff`, `mergeWorktree`, `removeWorktree`, `createWorkspaceSnapshot`, `restoreWorkspaceSnapshot`, `openPty`, `checkRemoteProcessAlive` |
 | **`CuaSandboxPort`** | `cua-sandbox` | `allocateTarget`, `releaseTarget`, `observe`, `executeAction`, `requestHumanTakeover`, `resumeFromTakeover`, `listTimelineSteps`, `attachNoVnc`, `gcOrphanContainers` |
-| **`SessionRuntimePort`** | `session-runtime` | `createSession`, `getSession`, `listSessions`, `sendTurn`, `steerTurn`, `interruptTurn`, `idleReleaseSession`, `closeSession`, `switchHarnessHandover`, `appendEvent`, `listEvents`, `resolveApproval`, `answerAsyncQuestion`, `listRuntimeVersions`, `setActiveRuntimeVersion`, `rollbackRuntimeVersion` |
+| **`SessionRuntimePort`** | `session-runtime` | `createSession`, `getSession`, `listSessions`, `getWorkLedger`, `compactSession`, `sendTurn` *(含多模态 `images`)*, `enqueueTurn`, `listQueuedTurns`, `updateQueuedTurn`, `cancelQueuedTurn`, `promoteQueuedTurnToSteer`, `steerTurn`, `interruptTurn`, `idleReleaseSession`, `closeSession`, `switchHarnessHandover`, `listCheckpoints`, `rewindToCheckpoint`, `appendEvent`, `listEvents`, `searchEvents`, `resolveApproval`, `askAsyncQuestion`, `answerAsyncQuestion`, `listRuntimeVersions`, `setActiveRuntimeVersion`, `rollbackRuntimeVersion` |
 | **`OrcaCoordinatorPort`** | `orca-coordinator` | `startTeam`, `endTeam`, `createWorkers`, `listWorkers`, `updateWorker`, `idleWorker`, `archiveWorker`, `sendToWorker`, `waitForBatch`, `sendToLead`, `boardCreateTasks`, `boardUpdateTask`, `boardListTasks`, `queueGet/Update/Merge/Cancel/Move/Steer`, `recordHumanIntervention` |
 | **`WorkflowOrchestratorPort`** | `workflow-orchestrator` | `registerDifyApp`, `listDifyApps`, `saveWorkflow`, `publishWorkflow`, `validateWorkflow`, `setDefaultVersion`, `configureShadowRun`, `startRun`, `getRun`, `listRuns`, `cancelRun`, `resolveHumanGate`, `rejectToNode`, `replayFromNode`, `bindWorkspaceRun`, `ingestExternalUsage` |
-| **`AppHostingPort`** | `app-hosting` | `packRelease`, `listReleases`, `promoteChannel`, `rollbackChannel`, `approveRelease`, `suspendApp`, `installApp`, `upgradeInstall`, `createShareLink`, `revokeShareLink`, `kvOp`, `recordsOp`, `filesOp`, `exportBundle`, `importBundle` |
+| **`AppHostingPort`** | `app-hosting` | `ensureDefaultSpace`, `listSpaces`, `saveSpace`, `saveGitProvider`, `listGitProviders`, `deleteGitProvider`, `testGitProvider`, `createSpaceApp`, `listGitBindings`, `syncAppNow`, `toggleAutoSync`, `validateManifest`, `packRelease`, `forgePackDraft`, `listApps`, `listReleases`, `promoteChannel`, `rollbackChannel`, `approveRelease`, `suspendApp`, `installApp`, `listInstalls`, `upgradeInstall`, `uninstallApp`, `createShareLink`, `listShareLinks`, `revokeShareLink`, `kvOp`, `recordsOp`, `filesOp`, `exportBundle`, `importBundle` |
 | **`OrchestrationBridgePort`** *(解耦桥)* | 装配层绑定 | `invokeWorkflowFromOrca(ctx, slug, inputs)`, `invokeOrcaFromWorkflow(ctx, blueprintSlug, goal, initialTasks)` |
 
 ---
@@ -162,13 +165,13 @@ type ServerWsFrame =
 | --- | --- | --- |
 | **`identity-team`** | `id_organizations`, `id_users`, `id_workspaces`, `id_workspace_members`, `id_invitations`, `id_teammates`, `id_team_blueprints`, `id_budget_policies`, `id_control_leases`, `id_audit_logs`, `id_outbox_events`, `id_idempotency_keys` | `(org_id, slug)` 唯一；`id_control_leases(resource_key PK)`；`id_audit_logs(workspace_id, created_at)` |
 | **`model-gateway`** | `mg_providers`（加密凭据）, `mg_model_groups`, `mg_provider_shares`（成员间模型定向共享与限额）, `mg_session_tokens`, `mg_budget_counters`, `mg_usage_ledger`, `mg_outbox_events` | `mg_budget_counters(scope_kind, scope_id, period_key)` 唯一（原子预留锁点）；`mg_usage_ledger(workspace_id, created_at)`、`mg_usage_ledger(root_run_id)` |
-| **`knowledge-memory`** | `km_memory_entries`, `km_knowledge_bases`, `km_kb_documents`, `km_kb_chunks`（+ FTS5/pgvector 索引）, `km_skills`, `km_mcp_servers`, `km_mcp_tool_fingerprints`, `km_schedules`, `km_schedule_runs`, `km_channel_bindings`, `km_outbox_events` | `km_memory_entries(scope, scope_key, name)` 唯一；`km_schedule_runs(fire_key)` 唯一 |
+| **`knowledge-memory`** | `km_memory_entries`（+ 懒创建 `km_memory_entries_fts`）, `km_knowledge_bases`, `km_kb_documents`, `km_kb_chunks`, `km_skills`, `km_project_trusts`, `km_mcp_servers`, `km_mcp_tool_fingerprints`, `km_schedules`, `km_schedule_runs`, `km_channel_bindings`, `km_outbox_events`, `km_idempotency_keys` | `km_memory_entries(scope, scope_key, name)` 唯一；`km_project_trusts(workspace_id, canonical_repo_root)` 主键；`km_mcp_tool_fingerprints(server_id, tool_name)` 主键；`km_schedule_runs(fire_key)` 唯一 |
 | **`workspace-node`** | `wn_nodes`, `wn_node_pairings`, `wn_share_grants`（成员间 Harness 共享与客座隔离策略）, `wn_projects`, `wn_worktrees`, `wn_pty_sessions`, `wn_outbox_events`, `wn_idempotency_keys` | `wn_worktrees(node_id, path)` 唯一；`wn_nodes(workspace_id, status)` |
 | **`cua-sandbox`** | `cua_sessions`, `cua_timeline_steps`, `cua_browser_profiles`, `cua_profile_locks`, `cua_outbox_events` | `cua_profile_locks(profile_id PK)`（读写独占锁）；`cua_timeline_steps(cua_session_id, step_index)` 唯一 |
-| **`session-runtime`** | `sr_sessions`, `sr_session_events`, `sr_session_handovers`, `sr_approvals`, `sr_async_questions`, `sr_outbox_events`, `sr_idempotency_keys` | **`sr_session_events(session_id, seq)` 唯一递增索引**（WS `afterSeq` 核心）；`sr_sessions(workspace_id, updated_at)` |
+| **`session-runtime`** | `sr_sessions`, `sr_session_events`, `sr_session_events_fts`, `sr_session_handovers`, `sr_work_ledgers`, `sr_turn_queue`, `sr_checkpoints`, `sr_approvals`, `sr_session_allowed_tools`, `sr_async_questions`, `sr_outbox_events`, `sr_idempotency_keys` | **`sr_session_events(session_id, seq)` 唯一递增索引**（WS `afterSeq` 核心）；`sr_sessions(workspace_id, updated_at)`；`sr_turn_queue(session_id, status, position)`；`sr_checkpoints(session_id, seq)` |
 | **`orca-coordinator`** | `orca_teams`, `orca_workers`, `orca_dispatches`, `orca_task_nodes`, `orca_task_edges`, `orca_message_queue`, `orca_human_interventions`, `orca_sagas`, `orca_outbox_events`, `orca_idempotency_keys` | `orca_dispatches(worker_id, epoch)` 唯一；`orca_task_edges(task_id, depends_on_task_id)` 主键；`orca_message_queue(target_session_id, direction, status, priority, created_at)` |
 | **`workflow-orchestrator`** | `wf_dify_apps`（加密 Dify App Key）, `wf_definitions`, `wf_runs`, `wf_step_runs`, `wf_external_usage_executions`, `wf_outbox_events`, `wf_idempotency_keys` | `wf_definitions(workspace_id, slug, version)` 唯一；`wf_dify_apps(workspace_id, slug)` 唯一；`wf_step_runs(run_id, node_id, attempt)` 唯一 |
-| **`app-hosting`** | `app_apps`, `app_releases`, `app_installs`, `app_share_links`, `app_kv`, `app_records`, `app_files`, `app_outbox_events`, `app_idempotency_keys` | `app_releases(app_id, version)` 唯一；`app_kv(app_id, scope_key, k)` 主键；`app_share_links(token_hash)` 唯一 |
+| **`app-hosting`** | `app_spaces`, `app_git_providers`, `app_git_bindings`, `app_apps`, `app_releases`, `app_installs`, `app_share_links`, `app_kv`, `app_records`, `app_files`, `app_outbox_events`, `app_idempotency_keys` | `app_spaces(workspace_id, slug)` 唯一；`app_git_bindings(app_id)` 唯一；`app_releases(app_id, version)` 唯一；`app_kv(app_id, scope_key, k)` 主键；`app_share_links(token_hash)` 唯一 |
 
 ### 双引擎类型映射铁律（SQLite ↔ PostgreSQL）
 - 主键与外键引用：`TEXT`（ULID）

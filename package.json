@@ -20,6 +20,9 @@
     "runtimes:ensure": "node tools/runtimes/pi/ensure.mjs",
     "runtimes:update:pi": "node tools/runtimes/pi/update.mjs",
     "runtimes:gate:pi": "node tools/runtimes/pi/gate.mjs",
+    "rakko:backup": "node apps/solo-daemon/dist/cli.js backup",
+    "rakko:restore": "node apps/solo-daemon/dist/cli.js restore",
+    "rakko:doctor": "node apps/solo-daemon/dist/cli.js doctor",
     "verify:m0": "pnpm check:arch && pnpm check:licenses && pnpm typecheck && pnpm test && pnpm runtimes:gate:pi"
   },
   "devDependencies": {

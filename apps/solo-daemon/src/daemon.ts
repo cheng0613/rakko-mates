@@ -1,0 +1,1433 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  ClientWsFrameSchema,
+  ID_PREFIXES,
+  RakkoError,
+  createPrefixedId,
+  toRakkoError,
+  type RuntimeKind,
+  type ServerWsFrame,
+  type ServiceName,
+  type StreamChannel,
+} from '@rakko/contracts';
+import {
+  InMemoryEventBus,
+  InProcessTransport,
+  ServiceRegistry,
+  createLogger,
+  type StructuredLogger,
+} from '@rakko/service-kit';
+import {
+  IdentityTeamRepository,
+  SecretCipher,
+  createIdentityTeamService,
+  loadOrCreateLocalMasterKey,
+  registerIdentityTeamEndpoints,
+  type IdentityTeamService,
+} from '@rakko/service-identity-team';
+import {
+  KnowledgeMemoryRepository,
+  createKnowledgeMemoryService,
+  registerKnowledgeMemoryEndpoints,
+  type KnowledgeMemoryService,
+} from '@rakko/service-knowledge-memory';
+import {
+  ModelGatewayRepository,
+  calculateCostMicros,
+  createModelGatewayService,
+  createOpenAiHttpExecutor,
+  createOpenAiHttpStreamExecutor,
+  decodeSseChunk,
+  encodeOpenAiSseChunk,
+  registerModelGatewayEndpoints,
+  translateOpenAiChatRequestForProtocol,
+  type CanonicalUsage,
+  type ModelGatewayService,
+  type ProviderRouteSpec,
+  type SemanticModelGroup,
+  type UpstreamExecutor,
+  type UpstreamStreamExecutor,
+} from '@rakko/service-model-gateway';
+import {
+  FakeHarnessAdapter,
+  PiAdapter,
+  PiRuntimeVersionManager,
+  SessionRuntimeRepository,
+  createAcpAdapter,
+  createClaudeCodeAdapter,
+  createCodexAdapter,
+  createOpenCodeAdapter,
+  createSessionRuntimeService,
+  registerSessionRuntimeEndpoints,
+  type AgentAdapter,
+  type SessionRuntimeService,
+} from '@rakko/service-session-runtime';
+import {
+  AppHostingRepository,
+  createAppHostingService,
+  createDemoNotesAppBundle,
+  registerAppHostingEndpoints,
+  type AppHostingService,
+} from '@rakko/service-app-hosting';
+import {
+  CONTAINER_AGENT_DIR,
+  CONTAINER_PI_ROOT,
+  CONTAINER_WORKSPACE_DIR,
+  WorkspaceNodeRepository,
+  createWorkspaceNodeService,
+  registerWorkspaceNodeEndpoints,
+  type WorkspaceNodeService,
+} from '@rakko/service-workspace-node';
+import {
+  executeAppBridgeMethod,
+  handleAppBridgeHttp,
+  startAppSandboxServer,
+  type SandboxServerHandle,
+} from './app-sandbox-server.js';
+import { SoloDatabase, type StoredSessionEvent } from './db.js';
+
+export interface SoloDaemonOptions {
+  dataDir?: string;
+  dbPath?: string;
+  port?: number;
+  sandboxPort?: number;
+  localAccessToken?: string;
+  allowedOrigins?: string[];
+  webDistDir?: string;
+  logger?: StructuredLogger;
+  modelRoutes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
+  upstreamExecutor?: UpstreamExecutor;
+  upstreamStreamExecutor?: UpstreamStreamExecutor;
+}
+
+export interface SoloDaemonHandle {
+  readonly port: number;
+  readonly sandboxPort: number;
+  readonly host: '127.0.0.1';
+  readonly baseUrl: string;
+  readonly sandboxOrigin: string;
+  readonly wsUrl: string;
+  readonly localAccessToken: string;
+  readonly db: SoloDatabase;
+  readonly identityTeam: IdentityTeamService;
+  readonly modelGateway: ModelGatewayService;
+  readonly knowledgeMemory: KnowledgeMemoryService;
+  readonly workspaceNode: WorkspaceNodeService;
+  readonly sessionRuntime: SessionRuntimeService;
+  readonly appHosting: AppHostingService;
+  readonly registry: ServiceRegistry;
+  readonly transport: InProcessTransport;
+  readonly eventBus: InMemoryEventBus;
+  appendSessionEvent(sessionId: string, topic: string, data: unknown): StoredSessionEvent;
+  close(): Promise<void>;
+}
+
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+const DOCKER_HOST_RE = /^host\.docker\.internal(?::\d+)?$/i;
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+const CONTAINER_CALLBACK_PATHS = new Set([
+  '/proxy/v1/chat/completions',
+  '/policy/check',
+  '/api/runtime/question',
+  '/api/forge/validate',
+  '/api/forge/pack-draft',
+  '/api/km/memory/read',
+  '/api/km/memory/search',
+  '/api/km/memory/write',
+  '/api/km/memory/delete',
+  '/api/km/memory/consolidate',
+  '/api/km/skills/load',
+  '/api/km/mcp/list-tools',
+  '/api/km/mcp/describe-tool',
+  '/api/km/mcp/call-tool',
+]);
+
+function loadOrCreateLocalToken(dataDir: string): string {
+  const tokenPath = path.join(dataDir, 'local_access_token');
+  if (fs.existsSync(tokenPath)) {
+    const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+    if (existing.length >= 16) return existing;
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const token = `rk_local_${crypto.randomBytes(24).toString('hex')}`;
+  fs.writeFileSync(tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  return token;
+}
+
+function isOriginAllowed(origin: string | undefined, allowlist?: string[]): boolean {
+  // Non-browser local CLI/test clients omit Origin; browser requests must match loopback or explicit allowlist.
+  if (!origin) return true;
+  if (allowlist && allowlist.includes(origin)) return true;
+  return LOOPBACK_ORIGIN_RE.test(origin);
+}
+
+function timingSafeTokenMatch(provided: string | null | undefined, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractCookieToken(cookieHeader: string | undefined): string | undefined {
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === 'rakko_solo_token') return decodeURIComponent(rest.join('='));
+  }
+  return undefined;
+}
+
+function extractRequestToken(req: http.IncomingMessage, url: URL): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) return authHeader.slice('Bearer '.length);
+  const queryToken = url.searchParams.get('token');
+  if (queryToken) return queryToken;
+  return extractCookieToken(req.headers.cookie) ?? null;
+}
+
+function sendFrame(ws: WebSocket, frame: ServerWsFrame): void {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(frame));
+  }
+}
+
+export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<SoloDaemonHandle> {
+  const host = '127.0.0.1' as const;
+  const logger = opts.logger ?? createLogger('solo-daemon', () => {});
+  const dbPath = opts.dbPath ?? (opts.dataDir ? path.join(opts.dataDir, 'solo.sqlite') : ':memory:');
+  const localAccessToken =
+    opts.localAccessToken ??
+    (opts.dataDir ? loadOrCreateLocalToken(opts.dataDir) : `rk_local_${crypto.randomBytes(24).toString('hex')}`);
+
+  const db = new SoloDatabase(dbPath);
+  const registry = new ServiceRegistry();
+  const transport = new InProcessTransport({ registry, strictBoundary: true });
+  const eventBus = new InMemoryEventBus();
+
+  const identityRepo = new IdentityTeamRepository(db.db);
+  const identityTeam = createIdentityTeamService({ repository: identityRepo, eventBus });
+  registerIdentityTeamEndpoints(registry, identityTeam);
+
+  const masterKey = opts.dataDir ? loadOrCreateLocalMasterKey(opts.dataDir) : crypto.randomBytes(32);
+  const secretCipher = new SecretCipher(masterKey, 1);
+
+  const modelGatewayRepo = new ModelGatewayRepository(db.db);
+  const modelGateway = createModelGatewayService({
+    repository: modelGatewayRepo,
+    eventBus,
+    secretCipher,
+    ...(opts.modelRoutes ? { routes: opts.modelRoutes } : {}),
+    upstreamExecutor: opts.upstreamExecutor ?? createOpenAiHttpExecutor(),
+    upstreamStreamExecutor: opts.upstreamStreamExecutor ?? createOpenAiHttpStreamExecutor(),
+  });
+  registerModelGatewayEndpoints(registry, modelGateway);
+
+  const knowledgeMemoryRepo = new KnowledgeMemoryRepository(db.db);
+  const knowledgeMemory = createKnowledgeMemoryService({
+    repository: knowledgeMemoryRepo,
+    secretCipher,
+    ...(opts.dataDir ? { memoryRootDir: path.join(opts.dataDir, 'memory') } : {}),
+    eventBus,
+  });
+  registerKnowledgeMemoryEndpoints(registry, knowledgeMemory);
+
+  // Initialize PiRuntimeVersionManager early so both workspace-node (Docker mounts) and session-runtime share the same managed runtime.
+  const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+  const piUserRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'runtimes', 'pi')
+    : path.join(os.tmpdir(), `rakko-pi-runtime-${process.pid}`);
+  const piRuntimeManager = new PiRuntimeVersionManager({
+    bundledManifestPath: path.join(repoRoot, 'tools', 'runtimes', 'pi', 'manifest.json'),
+    bundledVersionsRoot: path.join(repoRoot, '.runtime-cache', 'pi'),
+    userRuntimeRoot: piUserRoot,
+  });
+
+  const worktreesRoot = opts.dataDir ? path.join(opts.dataDir, 'worktrees') : path.join(os.tmpdir(), 'rakko-worktrees');
+  const workspaceNodeRepo = new WorkspaceNodeRepository(db.db);
+  const workspaceNode = createWorkspaceNodeService({
+    repository: workspaceNodeRepo,
+    worktreesRoot,
+    piRuntimeRootResolver: () => {
+      try {
+        return piRuntimeManager.resolve().installRoot;
+      } catch {
+        return null;
+      }
+    },
+  });
+  registerWorkspaceNodeEndpoints(registry, workspaceNode);
+
+  const appArtifactsRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'artifacts')
+    : path.join(os.tmpdir(), `rakko-artifacts-${process.pid}-${Date.now()}`);
+  const appDataRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'app-data')
+    : path.join(os.tmpdir(), `rakko-appdata-${process.pid}-${Date.now()}`);
+  const appSpacesRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'spaces')
+    : path.join(os.tmpdir(), `rakko-spaces-${process.pid}-${Date.now()}`);
+  const appHostingRepo = new AppHostingRepository(db.db);
+  const appHosting = createAppHostingService({
+    repository: appHostingRepo,
+    artifactsRoot: appArtifactsRoot,
+    appDataRoot,
+    spacesRoot: appSpacesRoot,
+    secretCipher,
+    eventBus,
+  });
+  registerAppHostingEndpoints(registry, appHosting);
+
+  let sandboxHandle: SandboxServerHandle | null = null;
+  let activeBaseUrl = '';
+
+  registry.register('app-hosting', 'getRuntimeConfig', async () => ({
+    sandboxOrigin: sandboxHandle?.origin ?? '',
+    sandboxPort: sandboxHandle?.port ?? 0,
+    bridgeOrigin: activeBaseUrl,
+  }));
+
+  registry.register('app-hosting', 'installDemoApp', async (ctx, raw) => {
+    const input = (raw ?? {}) as { version?: string; escalatePermissions?: boolean; channel?: 'draft' | 'beta' | 'stable' };
+    const version = input.version ?? '1.0.0';
+    const demo = createDemoNotesAppBundle(version, Boolean(input.escalatePermissions));
+    const existingApp = appHosting.repository.getAppBySlug(ctx.workspaceId, demo.manifest.slug);
+    const existingRel = existingApp ? appHosting.repository.getReleaseByVersion(existingApp.id, version) : null;
+    const packed = existingRel
+      ? { app: existingApp!, release: existingRel }
+      : await appHosting.packRelease(ctx, {
+          manifest: demo.manifest,
+          files: demo.files,
+          channel: input.channel ?? 'stable',
+          changelog: input.escalatePermissions
+            ? 'v1.1.0: 新增 expert 模型档位与 api.github.com 外网权限（用于演示 8 维权限扩容复审）'
+            : '内置零构建示范微应用初始版本',
+        });
+    const install =
+      !input.escalatePermissions
+        ? await appHosting.installApp(ctx, {
+            appId: packed.app.id,
+            version: packed.release.version,
+            channel: input.channel ?? 'stable',
+            pinnedToSidebar: true,
+          })
+        : appHosting.repository.getInstallForUserApp(ctx.workspaceId, ctx.actorUserId, packed.app.id);
+    return { app: packed.app, release: packed.release, install };
+  });
+
+  registry.register('app-hosting', 'bridgeInvoke', async (ctx, raw) => {
+    const input = raw as {
+      appId: string;
+      releaseId: string;
+      surface?: 'sidebar' | 'chat-card';
+      method: string;
+      payload?: Record<string, unknown>;
+    };
+    const install = appHosting.repository.getInstallForUserApp(ctx.workspaceId, ctx.actorUserId, input.appId);
+    if (!install) {
+      throw new RakkoError('FORBIDDEN', `App "${input.appId}" is not installed for current user`);
+    }
+    const app = appHosting.repository.getAppById(input.appId);
+    if (!app || app.status === 'suspended') {
+      throw new RakkoError('FORBIDDEN', 'Hosted app is suspended');
+    }
+    const { payload } = appHosting.issueCapabilityToken({
+      appId: input.appId,
+      releaseId: input.releaseId,
+      orgId: ctx.orgId,
+      workspaceId: ctx.workspaceId,
+      userId: ctx.actorUserId,
+      surface: input.surface ?? 'sidebar',
+      approvedCapabilities: install.approvedCapabilities,
+      ttlMs: 30_000,
+    });
+    return executeAppBridgeMethod(
+      { appHosting, modelGateway },
+      ctx,
+      payload,
+      input.method,
+      input.payload ?? {},
+    );
+  });
+
+  // Automatically mirror app lifecycle events into immutable audit logs via EventBus
+  eventBus.subscribe('app.release.published', async (ev) => {
+    await identityTeam.appendAuditLog(db.createRequestContext(ev.traceId), {
+      action: 'app.release.published',
+      resourceType: 'hosted_app',
+      resourceId: ev.aggregateId,
+      metadata: ev.payload as Record<string, unknown>,
+    });
+  });
+  eventBus.subscribe('app.suspended', async (ev) => {
+    await identityTeam.appendAuditLog(db.createRequestContext(ev.traceId), {
+      action: 'app.suspended',
+      resourceType: 'hosted_app',
+      resourceId: ev.aggregateId,
+      metadata: ev.payload as Record<string, unknown>,
+    });
+  });
+
+  const clientSubs = new Map<WebSocket, Map<string, StreamChannel>>();
+
+  const emitSessionEventToSubscribers = (stored: StoredSessionEvent) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'session' && channel.sessionId === stored.sessionId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic: stored.topic,
+            seq: stored.seq,
+            data: stored.data,
+          });
+        }
+      }
+    }
+  };
+
+  const emitSessionTopic = (sessionId: string, topic: string, data: unknown) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'session' && channel.sessionId === sessionId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic,
+            data,
+          });
+        }
+      }
+    }
+  };
+
+  const emitEphemeralSessionDelta = (sessionId: string, data: unknown) => {
+    emitSessionTopic(sessionId, 'session.delta', data);
+  };
+
+  // Register managed Pi via PiRuntimeVersionManager (resolved from module root, never cwd-dependent) + multi-harness adapters.
+  let resolvedPi: ReturnType<PiRuntimeVersionManager['resolve']> | null = null;
+  try {
+    resolvedPi = piRuntimeManager.resolve();
+  } catch {
+    resolvedPi = null;
+  }
+  const piAdapter: AgentAdapter = resolvedPi
+    ? new PiAdapter({
+        resolveCliPath: () => piRuntimeManager.resolve().cliPath,
+        agentHomesRoot: path.join(piUserRoot, 'agent-homes'),
+      })
+    : new FakeHarnessAdapter({ kind: 'pi' });
+
+  const sessionAdapters: Partial<Record<RuntimeKind, AgentAdapter>> = {
+    pi: piAdapter,
+    opencode: createOpenCodeAdapter(),
+    'claude-code': createClaudeCodeAdapter(),
+    codex: createCodexAdapter(),
+    acp: createAcpAdapter(),
+  };
+
+  const sessionRuntimeRepo = new SessionRuntimeRepository(db.db);
+  const sessionRuntime = createSessionRuntimeService({
+    repository: sessionRuntimeRepo,
+    adapters: sessionAdapters,
+    runtimeManager: piRuntimeManager,
+    managedPiInstalled: Boolean(resolvedPi),
+    ...(resolvedPi ? { managedPiVersion: resolvedPi.version } : {}),
+    resolveRuntimeBindings: async (ctx, session) => {
+      const { sessionToken } = await modelGateway.issueSessionToken(ctx, {
+        sessionId: session.id,
+        allowedGroups: ['fast', 'standard', 'expert', 'vision-cua'],
+        ttlMs: 60 * 60 * 1000,
+      });
+
+      if (session.workspaceDriver === 'docker_sandbox') {
+        const wt = session.worktreeId
+          ? await workspaceNode.getWorktree(ctx, { worktreeId: session.worktreeId })
+          : null;
+        const containerId = session.sandboxContainerId ?? wt?.containerId;
+        const hostAgentDir = session.sandboxAgentDir ?? wt?.containerAgentDir;
+        if (!containerId || !hostAgentDir) {
+          throw new RakkoError(
+            'NODE_OFFLINE',
+            `Session "${session.id}" requires Docker sandbox container, but no running container binding was found (fail-closed).`,
+          );
+        }
+        const manifest = piRuntimeManager.readBundledManifest();
+        const containerBaseUrl = activeBaseUrl.replace('://127.0.0.1:', '://host.docker.internal:');
+        return {
+          proxyAuth: { baseUrl: `${containerBaseUrl}/proxy/v1`, sessionToken },
+          policyEndpointUrl: `${containerBaseUrl}/policy/check`,
+          forgeEndpointUrl: `${containerBaseUrl}/api/forge`,
+          questionEndpointUrl: `${containerBaseUrl}/api/runtime/question`,
+          kmEndpointUrl: `${containerBaseUrl}/api/km`,
+          dockerSandbox: {
+            containerId,
+            hostAgentDir,
+            containerWorkspaceDir: CONTAINER_WORKSPACE_DIR,
+            containerAgentDir: CONTAINER_AGENT_DIR,
+            containerPiCliPath: `${CONTAINER_PI_ROOT}/node_modules/${manifest.package}/${manifest.cliEntry}`,
+          },
+        };
+      }
+
+      return {
+        proxyAuth: { baseUrl: `${activeBaseUrl}/proxy/v1`, sessionToken },
+        policyEndpointUrl: `${activeBaseUrl}/policy/check`,
+        forgeEndpointUrl: `${activeBaseUrl}/api/forge`,
+        questionEndpointUrl: `${activeBaseUrl}/api/runtime/question`,
+        kmEndpointUrl: `${activeBaseUrl}/api/km`,
+      };
+    },
+    resolveContextAppendix: async (ctx, session) => {
+      return await knowledgeMemory.buildPromptEcosystemAppendix(ctx, { workingDir: session.workingDir });
+    },
+    onAuditLog: async (ctx, ev) => {
+      await identityTeam.appendAuditLog(ctx, {
+        action: ev.action,
+        resourceType: ev.targetType,
+        resourceId: ev.targetId,
+        ...(ev.metadata ? { metadata: ev.metadata } : {}),
+      });
+    },
+    checkpointHooks: {
+      createSnapshot: async (workingDir) => {
+        const res = await workspaceNode.createWorkspaceSnapshot(db.createRequestContext(`chk_${Date.now()}`), {
+          path: workingDir,
+        });
+        return res.gitRef;
+      },
+      restoreSnapshot: async (workingDir, gitRef) => {
+        const res = await workspaceNode.restoreWorkspaceSnapshot(db.createRequestContext(`rst_${Date.now()}`), {
+          path: workingDir,
+          gitRef,
+        });
+        return res.restored;
+      },
+    },
+    eventBus,
+    onLiveDelta: (sid, ev) => emitEphemeralSessionDelta(sid, ev),
+    onPersistedEvent: (stored) => emitSessionEventToSubscribers(stored),
+    onQueueUpdated: (sid, items) => emitSessionTopic(sid, 'turn.queue.updated', { sessionId: sid, items }),
+  });
+  await sessionRuntime.reconcileOrphanSessions(new Set());
+  registerSessionRuntimeEndpoints(registry, sessionRuntime);
+
+  const appendSessionEvent = (sessionId: string, topic: string, data: unknown): StoredSessionEvent => {
+    const stored = db.appendSessionEvent(sessionId, topic, data);
+    emitSessionEventToSubscribers(stored);
+    return stored;
+  };
+
+  registry.register(
+    'model-gateway',
+    'streamToSession',
+    async (
+      ctx,
+      input: {
+        sessionId: string;
+        modelGroup: SemanticModelGroup;
+        messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+      },
+    ) => {
+      const res = await modelGateway.stream(
+        ctx,
+        {
+          sessionId: input.sessionId,
+          modelGroup: input.modelGroup,
+          request: { model: input.modelGroup, messages: input.messages, stream: true },
+        },
+        (chunk) => {
+          if (chunk.kind === 'text_delta' || chunk.kind === 'thinking_delta') {
+            emitEphemeralSessionDelta(input.sessionId, chunk);
+          }
+        },
+      );
+      const stored = appendSessionEvent(input.sessionId, 'session.event.appended', {
+        role: 'assistant',
+        model: res.model,
+        text: res.text,
+        ...(res.thinking ? { thinking: res.thinking } : {}),
+        costMicros: res.costMicros,
+      });
+      return { seq: stored.seq, text: res.text, model: res.model, costMicros: res.costMicros };
+    },
+  );
+
+  const server = http.createServer((req, res) => {
+    const reqHost = req.headers.host ?? '';
+    const pathnameOnly = (req.url ?? '/').split('?')[0] ?? '/';
+    const isLoopbackHost = LOOPBACK_HOST_RE.test(reqHost);
+    // SEC-01 hardened container bridge: host.docker.internal is ONLY accepted on non-browser POST callbacks carrying x-rakko-session-token.
+    const isContainerCallback =
+      DOCKER_HOST_RE.test(reqHost) &&
+      !req.headers.origin &&
+      req.method === 'POST' &&
+      typeof req.headers['x-rakko-session-token'] === 'string' &&
+      req.headers['x-rakko-session-token'].length > 0 &&
+      CONTAINER_CALLBACK_PATHS.has(pathnameOnly);
+
+    if (!isLoopbackHost && !isContainerCallback) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: 'Invalid Host header' } }));
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (origin && isOriginAllowed(origin, opts.allowedOrigins)) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('vary', 'Origin');
+    } else if (origin) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: 'Origin rejected' } }));
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', `http://${reqHost}`);
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          mode: 'solo',
+          db: 'sqlite-wal',
+          fts5: db.fts5Available,
+          tenant: db.tenant,
+        }),
+      );
+      return;
+    }
+
+    // Transparent zero-key multi-protocol streaming proxy with pre-call budget cap & 429/5xx fallback (RT-03 / RT-04 / RT-05 / SVC-07).
+    if (req.method === 'POST' && url.pathname === '/proxy/v1/chat/completions') {
+      void (async () => {
+        const proxyCtx = db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent));
+        let budgetReservation: { reservedScopes: Array<{ scopeKind: 'org' | 'workspace' | 'user' | 'run'; scopeId: string; periodKey: string }>; estimatedMicros: number } | null = null;
+        let settled = false;
+        try {
+          const rawSessionToken =
+            typeof req.headers['x-rakko-session-token'] === 'string'
+              ? req.headers['x-rakko-session-token']
+              : req.headers.authorization?.startsWith('Bearer ')
+                ? req.headers.authorization.slice('Bearer '.length)
+                : '';
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const reqBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          const rawEffort = req.headers['x-rakko-reasoning-effort'];
+          if (
+            typeof rawEffort === 'string' &&
+            reqBody.reasoning_effort === undefined &&
+            (rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' || rawEffort === 'xhigh')
+          ) {
+            reqBody.reasoning_effort = rawEffort === 'xhigh' ? 'high' : rawEffort;
+          }
+          const { token, candidates } = modelGateway.resolveRoutesForProxy(
+            rawSessionToken,
+            typeof reqBody.model === 'string' ? reqBody.model : undefined,
+          );
+
+          // Pre-call atomic 4-level budget reservation (hard cap BEFORE calling upstream)
+          budgetReservation = modelGateway.reserveProxyBudget(proxyCtx, {
+            ...(token.rootRunId ? { rootRunId: token.rootRunId } : {}),
+            estimatedMicros: 5_000,
+          });
+
+          const isStream = reqBody.stream === true;
+          let lastStatus = 502;
+          let lastError = 'All upstream providers failed';
+
+          for (const route of candidates) {
+            const forwardBody = translateOpenAiChatRequestForProtocol(route.protocol, route.modelId, reqBody, isStream);
+            const base = route.baseUrl!.replace(/\/$/, '');
+            const upstreamHeaders: Record<string, string> = {
+              'content-type': 'application/json',
+              ...(isStream ? { accept: 'text/event-stream' } : {}),
+            };
+            let upstreamUrl: string;
+            if (route.protocol === 'anthropic-messages') {
+              upstreamUrl = `${base}/messages`;
+              if (route.apiKey) upstreamHeaders['x-api-key'] = route.apiKey;
+              upstreamHeaders['anthropic-version'] = '2023-06-01';
+            } else if (route.protocol === 'gemini-native') {
+              const method = isStream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+              const keySuffix = route.apiKey ? `${method.includes('?') ? '&' : '?'}key=${encodeURIComponent(route.apiKey)}` : '';
+              upstreamUrl = `${base}/models/${encodeURIComponent(route.modelId)}:${method}${keySuffix}`;
+            } else {
+              upstreamUrl = `${base}/chat/completions`;
+              if (route.apiKey) upstreamHeaders.authorization = `Bearer ${route.apiKey}`;
+            }
+
+            let upstreamResp: Response;
+            try {
+              upstreamResp = await fetch(upstreamUrl, {
+                method: 'POST',
+                headers: upstreamHeaders,
+                body: JSON.stringify(forwardBody),
+              });
+            } catch (fetchErr) {
+              lastStatus = 503;
+              lastError = fetchErr instanceof Error ? fetchErr.message : 'Upstream unreachable';
+              continue;
+            }
+
+            if (!upstreamResp.ok || !upstreamResp.body) {
+              const errText = await upstreamResp.text().catch(() => '');
+              lastStatus = upstreamResp.status || 502;
+              lastError = route.apiKey ? errText.split(route.apiKey).join('[REDACTED]') : errText;
+              if (lastStatus === 429 || lastStatus >= 500) {
+                continue; // Fallback to next candidate route
+              }
+              break;
+            }
+
+            let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+            if (isStream) {
+              res.writeHead(200, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-cache',
+                connection: 'keep-alive',
+              });
+              const reader = upstreamResp.body.getReader();
+              const decoder = new TextDecoder('utf-8');
+              let sseBuf = '';
+              let toolIdx = 0;
+              const synthId = `chatcmpl_${Date.now()}`;
+
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (route.protocol === 'openai-chat') {
+                  res.write(Buffer.from(value));
+                }
+                sseBuf += decoder.decode(value, { stream: true });
+                let nl: number;
+                while ((nl = sseBuf.indexOf('\n')) !== -1) {
+                  const line = sseBuf.slice(0, nl).replace(/\r$/, '');
+                  sseBuf = sseBuf.slice(nl + 1);
+                  if (!line.startsWith('data:')) continue;
+                  const payload = line.slice(5).trim();
+                  if (!payload || payload === '[DONE]') continue;
+                  try {
+                    const parsed = JSON.parse(payload) as Record<string, unknown>;
+                    for (const c of decodeSseChunk(route.protocol, parsed)) {
+                      if (c.kind === 'usage') {
+                        usage = {
+                          inputTokens: c.usage.inputTokens || usage.inputTokens,
+                          outputTokens: c.usage.outputTokens || usage.outputTokens,
+                          cacheReadTokens: c.usage.cacheReadTokens || usage.cacheReadTokens,
+                          cacheWriteTokens: c.usage.cacheWriteTokens || usage.cacheWriteTokens,
+                        };
+                      }
+                      if (route.protocol !== 'openai-chat') {
+                        const frame = encodeOpenAiSseChunk(synthId, route.modelId, c, c.kind === 'tool_call' ? toolIdx++ : 0);
+                        if (frame) res.write(frame);
+                      }
+                    }
+                  } catch {
+                    // Ignore non-JSON SSE keepalives
+                  }
+                }
+              }
+              if (route.protocol !== 'openai-chat') {
+                res.write('data: [DONE]\n\n');
+              }
+              res.end();
+            } else {
+              const rawRespText = await upstreamResp.text();
+              if (route.protocol === 'openai-chat') {
+                try {
+                  const parsed = JSON.parse(rawRespText) as {
+                    usage?: {
+                      prompt_tokens?: number;
+                      completion_tokens?: number;
+                      prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+                    };
+                  };
+                  if (parsed.usage) {
+                    usage = {
+                      inputTokens: Number(parsed.usage.prompt_tokens ?? 0),
+                      outputTokens: Number(parsed.usage.completion_tokens ?? 0),
+                      cacheReadTokens: Number(parsed.usage.prompt_tokens_details?.cached_tokens ?? 0),
+                      cacheWriteTokens: Number(parsed.usage.prompt_tokens_details?.cache_write_tokens ?? 0),
+                    };
+                  }
+                } catch {
+                  // Pass through raw response
+                }
+                res.writeHead(upstreamResp.status, { 'content-type': 'application/json' });
+                res.end(rawRespText);
+              } else {
+                // Non-stream Anthropic / Gemini -> OpenAI JSON
+                let text = '';
+                const parsed = JSON.parse(rawRespText) as Record<string, unknown>;
+                for (const c of decodeSseChunk(route.protocol, parsed)) {
+                  if (c.kind === 'text_delta') text += c.text;
+                  else if (c.kind === 'usage') usage = c.usage;
+                }
+                if (route.protocol === 'anthropic-messages' && Array.isArray(parsed.content)) {
+                  for (const blk of parsed.content as Array<Record<string, unknown>>) {
+                    if (blk.type === 'text' && typeof blk.text === 'string') text += blk.text;
+                  }
+                  const u = parsed.usage as Record<string, unknown> | undefined;
+                  if (u) {
+                    usage = {
+                      inputTokens: Number(u.input_tokens ?? 0),
+                      outputTokens: Number(u.output_tokens ?? 0),
+                      cacheReadTokens: Number(u.cache_read_input_tokens ?? 0),
+                      cacheWriteTokens: Number(u.cache_creation_input_tokens ?? 0),
+                    };
+                  }
+                }
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    id: `chatcmpl_${Date.now()}`,
+                    object: 'chat.completion',
+                    model: route.modelId,
+                    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: usage.inputTokens, completion_tokens: usage.outputTokens },
+                  }),
+                );
+              }
+            }
+
+            const costMicros = calculateCostMicros(route, usage);
+            await modelGateway.settleProxyBudget(proxyCtx, {
+              reservedScopes: budgetReservation.reservedScopes,
+              estimatedMicros: budgetReservation.estimatedMicros,
+              actualMicros: costMicros,
+              ledger: {
+                sessionId: token.sessionId,
+                ...(token.rootRunId ? { rootRunId: token.rootRunId } : {}),
+                providerId: route.providerId,
+                modelId: route.modelId,
+                usage,
+              },
+            });
+            settled = true;
+            return;
+          }
+
+          // All routes failed -> release full budget reservation
+          await modelGateway.settleProxyBudget(proxyCtx, {
+            reservedScopes: budgetReservation.reservedScopes,
+            estimatedMicros: budgetReservation.estimatedMicros,
+            actualMicros: 0,
+          });
+          settled = true;
+          res.writeHead(lastStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: lastError || `Upstream HTTP ${lastStatus}` } }));
+        } catch (err) {
+          if (budgetReservation && !settled) {
+            await modelGateway
+              .settleProxyBudget(proxyCtx, {
+                reservedScopes: budgetReservation.reservedScopes,
+                estimatedMicros: budgetReservation.estimatedMicros,
+                actualMicros: 0,
+              })
+              .catch(() => {});
+          }
+          const rk = toRakkoError(err);
+          if (!res.headersSent) {
+            res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: rk.toPayload() }));
+          } else {
+            res.end();
+          }
+        }
+      })();
+      return;
+    }
+
+    // Blocking host tool permission gate for rakko-pi-bridge (RT-02 / RT-06).
+    if (req.method === 'POST' && url.pathname === '/policy/check') {
+      void (async () => {
+        try {
+          const rawSessionToken =
+            typeof req.headers['x-rakko-session-token'] === 'string' ? req.headers['x-rakko-session-token'] : '';
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            toolName: string;
+            input: unknown;
+          };
+          const ctx = db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent));
+          const evalRes = await sessionRuntime.evaluateAndRecordToolCall(ctx, {
+            sessionId: tokenRec.sessionId,
+            toolName: body.toolName,
+            toolInput: body.input,
+          });
+          if (evalRes.allow) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ allow: true }));
+            return;
+          }
+          if (evalRes.approval) {
+            const verdict = await sessionRuntime.waitForApprovalDecision(evalRes.approval.id);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(verdict));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ allow: false, reason: evalRes.reason ?? 'Denied by policy' }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ allow: false, reason: rk.message }));
+        }
+      })();
+      return;
+    }
+
+    // Non-blocking async user decision endpoint for rakko-pi-bridge (RT-02 / A2-02)
+    if (req.method === 'POST' && url.pathname === '/api/runtime/question') {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          // Host authority: sessionId ALWAYS comes from the validated sessionToken, never body
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+            prompt?: string;
+            options?: string[];
+          };
+          const promptText = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+          if (!promptText) {
+            throw new RakkoError('INVALID_PARAMS', 'Question prompt is required');
+          }
+          const options = Array.isArray(body.options)
+            ? body.options.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8)
+            : [];
+          const ctx = db.createRequestContext(`trc_qst_${Date.now()}`);
+          const question = await sessionRuntime.askAsyncQuestion(ctx, {
+            sessionId: tokenRec.sessionId,
+            prompt: promptText,
+            options,
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: question }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message } }));
+        }
+      })();
+      return;
+    }
+
+    // Agent-side rakko_app_forge endpoints (/api/forge/validate, /api/forge/pack-draft) authenticated via sessionToken (APP-04)
+    if (req.method === 'POST' && (url.pathname === '/api/forge/validate' || url.pathname === '/api/forge/pack-draft')) {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const ctx = db.createRequestContext(`trc_forge_${Date.now()}`);
+          const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
+          const rawDir = typeof body.sourceDir === 'string' ? body.sourceDir : '.';
+          let resolvedDir: string;
+          if (
+            session?.workspaceDriver === 'docker_sandbox' &&
+            (rawDir === CONTAINER_WORKSPACE_DIR || rawDir.startsWith(`${CONTAINER_WORKSPACE_DIR}/`))
+          ) {
+            const relFromContainer = rawDir.slice(CONTAINER_WORKSPACE_DIR.length).replace(/^\/+/, '');
+            resolvedDir = path.resolve(session.workingDir, relFromContainer || '.');
+          } else {
+            resolvedDir = path.isAbsolute(rawDir)
+              ? rawDir
+              : path.resolve(session?.workingDir ?? process.cwd(), rawDir);
+          }
+
+          if (url.pathname === '/api/forge/validate') {
+            const report = await appHosting.validateManifest(ctx, { sourceDir: resolvedDir });
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, result: report }));
+            return;
+          }
+
+          const forged = await appHosting.forgePackDraft(ctx, {
+            sourceDir: resolvedDir,
+            ...(typeof body.targetChannel === 'string' ? { targetChannel: body.targetChannel } : {}),
+            ...(typeof body.changelog === 'string' ? { changelog: body.changelog } : {}),
+            ...(typeof body.devDraftReload === 'boolean' ? { devDraftReload: body.devDraftReload } : {}),
+            ...(typeof body.autoApprove === 'boolean' ? { autoApprove: body.autoApprove } : {}),
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: {
+                appId: forged.app.id,
+                slug: forged.app.slug,
+                version: forged.release.version,
+                releaseId: forged.release.id,
+                previewUrl: sandboxHandle ? `${sandboxHandle.origin}/app/${forged.release.id}/?surface=sidebar` : '',
+                preflight: forged.preflight,
+              },
+            }),
+          );
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+        }
+      })();
+      return;
+    }
+
+    // Stage A4: Knowledge-Memory, Skills & External MCP Gateway endpoints for Pi (/api/km/*), host-authenticated via sessionToken
+    if (req.method === 'POST' && url.pathname.startsWith('/api/km/')) {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const ctx = db.createRequestContext(`trc_km_${Date.now()}`);
+          const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
+          const workingDir = session?.workingDir;
+
+          let result: unknown;
+          switch (url.pathname) {
+            case '/api/km/memory/read':
+              result = await knowledgeMemory.memoryRead(ctx, {
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                ...(typeof body.name === 'string' ? { name: body.name } : {}),
+                ...(typeof body.filename === 'string' ? { filename: body.filename } : {}),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/search':
+              result = await knowledgeMemory.memorySearch(ctx, {
+                query: String(body.query ?? ''),
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/write':
+              result = await knowledgeMemory.memoryWrite(ctx, {
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                category: body.category as 'user' | 'feedback' | 'project' | 'reference',
+                name: String(body.name ?? ''),
+                title: String(body.title ?? ''),
+                description: String(body.description ?? ''),
+                body: String(body.body ?? ''),
+                ...(typeof body.mode === 'string' ? { mode: body.mode as 'create' | 'update' | 'upsert' } : {}),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/delete':
+              result = await knowledgeMemory.memoryDelete(ctx, {
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                name: String(body.name ?? ''),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/consolidate':
+              result = await knowledgeMemory.memoryConsolidate(ctx, {
+                scope: body.scope as 'user' | 'project',
+                sources: Array.isArray(body.sources) ? body.sources.map(String) : [],
+                target: body.target as {
+                  category: 'user' | 'feedback' | 'project' | 'reference';
+                  name: string;
+                  title: string;
+                  description: string;
+                  body: string;
+                },
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/skills/load':
+              result = await knowledgeMemory.loadSkill(ctx, {
+                slug: String(body.slug ?? ''),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/mcp/list-tools':
+              result = await knowledgeMemory.mcpListTools(ctx, {
+                ...(typeof body.serverId === 'string' ? { serverId: body.serverId } : {}),
+                includeDrifted: false,
+              });
+              break;
+            case '/api/km/mcp/describe-tool':
+              result = await knowledgeMemory.mcpDescribeTool(ctx, {
+                serverId: String(body.serverId ?? ''),
+                toolName: String(body.toolName ?? ''),
+              });
+              break;
+            case '/api/km/mcp/call-tool':
+              result = await knowledgeMemory.mcpCallTool(ctx, {
+                serverId: String(body.serverId ?? ''),
+                toolName: String(body.toolName ?? ''),
+                ...(body.arguments && typeof body.arguments === 'object'
+                  ? { arguments: body.arguments as Record<string, unknown> }
+                  : {}),
+              });
+              break;
+            default:
+              throw new RakkoError('NOT_FOUND', `Unknown KM endpoint: ${url.pathname}`);
+          }
+
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+        }
+      })();
+      return;
+    }
+
+    // Standalone hosted micro-app capability bridge (/api/app-bridge/v1/*) authenticated via app_capability_token (APP-08/09)
+    if (
+      sandboxHandle &&
+      handleAppBridgeHttp(req, res, url, {
+        appHosting,
+        modelGateway,
+        sandboxOrigin: sandboxHandle.origin,
+      })
+    ) {
+      return;
+    }
+
+    // All /api/* routes require local_access_token (SEC-01)
+    if (url.pathname.startsWith('/api/')) {
+      const token = extractRequestToken(req, url);
+      if (!timingSafeTokenMatch(token, localAccessToken)) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid local access token' } }));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/auth/cookie') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'set-cookie': `rakko_solo_token=${encodeURIComponent(localAccessToken)}; HttpOnly; SameSite=Strict; Path=/`,
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/context') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, mode: 'solo', tenant: db.tenant }));
+        return;
+      }
+    }
+
+    // Single-process production web UI static serving (apps/web/dist) with SEC-01 cookie bootstrap
+    const webDist = opts.webDistDir ?? path.join(process.cwd(), 'apps', 'web', 'dist');
+    if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/proxy/') && fs.existsSync(path.join(webDist, 'index.html'))) {
+      const urlToken = url.searchParams.get('token');
+      const reqRel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+      const resolvedFile = path.resolve(webDist, reqRel);
+      const safeFile =
+        resolvedFile.startsWith(path.resolve(webDist)) && fs.existsSync(resolvedFile) && fs.statSync(resolvedFile).isFile()
+          ? resolvedFile
+          : path.join(webDist, 'index.html');
+      const ext = path.extname(safeFile).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'application/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.ico': 'image/x-icon',
+      };
+      const headers: Record<string, string> = {
+        'content-type': mimeMap[ext] ?? 'application/octet-stream',
+        'cache-control':
+          ext === '.html'
+            ? 'no-store'
+            : reqRel.startsWith('assets/')
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache',
+      };
+      if (urlToken && timingSafeTokenMatch(urlToken, localAccessToken)) {
+        headers['set-cookie'] = `rakko_solo_token=${encodeURIComponent(localAccessToken)}; HttpOnly; SameSite=Strict; Path=/`;
+      }
+      res.writeHead(200, headers);
+      res.end(fs.readFileSync(safeFile));
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }));
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    const reqHost = req.headers.host ?? '';
+    const origin = req.headers.origin;
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+    if (url.pathname !== '/ws' || !LOOPBACK_HOST_RE.test(reqHost) || !isOriginAllowed(origin, opts.allowedOrigins)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const providedToken = extractRequestToken(req, url);
+    if (!timingSafeTokenMatch(providedToken, localAccessToken)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
+    const subs = new Map<string, StreamChannel>();
+    const ptyUnsubs = new Map<string, () => void>();
+    const ptyClientToServer = new Map<string, string>();
+    clientSubs.set(ws, subs);
+
+    ws.on('close', () => {
+      clientSubs.delete(ws);
+      for (const unsub of ptyUnsubs.values()) unsub();
+      ptyUnsubs.clear();
+      ptyClientToServer.clear();
+    });
+
+    ws.on('message', async (raw) => {
+      let json: unknown;
+      try {
+        json = JSON.parse(raw.toString('utf8'));
+      } catch {
+        sendFrame(ws, {
+          type: 'rpc.res',
+          id: 'parse',
+          ok: false,
+          error: new RakkoError('INVALID_PARAMS', 'Invalid JSON frame').toPayload(),
+        });
+        return;
+      }
+
+      const parsed = ClientWsFrameSchema.safeParse(json);
+      if (!parsed.success) {
+        const frameId =
+          json && typeof json === 'object' && 'id' in json && typeof (json as { id: unknown }).id === 'string'
+            ? (json as { id: string }).id
+            : 'unknown';
+        sendFrame(ws, {
+          type: 'rpc.res',
+          id: frameId,
+          ok: false,
+          error: new RakkoError('INVALID_PARAMS', 'Invalid WebSocket frame', {
+            details: parsed.error.flatten(),
+          }).toPayload(),
+        });
+        return;
+      }
+
+      const frame = parsed.data;
+      if (frame.type === 'ping') {
+        sendFrame(ws, { type: 'pong', ts: frame.ts });
+        return;
+      }
+
+      if (frame.type === 'stream.subscribe') {
+        subs.set(frame.subscriptionId, frame.channel);
+        if (frame.channel.kind === 'session') {
+          const missed = db.listSessionEventsAfter(frame.channel.sessionId, frame.channel.afterSeq);
+          for (const ev of missed) {
+            sendFrame(ws, {
+              type: 'stream.event',
+              subscriptionId: frame.subscriptionId,
+              topic: ev.topic,
+              seq: ev.seq,
+              data: ev.data,
+            });
+          }
+        }
+        return;
+      }
+
+      if (frame.type === 'stream.unsubscribe') {
+        subs.delete(frame.subscriptionId);
+        return;
+      }
+
+      if (frame.type === 'pty.open') {
+        try {
+          const info = workspaceNode.ptyManager.open({
+            cwd: frame.cwd,
+            cols: frame.cols,
+            rows: frame.rows,
+          });
+          const unsub = workspaceNode.ptyManager.subscribe(
+            info.ptyId,
+            (chunk) => {
+              sendFrame(ws, {
+                type: 'pty.data',
+                ptyId: frame.ptyId,
+                dataBase64: Buffer.from(chunk, 'utf8').toString('base64'),
+              });
+            },
+            (exitCode) => {
+              sendFrame(ws, { type: 'pty.exit', ptyId: frame.ptyId, exitCode });
+              ptyUnsubs.delete(frame.ptyId);
+              ptyClientToServer.delete(frame.ptyId);
+            },
+          );
+          ptyUnsubs.set(frame.ptyId, () => {
+            unsub();
+            void workspaceNode.ptyManager.close(info.ptyId);
+          });
+          ptyClientToServer.set(frame.ptyId, info.ptyId);
+        } catch (err) {
+          sendFrame(ws, {
+            type: 'pty.exit',
+            ptyId: frame.ptyId,
+            exitCode: 1,
+          });
+          logger.warn('PTY open failed', { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (frame.type === 'pty.resize') {
+        const realId = ptyClientToServer.get(frame.ptyId);
+        if (realId) {
+          workspaceNode.ptyManager.resize(realId, frame.cols, frame.rows);
+        }
+        return;
+      }
+
+      if (frame.type === 'pty.data') {
+        const realId = ptyClientToServer.get(frame.ptyId);
+        if (realId) {
+          try {
+            workspaceNode.ptyManager.write(realId, Buffer.from(frame.dataBase64, 'base64').toString('utf8'));
+          } catch {
+            // PTY closed
+          }
+        }
+        return;
+      }
+
+      if (frame.type === 'pty.close') {
+        const unsub = ptyUnsubs.get(frame.ptyId);
+        unsub?.();
+        ptyUnsubs.delete(frame.ptyId);
+        ptyClientToServer.delete(frame.ptyId);
+        return;
+      }
+
+      if (frame.type === 'rpc.req') {
+        const traceId = createPrefixedId(ID_PREFIXES.sessionEvent);
+        const dotIdx = frame.method.indexOf('.');
+        if (dotIdx <= 0 || dotIdx === frame.method.length - 1) {
+          sendFrame(ws, {
+            type: 'rpc.res',
+            id: frame.id,
+            ok: false,
+            error: new RakkoError('INVALID_PARAMS', `Method must be "<service>.<method>": "${frame.method}"`, {
+              traceId,
+            }).toPayload(),
+          });
+          return;
+        }
+        const service = frame.method.slice(0, dotIdx) as ServiceName;
+        const method = frame.method.slice(dotIdx + 1);
+        const ctx = db.createRequestContext(traceId, frame.idempotencyKey);
+        try {
+          const result = await transport.invoke(service, method, ctx, frame.params);
+          sendFrame(ws, { type: 'rpc.res', id: frame.id, ok: true, result });
+        } catch (err) {
+          sendFrame(ws, {
+            type: 'rpc.res',
+            id: frame.id,
+            ok: false,
+            error: toRakkoError(err, traceId).toPayload(),
+          });
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(opts.port ?? 0, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const { port } = server.address() as AddressInfo;
+  activeBaseUrl = `http://${host}:${port}`;
+  sandboxHandle = await startAppSandboxServer({
+    appHosting,
+    mainWorkbenchOrigin: activeBaseUrl,
+    appBridgeOrigin: activeBaseUrl,
+    port: opts.sandboxPort ?? (opts.port === 0 || opts.port === undefined ? 0 : port + 1),
+    host,
+  });
+  logger.info('Solo daemon started', { host, port, sandboxPort: sandboxHandle.port, dbPath });
+
+  return {
+    port,
+    sandboxPort: sandboxHandle.port,
+    host,
+    baseUrl: `http://${host}:${port}`,
+    sandboxOrigin: sandboxHandle.origin,
+    wsUrl: `ws://${host}:${port}/ws`,
+    localAccessToken,
+    db,
+    identityTeam,
+    modelGateway,
+    knowledgeMemory,
+    workspaceNode,
+    sessionRuntime,
+    appHosting,
+    registry,
+    transport,
+    eventBus,
+    appendSessionEvent,
+    async close() {
+      for (const ws of wss.clients) {
+        ws.terminate();
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (sandboxHandle) await sandboxHandle.close();
+      await sessionRuntime.close();
+      await workspaceNode.close();
+      await appHosting.close();
+      db.close();
+    },
+  };
+}

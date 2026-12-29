@@ -1,0 +1,364 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ID_PREFIXES, createPrefixedId, type RequestContext } from '@rakko/contracts';
+import { HttpRpcTransport } from '@rakko/service-kit';
+import {
+  OutputRingBuffer,
+  PTY_RING_BUFFER_BYTES,
+  PtyManager,
+  WorkspaceNodeRepository,
+  createWorkspaceNodeService,
+  isProcessAlive,
+  killProcessTree,
+  resolveMainRepoRoot,
+  spawnManagedProcess,
+  validateGitAskpassUrl,
+} from './index.js';
+import { startWorkspaceNodeServer } from './server.js';
+
+function makeCtx(): RequestContext {
+  return {
+    traceId: 'tr_wn_test',
+    orgId: createPrefixedId(ID_PREFIXES.organization),
+    workspaceId: createPrefixedId(ID_PREFIXES.workspace),
+    actorUserId: createPrefixedId(ID_PREFIXES.user),
+    actorRole: 'owner',
+  };
+}
+
+function initTempGitRepo(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-git-repo-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@rakko.dev'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Rakko Test'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, 'README.md'), 'hello\n', 'utf8');
+  execFileSync('git', ['add', 'README.md'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
+  it('WN-03 / WN-04 / WN-05: handles idempotent worktree create/remove, main-root resolution, >512KB diff guard and clean conflict rollback', async () => {
+    const repoDir = initTempGitRepo();
+    const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-wt-root-'));
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: wtRoot });
+    const ctx = makeCtx();
+
+    try {
+      // Idempotent create with same reqId
+      const wt1 = await svc.createWorktree(ctx, { reqId: 'req_wt_1', repoRoot: repoDir, workerLabel: 'dev' });
+      const wt1Retry = await svc.createWorktree(ctx, { reqId: 'req_wt_1', repoRoot: repoDir, workerLabel: 'dev' });
+      expect(wt1Retry.id).toBe(wt1.id);
+
+      // git-common-dir resolves linked worktree back to main repo root (WN-04)
+      expect(resolveMainRepoRoot(wt1.path)).toBe(resolveMainRepoRoot(repoDir));
+
+      // Write both a normal file and a 600KB file (> 512KB limit -> statOnly, WN-05)
+      fs.writeFileSync(path.join(wt1.path, 'README.md'), 'worker change\n', 'utf8');
+      fs.writeFileSync(path.join(wt1.path, 'huge.bin'), Buffer.alloc(600 * 1024, 0x41));
+
+      const diff = await svc.getWorktreeDiff(ctx, { worktreeId: wt1.id });
+      const huge = diff.files.find((f) => f.path === 'huge.bin');
+      const readme = diff.files.find((f) => f.path === 'README.md');
+      expect(huge?.statOnly).toBe(true);
+      expect(huge?.patch).toBeUndefined();
+      expect(readme?.statOnly).toBe(false);
+      expect(readme?.patch).toContain('worker change');
+
+      // Commit worker change on worktree branch, create conflicting commit on main -> merge rolls back cleanly (WN-03)
+      fs.rmSync(path.join(wt1.path, 'huge.bin'));
+      execFileSync('git', ['add', 'README.md'], { cwd: wt1.path, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'worker edit'], { cwd: wt1.path, stdio: 'ignore' });
+
+      fs.writeFileSync(path.join(repoDir, 'README.md'), 'main conflicting edit\n', 'utf8');
+      execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'main edit'], { cwd: repoDir, stdio: 'ignore' });
+
+      const mergeRes = await svc.mergeWorktree(ctx, { worktreeId: wt1.id, targetBranch: 'main' });
+      expect(mergeRes.merged).toBe(false);
+      expect(mergeRes.conflictFiles).toContain('README.md');
+      // Main working tree must remain clean after conflict abort
+      expect(fs.readFileSync(path.join(repoDir, 'README.md'), 'utf8')).toBe('main conflicting edit\n');
+
+      // Idempotent remove
+      expect(await svc.removeWorktree(ctx, { worktreeId: wt1.id, deleteBranch: true })).toEqual({ removed: true });
+      expect(await svc.removeWorktree(ctx, { worktreeId: wt1.id, deleteBranch: true })).toEqual({ removed: true });
+      expect(fs.existsSync(wt1.path)).toBe(false);
+    } finally {
+      await svc.close();
+      fs.rmSync(wtRoot, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('WN-06: kills nested grandchild process tree leaving zero orphan processes', async () => {
+    const pidFile = path.join(os.tmpdir(), `rakko-grandchild-${Date.now()}.pid`);
+    const childScript = `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid), 'utf8');
+      setInterval(() => {}, 1000);
+    `;
+    const child = spawnManagedProcess(process.execPath, ['-e', childScript], { stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 3000;
+      while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      expect(isProcessAlive(child.pid!)).toBe(true);
+      expect(isProcessAlive(grandchildPid)).toBe(true);
+
+      await killProcessTree(child.pid!);
+      await new Promise((r) => setTimeout(r, 150));
+
+      expect(isProcessAlive(child.pid!)).toBe(false);
+      expect(isProcessAlive(grandchildPid)).toBe(false);
+    } finally {
+      if (child.pid) await killProcessTree(child.pid);
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it('WN-07: enforces 256KB ring buffer cap and live PTY replay + GIT_ASKPASS anti-phishing', async () => {
+    const ring = new OutputRingBuffer(PTY_RING_BUFFER_BYTES);
+    ring.push('A'.repeat(200 * 1024));
+    ring.push('B'.repeat(100 * 1024));
+    expect(ring.sizeBytes()).toBe(PTY_RING_BUFFER_BYTES);
+    expect(ring.snapshot().endsWith('B'.repeat(1024))).toBe(true);
+
+    expect(validateGitAskpassUrl('https://github.com/org/repo.git', ['github.com'])).toBe(true);
+    expect(validateGitAskpassUrl('http://github.com/org/repo.git', ['github.com'])).toBe(false);
+    expect(validateGitAskpassUrl('https://github.com.evil.com/org/repo.git', ['github.com'])).toBe(false);
+
+    const pty = new PtyManager(16);
+    const info = pty.open({ cwd: os.tmpdir(), cols: 100, rows: 30 });
+    try {
+      const chunks: string[] = [];
+      pty.subscribe(info.ptyId, (c) => chunks.push(c));
+      pty.resize(info.ptyId, 120, 40);
+      pty.write(info.ptyId, 'echo RAKKO_PTY_ALIVE\r\n');
+      const deadline = Date.now() + 5000;
+      while (!pty.getReplayBuffer(info.ptyId).includes('RAKKO_PTY_ALIVE') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(pty.getReplayBuffer(info.ptyId)).toContain('RAKKO_PTY_ALIVE');
+    } finally {
+      await pty.closeAll();
+    }
+  });
+
+  it('Phase 1B: manages projects, safe directory/file preview (blocking .env & traversal), and single-file git revert', async () => {
+    const repoRoot = initTempGitRepo();
+    fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, '.env.local'), 'SECRET=123\n', 'utf8');
+    execFileSync('git', ['add', 'src/app.ts'], { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add app'], { cwd: repoRoot, stdio: 'ignore' });
+
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: path.join(repoRoot, '.wt') });
+    const ctx = makeCtx();
+    try {
+      const proj = await svc.registerProject(ctx, { rootPath: repoRoot, name: 'demo-proj' });
+      expect(proj.isGit).toBe(true);
+      expect(await svc.listProjects(ctx)).toHaveLength(1);
+
+      const dir = await svc.listDirectory(ctx, { rootDir: repoRoot });
+      expect(dir.entries.some((e) => e.name === 'src' && e.kind === 'dir')).toBe(true);
+
+      const matches = await svc.searchFiles(ctx, { rootDir: repoRoot, query: 'app.ts' });
+      expect(matches).toContain('src/app.ts');
+
+      const preview = await svc.readFilePreview(ctx, { rootDir: repoRoot, relPath: 'src/app.ts' });
+      expect(preview.content).toContain('export const v = 1;');
+
+      // Sensitive file & traversal must be blocked with FORBIDDEN
+      await expect(svc.readFilePreview(ctx, { rootDir: repoRoot, relPath: '.env.local' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      await expect(svc.readFilePreview(ctx, { rootDir: repoRoot, relPath: '../../etc/passwd' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+
+      // Modify tracked file + create untracked file -> revert both cleanly
+      fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const v = 999;\n', 'utf8');
+      fs.writeFileSync(path.join(repoRoot, 'scratch.tmp'), 'temp\n', 'utf8');
+      const revTracked = await svc.revertFile(ctx, { path: repoRoot, relPath: 'src/app.ts' });
+      expect(revTracked).toEqual({ reverted: true, action: 'checkout' });
+      expect(fs.readFileSync(path.join(repoRoot, 'src', 'app.ts'), 'utf8')).toContain('v = 1');
+
+      const revUntracked = await svc.revertFile(ctx, { path: repoRoot, relPath: 'scratch.tmp' });
+      expect(revUntracked).toEqual({ reverted: true, action: 'deleted' });
+      expect(fs.existsSync(path.join(repoRoot, 'scratch.tmp'))).toBe(false);
+
+      expect(await svc.removeProject(ctx, { projectId: proj.id })).toEqual({ removed: true });
+    } finally {
+      await svc.close();
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('SVC-05: boots independently via server.ts, passes /healthz, and serves HttpRpcTransport calls', async () => {
+    const handle = await startWorkspaceNodeServer({ internalSecret: 'sec_wn_test' });
+    try {
+      const health = await fetch(`${handle.baseUrl}/healthz`).then((r) => r.json());
+      expect(health).toEqual({ ok: true, service: 'workspace-node' });
+
+      const rpc = new HttpRpcTransport({
+        baseUrls: { 'workspace-node': handle.baseUrl },
+        internalSecret: 'sec_wn_test',
+      });
+      const nodes = await rpc.invoke<Array<{ kind: string }>>('workspace-node', 'listNodes', makeCtx(), {});
+      expect(nodes[0]?.kind).toBe('local');
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('Stage A1 (A1-01/02): supports dual-mode local_dir & git_repo projects, blocks URL credentials, probes drivers, and materializes git_repo into isolated worktree', async () => {
+    const originRepo = initTempGitRepo();
+    const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-a1-wt-'));
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: wtRoot });
+    const ctx = makeCtx();
+
+    try {
+      // Driver capabilities always include local_worktree + docker_sandbox + future Stage D drivers
+      const caps = await svc.getDriverCapabilities(ctx);
+      expect(caps.find((c) => c.kind === 'local_worktree')?.available).toBe(true);
+      expect(caps.some((c) => c.kind === 'docker_sandbox')).toBe(true);
+
+      // Embedded credentials in HTTPS repoUrl must be rejected (security boundary)
+      await expect(
+        svc.registerProject(ctx, {
+          sourceKind: 'git_repo',
+          repoUrl: 'https://user:ghp_secret@github.com/org/private.git',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+
+      // Register git_repo pointing to local Git repo URL and prepare an isolated workspace run
+      const gitProj = await svc.registerProject(ctx, {
+        sourceKind: 'git_repo',
+        repoUrl: originRepo,
+        name: 'cloud-sim-repo',
+        defaultDriver: 'local_worktree',
+      });
+      expect(gitProj.sourceKind).toBe('git_repo');
+      expect(gitProj.repoUrl).toBe(originRepo);
+      expect(gitProj.defaultDriver).toBe('local_worktree');
+
+      const prepared = await svc.prepareWorkspaceRun(ctx, {
+        projectId: gitProj.id,
+        workerLabel: 'pi',
+      });
+      expect(prepared.isolated).toBe(true);
+      expect(prepared.driver).toBe('local_worktree');
+      expect(prepared.worktreeId).toBeTruthy();
+      expect(fs.existsSync(path.join(prepared.workingDir, 'README.md'))).toBe(true);
+
+      await svc.removeWorktree(ctx, { worktreeId: prepared.worktreeId!, deleteBranch: true });
+    } finally {
+      await svc.close();
+      fs.rmSync(originRepo, { recursive: true, force: true });
+      fs.rmSync(wtRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage A3 (A3-03): captures and restores non-invasive Git workspace snapshots without mutating HEAD or staging index', async () => {
+    const repoRoot = initTempGitRepo();
+    fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'ignored.log\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'tracked.txt'), 'v1-committed\n', 'utf8');
+    execFileSync('git', ['add', '.gitignore', 'tracked.txt'], { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'seed'], { cwd: repoRoot, stdio: 'ignore' });
+
+    // Create a staged change + an untracked file + an ignored file BEFORE taking snapshot
+    fs.writeFileSync(path.join(repoRoot, 'tracked.txt'), 'v2-snapshot-state\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'staged.txt'), 'keep-staged\n', 'utf8');
+    execFileSync('git', ['add', 'staged.txt'], { cwd: repoRoot, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoRoot, 'untracked-at-snap.txt'), 'snap-untracked\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'ignored.log'), 'stay-ignored\n', 'utf8');
+
+    const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: path.join(repoRoot, '.wt') });
+    const ctx = makeCtx();
+
+    try {
+      const snap = await svc.createWorkspaceSnapshot(ctx, { path: repoRoot });
+      expect(snap.isGit).toBe(true);
+      expect(snap.gitRef).toMatch(/^[0-9a-f]{40}$/);
+
+      // Mutate files and add new nested untracked files AFTER snapshot
+      fs.writeFileSync(path.join(repoRoot, 'tracked.txt'), 'v3-broken-edit\n', 'utf8');
+      fs.rmSync(path.join(repoRoot, 'untracked-at-snap.txt'));
+      fs.mkdirSync(path.join(repoRoot, 'extra', 'nested'), { recursive: true });
+      fs.writeFileSync(path.join(repoRoot, 'extra', 'nested', 'junk.ts'), 'export const junk = 1;\n', 'utf8');
+
+      const restored = await svc.restoreWorkspaceSnapshot(ctx, { path: repoRoot, gitRef: snap.gitRef! });
+      expect(restored.restored).toBe(true);
+      expect(restored.removedFiles).toBe(1);
+
+      // Exact state restored, post-snapshot files removed, ignored file & HEAD/staging preserved
+      expect(fs.readFileSync(path.join(repoRoot, 'tracked.txt'), 'utf8')).toBe('v2-snapshot-state\n');
+      expect(fs.readFileSync(path.join(repoRoot, 'untracked-at-snap.txt'), 'utf8')).toBe('snap-untracked\n');
+      expect(fs.existsSync(path.join(repoRoot, 'extra', 'nested', 'junk.ts'))).toBe(false);
+      expect(fs.readFileSync(path.join(repoRoot, 'ignored.log'), 'utf8')).toBe('stay-ignored\n');
+      expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim()).toBe(headBefore);
+      const cached = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+      expect(cached).toBe('staged.txt');
+    } finally {
+      await svc.close();
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('persists P0 project organization metadata and settings via updateProject', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-wn-org-'));
+    const dbFile = path.join(tmpDir, 'wn.sqlite');
+    const ctx = makeCtx();
+    const svc1 = createWorkspaceNodeService({ repository: new WorkspaceNodeRepository(dbFile), worktreesRoot: path.join(tmpDir, '.wt') });
+    try {
+      const p = await svc1.registerProject(ctx, { rootPath: tmpDir, name: 'Demo Repo' });
+      const now = Date.now();
+      const updated = await svc1.updateProject(ctx, {
+        projectId: p.id,
+        name: 'Renamed Repo',
+        defaultDriver: 'docker_sandbox',
+        isPinned: true,
+        isUnread: true,
+        isMuted: true,
+        tagColor: 'green',
+        archivedAtMs: now,
+      });
+      expect(updated.name).toBe('Renamed Repo');
+      expect(updated.defaultDriver).toBe('docker_sandbox');
+      expect(updated.isPinned).toBe(true);
+      expect(updated.isMuted).toBe(true);
+      expect(updated.tagColor).toBe('green');
+      expect(updated.archivedAtMs).toBe(now);
+      await expect(svc1.updateProject(ctx, { projectId: p.id, name: '   ' })).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      await svc1.close();
+
+      const svc2 = createWorkspaceNodeService({ repository: new WorkspaceNodeRepository(dbFile), worktreesRoot: path.join(tmpDir, '.wt') });
+      try {
+        const list = await svc2.listProjects(ctx);
+        expect(list[0]?.name).toBe('Renamed Repo');
+        expect(list[0]?.tagColor).toBe('green');
+        const restored = await svc2.updateProject(ctx, { projectId: p.id, tagColor: null, archivedAtMs: null });
+        expect(restored.tagColor).toBeUndefined();
+        expect(restored.archivedAtMs).toBeUndefined();
+      } finally {
+        await svc2.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

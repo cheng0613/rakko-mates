@@ -1,5 +1,6 @@
 # 方案 4：CUA 统一能力层详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：按 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) 分层落地——Stage B 先交付轻量 `browser_cdp`（Playwright DOM/截图验收，直连 Module 2 与 SOP Preview），Stage D 按需补齐 `host_desktop` 与 Docker XFCE/noVNC 重型桌面沙箱  
 > **所属服务**：`services/cua-sandbox` + `services/session-runtime`（`cua-external` 适配器）  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[01-orca-collaboration.md](./01-orca-collaboration.md)、[02-workflow-and-teams.md](./02-workflow-and-teams.md)、[03-pi-harness-and-proxy.md](./03-pi-harness-and-proxy.md)
 

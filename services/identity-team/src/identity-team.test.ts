@@ -1,0 +1,127 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ID_PREFIXES, createPrefixedId, type RequestContext } from '@rakko/contracts';
+import { HttpRpcTransport } from '@rakko/service-kit';
+import {
+  IdentityTeamRepository,
+  SecretCipher,
+  createIdentityTeamService,
+  loadOrCreateLocalMasterKey,
+} from './index.js';
+import { startIdentityTeamServer } from './server.js';
+
+function makeCtx(overrides?: Partial<RequestContext>): RequestContext {
+  return {
+    traceId: 'tr_id_test',
+    orgId: createPrefixedId(ID_PREFIXES.organization),
+    workspaceId: createPrefixedId(ID_PREFIXES.workspace),
+    actorUserId: createPrefixedId(ID_PREFIXES.user),
+    actorRole: 'owner',
+    ...overrides,
+  };
+}
+
+describe('@rakko/service-identity-team (M1-01 · SEC-02 / SEC-04 / SVC-05)', () => {
+  it('SEC-02: encrypts secrets with AES-256-GCM random nonce, detects tampering, and supports key rotation', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-kek-'));
+    try {
+      const k1 = loadOrCreateLocalMasterKey(tmpDir);
+      const k1Again = loadOrCreateLocalMasterKey(tmpDir);
+      expect(k1.equals(k1Again)).toBe(true);
+
+      if (process.platform === 'win32') {
+        const dpapiFile = path.join(tmpDir, 'master.key.dpapi');
+        expect(fs.existsSync(dpapiFile)).toBe(true);
+        const onDisk = fs.readFileSync(dpapiFile, 'utf8');
+        expect(onDisk.startsWith('dpapi:')).toBe(true);
+        expect(onDisk).not.toContain(k1.toString('hex'));
+        expect(onDisk).not.toContain(k1.toString('base64'));
+      }
+
+      const cipherV1 = new SecretCipher(k1, 1);
+      const c1 = cipherV1.encrypt('sk-live-secret-api-key');
+      const c2 = cipherV1.encrypt('sk-live-secret-api-key');
+      expect(c1).not.toBe(c2);
+      expect(c1).not.toContain('sk-live-secret-api-key');
+      expect(cipherV1.decrypt(c1)).toBe('sk-live-secret-api-key');
+
+      // Tampering fails authentication
+      const tampered = `${c1.slice(0, -2)}AA`;
+      expect(() => cipherV1.decrypt(tampered)).toThrow(/decryption failed/i);
+
+      // Rotation: v2 cipher can still decrypt v1 envelopes
+      const k2 = crypto.randomBytes(32);
+      const cipherV2 = new SecretCipher(k2, 2, { 1: k1 });
+      expect(cipherV2.decrypt(c1)).toBe('sk-live-secret-api-key');
+      const c3 = cipherV2.encrypt('new-secret');
+      expect(c3.startsWith('v1:2:')).toBe(true);
+      expect(cipherV2.decrypt(c3)).toBe('new-secret');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('SEC-04: records immutable audit logs on lease takeover & budget policy updates and enforces lease conflicts', async () => {
+    const repo = new IdentityTeamRepository(':memory:');
+    const svc = createIdentityTeamService({ repository: repo });
+    const ownerCtx = makeCtx({ traceId: 'tr_owner_1', actorRole: 'owner' });
+    const otherCtx = makeCtx({
+      orgId: ownerCtx.orgId,
+      workspaceId: ownerCtx.workspaceId,
+      actorRole: 'operator',
+      traceId: 'tr_op_1',
+    });
+
+    try {
+      const lease = await svc.acquireControlLease(otherCtx, { resourceKey: 'worker:wrk_1', ttlMs: 30_000 });
+      expect(lease.holderUserId).toBe(otherCtx.actorUserId);
+
+      // Another user cannot acquire while active
+      await expect(
+        svc.acquireControlLease(ownerCtx, { resourceKey: 'worker:wrk_1' }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' });
+
+      // Admin/owner force takeover succeeds and writes audit log with traceId + actorUserId
+      const taken = await svc.forceTakeoverLease(ownerCtx, {
+        resourceKey: 'worker:wrk_1',
+        reason: 'Emergency intervention',
+      });
+      expect(taken.holderUserId).toBe(ownerCtx.actorUserId);
+
+      await svc.setBudgetPolicy(ownerCtx, {
+        scopeKind: 'workspace',
+        scopeId: ownerCtx.workspaceId,
+        period: 'daily',
+        limitMicros: 5_000_000,
+      });
+
+      const logs = await svc.listAuditLogs(ownerCtx, { limit: 10 });
+      expect(logs.map((l) => l.action)).toEqual(['budget_policy.updated', 'control_lease.force_takeover']);
+      expect(logs[0]?.traceId).toBe('tr_owner_1');
+      expect(logs[1]?.actorUserId).toBe(ownerCtx.actorUserId);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('SVC-05: boots independently via server.ts, passes /healthz, and serves HttpRpcTransport calls', async () => {
+    const handle = await startIdentityTeamServer({ internalSecret: 'sec_id_test' });
+    try {
+      const health = await fetch(`${handle.baseUrl}/healthz`).then((r) => r.json());
+      expect(health).toEqual({ ok: true, service: 'identity-team' });
+
+      const rpc = new HttpRpcTransport({
+        baseUrls: { 'identity-team': handle.baseUrl },
+        internalSecret: 'sec_id_test',
+      });
+      const ctx = makeCtx({ traceId: 'tr_standalone_id' });
+      const res = await rpc.invoke<{ mode: string }>('identity-team', 'resolveContext', ctx, {});
+      expect(res.mode).toBe('solo');
+    } finally {
+      await handle.close();
+    }
+  });
+});

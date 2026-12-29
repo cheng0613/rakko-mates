@@ -1,0 +1,488 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { WebSocket } from 'ws';
+import { describe, expect, it } from 'vitest';
+import { ID_PREFIXES, createPrefixedId, type ServerWsFrame } from '@rakko/contracts';
+import type { ProviderRouteSpec } from '@rakko/service-model-gateway';
+import { createSoloDaemon } from './daemon.js';
+
+function openWs(url: string, headers?: Record<string, string>): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    ws.once('open', () => resolve(ws));
+    ws.once('error', reject);
+  });
+}
+
+function collectFrames(ws: WebSocket, count: number, timeoutMs = 3000): Promise<ServerWsFrame[]> {
+  return new Promise((resolve, reject) => {
+    const frames: ServerWsFrame[] = [];
+    const timer = setTimeout(() => {
+      ws.off('message', onMsg);
+      reject(new Error(`Timed out waiting for ${count} frames (received ${frames.length})`));
+    }, timeoutMs);
+    const onMsg = (raw: WebSocket.RawData) => {
+      frames.push(JSON.parse(raw.toString('utf8')) as ServerWsFrame);
+      if (frames.length >= count) {
+        clearTimeout(timer);
+        ws.off('message', onMsg);
+        resolve(frames);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+}
+
+describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
+  it('initializes SQLite WAL + FTS5, persists default Solo tenant, and enforces SEC-01 loopback/token guards', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-solo-'));
+    const daemon1 = await createSoloDaemon({ dataDir: tmpDir });
+    const tenant1 = daemon1.db.tenant;
+    try {
+      const health = (await fetch(`${daemon1.baseUrl}/healthz`).then((r) => r.json())) as {
+        ok: boolean;
+        db: string;
+        fts5: boolean;
+        tenant: typeof tenant1;
+      };
+      expect(health).toMatchObject({ ok: true, db: 'sqlite-wal', fts5: true, tenant: tenant1 });
+
+      // Cross-site Origin must be rejected on both HTTP & WS (SEC-01)
+      const evilOriginHttp = await fetch(`${daemon1.baseUrl}/healthz`, {
+        headers: { origin: 'https://evil.example' },
+      });
+      expect(evilOriginHttp.status).toBe(403);
+
+      // DNS Rebinding Host header must be rejected (SEC-01)
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        import('node:http').then(({ default: http }) => {
+          const req = http.request(
+            { host: '127.0.0.1', port: daemon1.port, path: '/healthz', headers: { Host: 'evil.com' } },
+            (res) => resolve(res.statusCode ?? 0),
+          );
+          req.on('error', reject);
+          req.end();
+        });
+      });
+      expect(rebindStatus).toBe(403);
+
+      // /api/* requires local_access_token (SEC-01)
+      expect((await fetch(`${daemon1.baseUrl}/api/context`)).status).toBe(401);
+      const authedApi = await fetch(`${daemon1.baseUrl}/api/context`, {
+        headers: { authorization: `Bearer ${daemon1.localAccessToken}` },
+      });
+      expect(authedApi.status).toBe(200);
+
+      await expect(
+        openWs(`${daemon1.wsUrl}?token=${daemon1.localAccessToken}`, { origin: 'https://evil.example' }),
+      ).rejects.toThrow(/403/);
+
+      // Missing/bad token must be rejected (SEC-01)
+      await expect(openWs(`${daemon1.wsUrl}?token=wrong_token`)).rejects.toThrow(/401/);
+    } finally {
+      await daemon1.close();
+    }
+
+    // Reopening same dataDir preserves exact Solo tenant IDs and token
+    const daemon2 = await createSoloDaemon({ dataDir: tmpDir });
+    try {
+      expect(daemon2.db.tenant).toEqual(tenant1);
+      expect(daemon2.localAccessToken).toBe(daemon1.localAccessToken);
+    } finally {
+      await daemon2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports WS RPC, ping/pong, and gapless afterSeq replay across disconnect (UX-01)', async () => {
+    const daemon = await createSoloDaemon();
+    const sessionId = createPrefixedId(ID_PREFIXES.session);
+
+    try {
+      const ws1 = await openWs(`${daemon.wsUrl}?token=${daemon.localAccessToken}`, {
+        origin: 'http://127.0.0.1:5173',
+      });
+
+      // Ping/pong + RPC roundtrip
+      const pongPromise = collectFrames(ws1, 1);
+      ws1.send(JSON.stringify({ type: 'ping', ts: 12345 }));
+      expect(await pongPromise).toEqual([{ type: 'pong', ts: 12345 }]);
+
+      const rpcPromise = collectFrames(ws1, 1);
+      ws1.send(JSON.stringify({ type: 'rpc.req', id: 'r1', method: 'identity-team.resolveContext' }));
+      const [rpcRes] = await rpcPromise;
+      expect(rpcRes).toMatchObject({ type: 'rpc.res', id: 'r1', ok: true });
+
+      const routesPromise = collectFrames(ws1, 1);
+      ws1.send(JSON.stringify({ type: 'rpc.req', id: 'r2', method: 'model-gateway.listRoutes' }));
+      const [routesRes] = await routesPromise;
+      expect(routesRes).toMatchObject({ type: 'rpc.res', id: 'r2', ok: true });
+
+      // Subscribe and receive initial 3 live events
+      ws1.send(
+        JSON.stringify({
+          type: 'stream.subscribe',
+          subscriptionId: 'sub_1',
+          channel: { kind: 'session', sessionId, afterSeq: 0 },
+        }),
+      );
+      const live3 = collectFrames(ws1, 3);
+      for (let i = 1; i <= 3; i++) {
+        daemon.appendSessionEvent(sessionId, 'session.event.appended', { text: `chunk-${i}` });
+      }
+      const receivedLive = await live3;
+      const lastSeq = receivedLive[2]?.type === 'stream.event' ? receivedLive[2].seq! : 0;
+      expect(lastSeq).toBe(3);
+
+      // Simulate disconnect while 20 events happen server-side
+      ws1.close();
+      await new Promise((r) => setTimeout(r, 30));
+      for (let i = 4; i <= 23; i++) {
+        daemon.appendSessionEvent(sessionId, 'session.event.appended', { text: `offline-${i}` });
+      }
+
+      // Reconnect with afterSeq = 3 -> receives exact 20 missed events (seq 4..23), ordered, no duplicates
+      const ws2 = await openWs(`${daemon.wsUrl}?token=${daemon.localAccessToken}`);
+      const replay20 = collectFrames(ws2, 20);
+      ws2.send(
+        JSON.stringify({
+          type: 'stream.subscribe',
+          subscriptionId: 'sub_2',
+          channel: { kind: 'session', sessionId, afterSeq: lastSeq },
+        }),
+      );
+      const replayed = await replay20;
+      const seqs = replayed.map((f) => (f.type === 'stream.event' ? f.seq : -1));
+      expect(seqs).toEqual(Array.from({ length: 20 }, (_, i) => i + 4));
+      ws2.close();
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  it('blocks /policy/check until human approval is resolved and supports WS PTY I/O', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-policy-pty-'));
+    const daemon = await createSoloDaemon({ dataDir: tmpDir });
+    const ctx = daemon.db.createRequestContext('tr_policy_1');
+    try {
+      const session = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Policy test',
+        harness: 'pi',
+        workingDir: tmpDir,
+        permissionMode: 'workspace-write',
+      });
+      const { sessionToken } = await daemon.modelGateway.issueSessionToken(ctx, {
+        sessionId: session.id,
+        allowedGroups: ['standard'],
+      });
+
+      // Trigger blocking /policy/check on sensitive .env.local
+      const checkPromise = fetch(`${daemon.baseUrl}/policy/check`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+        body: JSON.stringify({ toolName: 'write', input: { path: path.join(tmpDir, '.env.local') } }),
+      }).then((r) => r.json() as Promise<{ allow: boolean; reason?: string }>);
+
+      // Wait briefly until approval record appears
+      let pending = await daemon.sessionRuntime.listPendingApprovals(ctx, { sessionId: session.id });
+      for (let i = 0; i < 20 && pending.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        pending = await daemon.sessionRuntime.listPendingApprovals(ctx, { sessionId: session.id });
+      }
+      expect(pending).toHaveLength(1);
+
+      // Approve from host -> unblocks /policy/check immediately
+      await daemon.sessionRuntime.resolveApproval(ctx, {
+        approvalId: pending[0]!.id,
+        decision: 'approved',
+      });
+      const verdict = await checkPromise;
+      expect(verdict.allow).toBe(true);
+
+      // Verify WS PTY open -> command -> output -> close
+      const ws = await openWs(`${daemon.wsUrl}?token=${daemon.localAccessToken}`);
+      const ptyOutputPromise = new Promise<string>((resolve, reject) => {
+        let acc = '';
+        const timer = setTimeout(() => reject(new Error(`PTY timeout, got: ${acc}`)), 5000);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString('utf8')) as ServerWsFrame;
+          if (frame.type === 'pty.data' && frame.ptyId === 'pty_t1') {
+            acc += Buffer.from(frame.dataBase64, 'base64').toString('utf8');
+            if (acc.includes('RAKKO_PTY_OK')) {
+              clearTimeout(timer);
+              resolve(acc);
+            }
+          }
+        });
+      });
+      ws.send(
+        JSON.stringify({
+          type: 'pty.open',
+          ptyId: 'pty_t1',
+          nodeId: 'local',
+          cwd: tmpDir,
+          cols: 80,
+          rows: 24,
+        }),
+      );
+      ws.send(
+        JSON.stringify({
+          type: 'pty.data',
+          ptyId: 'pty_t1',
+          dataBase64: Buffer.from('echo RAKKO_PTY_OK\r\n', 'utf8').toString('base64'),
+        }),
+      );
+      const out = await ptyOutputPromise;
+      expect(out).toContain('RAKKO_PTY_OK');
+      ws.send(JSON.stringify({ type: 'pty.close', ptyId: 'pty_t1' }));
+      ws.close();
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs a real managed Pi autonomous tool-calling turn through /proxy/v1/chat/completions and settles ledger', async () => {
+    const bundledPi = path.join(
+      process.cwd(),
+      '.runtime-cache',
+      'pi',
+      '1.10.0',
+      'node_modules',
+      '@earendil-works',
+      'pi-coding-agent',
+      'dist',
+      'bundle',
+      'cli.js',
+    );
+    if (!fs.existsSync(bundledPi)) {
+      return;
+    }
+
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-pi-e2e-'));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-pi-data-'));
+    let requestCount = 0;
+    let sawTools = false;
+    let sawAuthHeader = '';
+
+    const mockLlm = http.createServer(async (req, res) => {
+      sawAuthHeader = req.headers.authorization ?? '';
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        tools?: Array<{ function?: { name?: string } }>;
+        messages?: Array<{ role?: string }>;
+      };
+      if (Array.isArray(body.tools) && body.tools.length > 0) sawTools = true;
+      requestCount += 1;
+
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      if (requestCount === 1) {
+        // Turn 1: instruct Pi to call its built-in `write` tool to create hello.txt
+        const writeArgs = JSON.stringify({ path: 'hello.txt', content: 'Hello from autonomous Pi!\n' });
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'cmpl_1',
+            object: 'chat.completion.chunk',
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [{ index: 0, id: 'call_write_1', type: 'function', function: { name: 'write', arguments: writeArgs } }],
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'cmpl_1',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 1000, completion_tokens: 200 },
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      // Turn 2: after Pi executed `write` and posted the tool result back, reply with final answer
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'cmpl_2',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'Created hello.txt successfully.' }, finish_reason: null }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'cmpl_2',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1200, completion_tokens: 100 },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+    const { port: llmPort } = mockLlm.address() as AddressInfo;
+
+    const route: ProviderRouteSpec = {
+      providerId: 'mock-e2e',
+      protocol: 'openai-chat',
+      baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+      apiKey: 'sk-upstream-isolated-key',
+      modelId: 'mock-agent-model',
+      inputMicrosPer1k: 1000,
+      outputMicrosPer1k: 2000,
+    };
+
+    const daemon = await createSoloDaemon({
+      dataDir,
+      modelRoutes: { fast: [route], standard: [route], expert: [route], 'vision-cua': [route] },
+    });
+
+    const ctx = daemon.db.createRequestContext('tr_pi_e2e');
+    try {
+      const session = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Real Pi E2E',
+        harness: 'pi',
+        modelGroup: 'standard',
+        workingDir: workDir,
+        permissionMode: 'workspace-write',
+      });
+
+      const turn = await daemon.sessionRuntime.sendTurn(ctx, {
+        sessionId: session.id,
+        prompt: 'Create hello.txt with a greeting.',
+      });
+
+      expect(sawTools).toBe(true);
+      expect(sawAuthHeader).toBe('Bearer sk-upstream-isolated-key');
+      expect(requestCount).toBeGreaterThanOrEqual(2);
+      expect(turn.text).toContain('Created hello.txt successfully.');
+      expect(fs.readFileSync(path.join(workDir, 'hello.txt'), 'utf8')).toBe('Hello from autonomous Pi!\n');
+
+      const evs = await daemon.sessionRuntime.listEvents(ctx, { sessionId: session.id });
+      expect(evs.some((e) => e.topic === 'tool.call.started')).toBe(true);
+      expect(evs.some((e) => e.topic === 'tool.call.completed')).toBe(true);
+
+      const ledger = await daemon.modelGateway.queryUsageLedger(ctx);
+      expect(ledger.length).toBeGreaterThanOrEqual(2);
+      const totalMicros = ledger.reduce((sum, e) => sum + e.costMicros, 0);
+      expect(totalMicros).toBeGreaterThan(0);
+    } finally {
+      await daemon.close();
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Phase 1A: enforces pre-call budget cap, 429 fallback, and Anthropic protocol bridging on /proxy/v1/chat/completions', async () => {
+    let primaryHits = 0;
+    let anthropicHits = 0;
+
+    // Primary route always returns 429
+    const server429 = http.createServer((_req, res) => {
+      primaryHits += 1;
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Rate limited' } }));
+    });
+    // Secondary route speaks native Anthropic Messages SSE
+    const serverAnthropic = http.createServer(async (req, res) => {
+      anthropicHits += 1;
+      expect(req.url).toBe('/v1/messages');
+      expect(req.headers['x-api-key']).toBe('sk-ant-isolated');
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        `data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 500, output_tokens: 0 } } })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello from Claude bridge!' } })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 100 } })}\n\n`,
+      );
+      res.end();
+    });
+
+    await Promise.all([
+      new Promise<void>((r) => server429.listen(0, '127.0.0.1', r)),
+      new Promise<void>((r) => serverAnthropic.listen(0, '127.0.0.1', r)),
+    ]);
+    const p429 = (server429.address() as AddressInfo).port;
+    const pAnt = (serverAnthropic.address() as AddressInfo).port;
+
+    const routes: ProviderRouteSpec[] = [
+      {
+        providerId: 'primary-429',
+        protocol: 'openai-chat',
+        baseUrl: `http://127.0.0.1:${p429}/v1`,
+        apiKey: 'sk-primary',
+        modelId: 'm1',
+        inputMicrosPer1k: 1000,
+        outputMicrosPer1k: 2000,
+      },
+      {
+        providerId: 'backup-anthropic',
+        protocol: 'anthropic-messages',
+        baseUrl: `http://127.0.0.1:${pAnt}/v1`,
+        apiKey: 'sk-ant-isolated',
+        modelId: 'claude-sonnet',
+        inputMicrosPer1k: 3000,
+        outputMicrosPer1k: 15000,
+      },
+    ];
+
+    const daemon = await createSoloDaemon({
+      modelRoutes: { fast: routes, standard: routes, expert: routes, 'vision-cua': routes },
+    });
+    const ctx = daemon.db.createRequestContext('tr_proxy_1a');
+    try {
+      const rootRunId = createPrefixedId(ID_PREFIXES.workflowRun);
+      await daemon.modelGateway.registerRunBudget(ctx, { rootRunId, limitMicros: 20_000 });
+      const { sessionToken } = await daemon.modelGateway.issueSessionToken(ctx, {
+        sessionId: 'ses_bridge_1',
+        rootRunId,
+        allowedGroups: ['standard'],
+      });
+
+      // 1. Streaming call falls back from 429 OpenAI to Anthropic Messages and emits valid OpenAI SSE!
+      const resp1 = await fetch(`${daemon.baseUrl}/proxy/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+        body: JSON.stringify({ model: 'standard', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(resp1.status).toBe(200);
+      const sseText = await resp1.text();
+      expect(primaryHits).toBe(1);
+      expect(anthropicHits).toBe(1);
+      expect(sseText).toContain('Hello from Claude bridge!');
+      expect(sseText).toContain('[DONE]');
+
+      // 2. Now tighten budget below reservation (5000) -> blocked BEFORE calling upstream!
+      await daemon.modelGateway.registerRunBudget(ctx, { rootRunId, limitMicros: 3_000 });
+      const resp2 = await fetch(`${daemon.baseUrl}/proxy/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+        body: JSON.stringify({ model: 'standard', stream: true, messages: [{ role: 'user', content: 'over budget' }] }),
+      });
+      expect(resp2.status).toBe(402);
+      expect(primaryHits).toBe(1); // Upstream was NEVER called!
+      expect(anthropicHits).toBe(1);
+    } finally {
+      await daemon.close();
+      await new Promise<void>((r) => server429.close(() => r()));
+      await new Promise<void>((r) => serverAnthropic.close(() => r()));
+    }
+  });
+});

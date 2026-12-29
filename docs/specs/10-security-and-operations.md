@@ -1,5 +1,6 @@
 # 方案 10：安全威胁模型、重启对账、合规与运维详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.0` · **更新日期**：`2026-12-20` · **状态**：`Active`  
 > **覆盖范围**：全系统横切关注点（`apps/solo-daemon`、`apps/api-gateway`、`apps/node-agent` 及全部 `services/*`）  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **依赖依据**：[dependency-audit-2026-12-20.md](../verification/dependency-audit-2026-12-20.md)
 

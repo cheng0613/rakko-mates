@@ -1,5 +1,6 @@
 # 方案 9：知识库、跨引擎记忆、Skills、MCP Gateway 与调度详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：按 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) 拆分为三步落地——Stage A 轻量生态核（User/Project Memory + Skills + External MCP 渐进发现）、Stage B Scheduler 定时调度、Stage D 重型文档知识库（`pgvector`）与企业 IM `ChannelAdapter`  
 > **所属服务**：`services/knowledge-memory`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[01-orca-collaboration.md](./01-orca-collaboration.md)、[02-workflow-and-teams.md](./02-workflow-and-teams.md)、[05-app-hosting-marketplace.md](./05-app-hosting-marketplace.md)、[10-security-and-operations.md](./10-security-and-operations.md)
 

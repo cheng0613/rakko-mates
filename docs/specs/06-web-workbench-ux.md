@@ -1,6 +1,7 @@
 # 方案 6：Web 工作台信息架构、Cindy 风格设计系统与独立 UI 模块规范（L2 Technical Spec）
 
-> **所属模块**：`apps/web`（总壳）+ `apps/standalone-shell`（单模块独立应用壳）+ `packages/design-system` + 各模块独立 UI 包 `packages/ui-*`  
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：按 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) 纳入 `apps/desktop` 薄桌面壳与双模工作区（本地目录 / 云端 Git 仓库 + 执行驱动胶囊切换）交互规范  
+> **所属模块**：`apps/web`（总壳）+ `apps/desktop`（原生桌面薄壳）+ `apps/standalone-shell`（单模块独立应用壳）+ `packages/design-system` + 各模块独立 UI 包 `packages/ui-*`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：`01` ~ `05`、`07`、`08`
 
 ---
@@ -104,7 +105,7 @@ apps/
 4. **伙伴页（`/teammates`）**：管理 AI 数字同事与班底模板（TeamBlueprints），支持像 Cindy `/bots` 一样进入伙伴专属私聊或群聊协作。
 5. **Workflow 编排页（`/workflows`）**：M2 先展示已接入的 **Dify Workflow/Agent 目录、运行追踪与成本看板**；M3 扩展 React Flow ↔ YAML 双向画布、打回返工、Replay-from-Node 与 Shadow Run 切流对比。
 6. **CUA 监控与接管页（`/cua`）**：默认轻量截图时间轴（省资源、红点准星标注）；收到验证码/登录提醒时点击「实时接管」申请 `Control Lease` 并按需建立 WS → noVNC，交还后立刻关流。
-7. **应用市场与托管应用主视图（`/apps`、`/apps/:slug`）**：已装插件可钉选到左侧栏像原生应用一样全画布运行，或在对话流里作为 MCP Apps 交互视图呈现；作者视角含版本树、8 维权限 Diff、四层数据/知识库管理与独立分享链接配额台。
+7. **应用市场与托管应用主视图（`/apps`、`/apps/:slug`）**：已装插件可钉选到左侧栏像原生应用一样全画布运行，或在对话流里作为 MCP Apps 交互视图呈现（沙箱网关自动注入 `/_rakko/bridge.js`，支持双主题实时同步与 `chat-card` 高度自适应）；作者视角含本地目录一键打草稿预览/重刷、Pre-flight 清单自检、版本树、8 维权限 Diff、四层数据/知识库管理与独立分享链接配额台。
 8. **统一设置与共享中心（`/settings`）**：覆盖通用、主题、模型供应商与语义组、**同网段与成员共享管理（我分享出去的 Harness/模型 + 别人共享给我的额度与状态）**、设备节点、用量账单、CUA 权限、IM 渠道、记忆与快捷键。
 
 ### 全局待办收件箱（Attention Inbox）
@@ -138,6 +139,6 @@ apps/
 | **UX-03** | 多人 Control Lease 互斥 | 两端同时打开同一 Worker/CUA，一方接管后另一方实时锁定并显示持有人徽标 |
 | **UX-04** | 画布 ↔ YAML 双向无损 | 画布拖动改连线切 YAML 改属性再切回画布，坐标与配置 100% 保留无丢失 |
 | **UX-05** | CUA 零带宽待机与秒级接管 | 5 个 CUA 沙箱后台运行时仅传轻量截图帧；点击「接管」2 秒内弹出 noVNC，交还后立刻关流 |
-| **UX-06** | 插件沙箱同源隔离验证 | 托管插件页面内访问 `window.parent.localStorage` / `document.cookie` 均被浏览器安全策略阻断 |
+| **UX-06** | 插件沙箱同源隔离验证 | 托管插件运行在隔离 Origin，页面内访问 `window.parent.localStorage` / `document.cookie` 与未批准外网 `fetch`（内嵌默认 `connect-src 'none'`）均被浏览器安全策略阻断，且 `/_rakko/bridge.js` 握手与主题联动正常 |
 | **UX-07** | 权限扩容升级防静默 | 推送含新增权限的插件新版本后，工作台弹出权限 Diff 确认卡而非静默升级 |
 | **UX-08** | 独立 UI 模块单品打包验证 | 将 `ui-orca` 或 `ui-app-hosting` 挂载至 `apps/standalone-shell`，无总壳代码依赖即可独立构建并运行 |

@@ -1,5 +1,6 @@
 # 方案 2：Workflow 编排 × 双层团队化详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **关联决策**：[ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)  
 > **所属服务**：`services/workflow-orchestrator` + `services/identity-team`（Org/RBAC/Teammates/预算策略）+ `packages/state-machines`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **协同前置**：[01-orca-collaboration.md](./01-orca-collaboration.md)
 
@@ -9,10 +10,10 @@
 
 本方案将 `rakko-mates` 的两大核心抽象统一到同一控制面内：
 
-1. **双驱动 Workflow + Orca 动态协同融合编排**：
+1. **双驱动 Workflow + Orca 动态协同融合编排（v1.1 · ADR-0002 主次重排）**：
    - **Workflow 双驱动门面（`services/workflow-orchestrator`）**：
-     - **Driver A · `DifyWorkflowAdapter`（M2 / v0.1 优先落地）**：直接接入你们现成的 **Dify Workflow / Chatflow / Agent API**，统一加密托管 Dify App Key、把 Dify SSE 节点流转换为平台规范事件流、映射 `file_id` 文件上传并将 Token/耗时汇总回流至平台账本，让 Web UI、Orca Lead、托管应用和定时任务立刻复用现有 Dify 资产。
-     - **Driver B · `RakkoNativeEngine`（M3 落地并逐步迁移）**：吸收 `Tencent/LoopForge`（MIT）的 LOOP 引擎精华（就绪分支并发、人工打回指定环节返工、取消后单分支重跑自动恢复兄弟分支、对话借用/接管运行中工作区），同时原生融合 `OrcaTeamNode`、`CuaNode` 与 **`dify_app` 混合节点**，支持同 `workflow_slug` 影子比对（Shadow Run）与一键灰度切流，实现零中断从 Dify 逐步迁回自有流程。
+     - **Driver A（主线 · Stage B 优先落地）· `RakkoNativeEngine`**：吸收 `Tencent/LoopForge`（MIT）的 LOOP 引擎精华（确定性 Script/Test 退出码卡关、就绪分支并发、人工关口打回指定环节返工 `reject_to_node`、取消后单分支重跑自动恢复兄弟分支、Preview 产物提取直通 Module 2 沙箱、对话按 `workspaceRunId` 借用/接管运行中工作区），同时原生融合 `OrcaTeamNode`、`CuaNode`（轻量 `browser_cdp`）与可选 `dify_app` 节点槽。
+     - **Driver B（可选扩展 · Stage D 按需启用）· `DifyWorkflowAdapter`**：在需要复用既有 Dify Workflow / Chatflow / Agent 资产时接入，统一加密托管 Dify App Key、把 Dify SSE 节点流转换为平台规范事件流、映射 `file_id` 文件上传并将 Token/耗时汇总回流至平台账本，支持同 `workflow_slug` 影子比对（Shadow Run）与一键灰度切流回自有引擎。
    - **Orca Engine（动态星型多 Agent 团队）** 负责开放式目标拆解、多 Worker 并行写码/审阅与实时队列协作。
    - 两者**双向嵌套、共享同一套 `SessionManager`、`ModelGateway` 预算账本与 `Teammate` 资产**。
 2. **双层团队化模型**：

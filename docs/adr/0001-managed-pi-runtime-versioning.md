@@ -1,6 +1,6 @@
 # ADR-0001：内置 Pi 主 Agent 的受管版本控制方案（对标 Cindy）
 
-- **状态**：Accepted（2026-12-20）
+- **文档版本**：`v1.0` · **状态**：Accepted（2026-12-20）
 - **关联方案**：[方案 03](../specs/03-pi-harness-and-proxy.md)、[方案 08](../specs/08-workspace-node-and-cross-platform.md)、[方案 11](../specs/11-protocol-and-schema-catalog.md)
 
 ## 背景
