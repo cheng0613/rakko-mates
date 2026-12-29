@@ -1,6 +1,6 @@
 # 方案 9：知识库、跨引擎记忆、Skills、MCP Gateway 与调度详细设计（L2 Technical Spec）
 
-> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：按 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) 拆分为三步落地——Stage A 轻量生态核（User/Project Memory + Skills + External MCP 渐进发现）、Stage B Scheduler 定时调度、Stage D 重型文档知识库（`pgvector`）与企业 IM `ChannelAdapter`  
+> **文档版本**：`v1.2` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.2 修订（[ADR-0003](../adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)）**：将轻量项目资产中枢与 FTS5 知识库（`project` 归属、`asset://` 协议、项目上下文时间线、Markdown/文本/代码热更新切片 + `<retrieved_document trusted="false">`）前置至 **Stage B0**（提前闭环 `KM-03` / `SEC-08`）；PDF/Word 解析、`pgvector` 与托管应用热上传 KB 留存 Stage D  
 > **所属服务**：`services/knowledge-memory`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[01-orca-collaboration.md](./01-orca-collaboration.md)、[02-workflow-and-teams.md](./02-workflow-and-teams.md)、[05-app-hosting-marketplace.md](./05-app-hosting-marketplace.md)、[10-security-and-operations.md](./10-security-and-operations.md)
 
@@ -39,11 +39,16 @@
 
 ## 3. 平台级文档知识库（Knowledge Base / RAG）
 
-### 3.1 统一归属模型
+### 3.1 统一归属模型与轻量项目资产中枢（Stage B0 前置）
 通过 `owner_kind` 统一服务全平台，绝不为托管应用或 Workflow 各自另起炉灶：
+- `project`（**Stage B0 优先落地**）：单个项目下的静态资源、会话产物、文档与上下文时间线，统一以 `asset://<projectId>/<assetId>` 寻址，供单会话、Orca Worker 与 LoopForge 节点上下游共享；
 - `workspace`：团队公共知识库（制度、架构规范、API 文档）；
-- `hosted_app`：托管应用专属知识库（支持随包内置初始文档 + 运行期热上传，**无需重新发布应用代码**）；
+- `hosted_app`：托管应用专属知识库（支持随包内置初始文档 + 运行期热上传，**无需重新发布应用代码**，Stage D）；
 - `teammate`：数字同事绑定的专业参考库。
+
+- **Stage B0 项目资产与上下文归档**：
+  - `km_project_assets`：按 SHA-256 去重内容寻址存放项目静态资源（图片、文档、代码、节点产物），纯文本/Markdown/代码支持自动同步切片入项目默认知识库；
+  - `km_project_context_entries`：通过 `EventBus` 订阅 `session.turn.settled` 异步归档该项目下各会话的 `WorkLedger`（修改文件、执行命令、结论）与 Handover 摘要，形成可检索的项目上下文时间线。
 
 ### 3.2 文档解析、切片与双模混合检索流水线
 
@@ -124,7 +129,9 @@ flowchart LR
 
 专属数据表（`services/knowledge-memory` 独占）：
 - `km_memory_entries`（`id`, `scope`, `scope_key`, `category`, `name`, `title`, `description`, `body`, `updated_day`, `updated_at`）
-- `km_knowledge_bases`、`km_kb_documents`、`km_kb_chunks`（含 FTS5 虚表 / PG `tsvector + pgvector`）
+- `km_project_assets`（`id`, `workspace_id`, `project_id`, `name`, `kind`, `mime_type`, `size_bytes`, `sha256`, `blob_path`, `text_indexed`, `source_session_id`, `source_run_id`, `source_node_id`）
+- `km_project_context_entries`（`id`, `workspace_id`, `project_id`, `kind`, `source_session_id`, `title`, `summary`, `files_touched_json`, `commands_run_json`, `asset_uris_json`）
+- `km_knowledge_bases`、`km_kb_documents`、`km_kb_chunks`（含懒创建 FTS5 虚表 / Stage D PG `tsvector + pgvector`）
 - `km_skills`（组织/工作区托管技能包元数据）
 - `km_mcp_servers`、`km_mcp_tool_fingerprints`（外部 MCP 配置与工具 Schema 指纹）
 - `km_schedules`、`km_schedule_runs`（含 `fire_key` 唯一约束）

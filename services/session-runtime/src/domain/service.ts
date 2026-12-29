@@ -934,6 +934,21 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         'assistant',
       );
 
+      // A3-01: Update persisted Work Ledger from this turn BEFORE emitting session.turn.settled so subscribers see fresh state
+      let updatedLedgerForAutoCompact: SessionWorkLedger | null = null;
+      if (turnState.outcome === 'ok') {
+        try {
+          const prevLedger = repository.getWorkLedger(session.id);
+          const turnEvents = repository.listEventsAfter(session.id, preTurnSeq);
+          updatedLedgerForAutoCompact = buildWorkLedger(session.id, turnEvents, {
+            ...(prevLedger ? { existing: prevLedger } : {}),
+          });
+          repository.upsertWorkLedger(updatedLedgerForAutoCompact);
+        } catch {
+          // Never fail a completed turn due to ledger maintenance
+        }
+      }
+
       if (eventBus) {
         await eventBus.publish({
           eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
@@ -946,6 +961,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           occurredAt: Date.now(),
           payload: {
             sessionId: session.id,
+            ...(session.projectId ? { projectId: session.projectId } : {}),
             turnId,
             ...(input.dispatchEpoch !== undefined ? { dispatchEpoch: input.dispatchEpoch } : {}),
             outcome: turnState.outcome,
@@ -954,16 +970,10 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         });
       }
 
-      // A3-01: Update persisted Work Ledger from this turn & trigger Auto-Compaction when near context limit
-      if (turnState.outcome === 'ok') {
+      // A3-01: Trigger Auto-Compaction when near context limit
+      if (turnState.outcome === 'ok' && updatedLedgerForAutoCompact) {
         try {
-          const prevLedger = repository.getWorkLedger(session.id);
-          const turnEvents = repository.listEventsAfter(session.id, preTurnSeq);
-          const updatedLedger = buildWorkLedger(session.id, turnEvents, {
-            ...(prevLedger ? { existing: prevLedger } : {}),
-          });
-          repository.upsertWorkLedger(updatedLedger);
-
+          const updatedLedger = updatedLedgerForAutoCompact;
           if (autoCompactThresholdRatio > 0 && handle.compact && handle.getStats) {
             const stats = await handle.getStats().catch(() => null);
             if (stats && stats.contextWindow > 0 && stats.contextTokens / stats.contextWindow >= autoCompactThresholdRatio) {

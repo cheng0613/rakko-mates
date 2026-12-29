@@ -178,3 +178,110 @@ export const McpToolCallResultSchema = z.object({
   content: z.unknown(),
 });
 export type McpToolCallResult = z.infer<typeof McpToolCallResultSchema>;
+
+/** B0-01: Project Asset Hub, Lightweight FTS5 Knowledge Base & Context Timeline contracts (KM-03 / SEC-08). */
+export const ProjectAssetKindSchema = z.enum(['static', 'document', 'artifact', 'image']);
+export type ProjectAssetKind = z.infer<typeof ProjectAssetKindSchema>;
+
+export const ProjectAssetRecordSchema = z.object({
+  id: z.string().min(1),
+  /** Canonical project-scoped reference URI: asset://<projectId>/<assetId> */
+  uri: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  name: z.string().min(1),
+  kind: ProjectAssetKindSchema,
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+  textIndexed: z.boolean(),
+  sourceSessionId: z.string().optional(),
+  sourceRunId: z.string().optional(),
+  sourceNodeId: z.string().optional(),
+  tags: z.array(z.string()).default([]),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type ProjectAssetRecord = z.infer<typeof ProjectAssetRecordSchema>;
+
+export const ProjectAssetContentSchema = z.object({
+  asset: ProjectAssetRecordSchema,
+  textContent: z.string().optional(),
+  dataBase64: z.string().optional(),
+});
+export type ProjectAssetContent = z.infer<typeof ProjectAssetContentSchema>;
+
+export const KbOwnerKindSchema = z.enum(['project', 'workspace', 'hosted_app', 'teammate']);
+export type KbOwnerKind = z.infer<typeof KbOwnerKindSchema>;
+
+export const KnowledgeBaseRecordSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  ownerKind: KbOwnerKindSchema,
+  ownerId: z.string().min(1),
+  slug: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().default(''),
+  docCount: z.number().int().nonnegative().default(0),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type KnowledgeBaseRecord = z.infer<typeof KnowledgeBaseRecordSchema>;
+
+export const KbDocumentRecordSchema = z.object({
+  id: z.string().min(1),
+  kbId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  sourceName: z.string().min(1),
+  mimeType: z.string().min(1),
+  sha256: z.string().min(1),
+  activeVersion: z.number().int().positive(),
+  chunkCount: z.number().int().nonnegative(),
+  sizeBytes: z.number().int().nonnegative(),
+  assetId: z.string().optional(),
+  updatedAtMs: z.number().int(),
+});
+export type KbDocumentRecord = z.infer<typeof KbDocumentRecordSchema>;
+
+export const KbSearchHitSchema = z.object({
+  chunkId: z.string().min(1),
+  kbId: z.string().min(1),
+  kbSlug: z.string().min(1),
+  docId: z.string().min(1),
+  sourceName: z.string().min(1),
+  docVersion: z.number().int().positive(),
+  chunkIndex: z.number().int().nonnegative(),
+  headingPath: z.string().optional(),
+  content: z.string(),
+  rank: z.number(),
+  /** SEC-08: Always wrapped with <retrieved_document kb="..." source="..." trusted="false"> */
+  wrappedXml: z.string().min(1),
+});
+export type KbSearchHit = z.infer<typeof KbSearchHitSchema>;
+
+export const KbSearchResultSchema = z.object({
+  hits: z.array(KbSearchHitSchema),
+  promptBlock: z.string(),
+});
+export type KbSearchResult = z.infer<typeof KbSearchResultSchema>;
+
+export const ProjectContextKindSchema = z.enum(['work_ledger', 'handover', 'turn_summary', 'note']);
+export type ProjectContextKind = z.infer<typeof ProjectContextKindSchema>;
+
+export const ProjectContextEntrySchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  kind: ProjectContextKindSchema,
+  sourceSessionId: z.string().optional(),
+  sourceRunId: z.string().optional(),
+  sourceNodeId: z.string().optional(),
+  title: z.string().min(1),
+  summary: z.string(),
+  filesTouched: z.array(z.string()).default([]),
+  commandsRun: z.array(z.string()).default([]),
+  assetUris: z.array(z.string()).default([]),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type ProjectContextEntry = z.infer<typeof ProjectContextEntrySchema>;
