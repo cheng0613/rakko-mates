@@ -56,6 +56,7 @@ import {
   createStarterLoopForgeDsl,
   dslToReactFlow,
   dslToYamlText,
+  stableStringify,
   yamlTextToDsl,
   type WorkflowCanvasNodeData,
 } from './graph-codec.js';
@@ -71,6 +72,7 @@ export interface WorkflowWorkbenchProps {
   modelGroups: string[];
   activeTabOverride?: WorkflowWorkbenchTab;
   onTabChange?: (tab: WorkflowWorkbenchTab) => void;
+  initialRunId?: string;
   invokeRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   subscribeWorkflowRun?: (runId: string, onEvent: (ev: StreamEventMessage) => void) => () => void;
   subscribeSession?: (sessionId: string, afterSeq: number, onEvent: (ev: StreamEventMessage) => void) => () => void;
@@ -193,6 +195,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     modelGroups,
     activeTabOverride,
     onTabChange,
+    initialRunId,
     invokeRpc,
     subscribeWorkflowRun,
     subscribeSession,
@@ -426,6 +429,12 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     void loadRunDetail(match.id);
   }, [connected, activeRunDetail, dsl.metadata.slug, runs]);
 
+  // Auto-load specific run when jumped from @sop-slug composer trigger or Inbox
+  useEffect(() => {
+    if (!connected || !initialRunId) return;
+    void loadRunDetail(initialRunId);
+  }, [connected, initialRunId]);
+
   // Auto-scroll copilot chat
   useEffect(() => {
     copilotEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -455,13 +464,13 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         if (!proposal?.proposalId || seenProposalIdsRef.current.has(proposal.proposalId)) return;
         seenProposalIdsRef.current.add(proposal.proposalId);
         const prevDsl = dslRef.current;
-        const prevById = new Map(prevDsl.nodes.map((n) => [n.id, JSON.stringify({ l: n.label, t: n.type, c: n.config })]));
+        const prevById = new Map(prevDsl.nodes.map((n) => [n.id, stableStringify({ l: n.label, t: n.type, c: n.config })]));
         const nextIds = new Set(proposal.dsl.nodes.map((n) => n.id));
         const changed = new Set<string>();
         let added = 0;
         let modified = 0;
         for (const n of proposal.dsl.nodes) {
-          const sig = JSON.stringify({ l: n.label, t: n.type, c: n.config });
+          const sig = stableStringify({ l: n.label, t: n.type, c: n.config });
           if (!prevById.has(n.id)) {
             added += 1;
             changed.add(n.id);
@@ -502,12 +511,14 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         setCopilotMessages((prev) => {
           const id = `ev_${ev.seq ?? Date.now()}`;
           if (prev.some((m) => m.id === id)) return prev;
-          // Replace optimistic local user bubble instead of duplicating it once persisted
+          // Replace optimistic local user bubble instead of duplicating it once persisted (including [节点 xxx] focused prefix)
           if (role === 'user') {
-            const dupIdx = prev.findIndex((m) => m.id.startsWith('local_u_') && m.text === text);
+            const dupIdx = prev.findIndex(
+              (m) => m.id.startsWith('local_u_') && (m.text === text || m.text.endsWith(`] ${text}`)),
+            );
             if (dupIdx >= 0) {
               const next = [...prev];
-              next[dupIdx] = { id, role, text };
+              next[dupIdx] = { id, role, text: prev[dupIdx]!.text };
               return next;
             }
           }
@@ -2155,7 +2166,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                           checked={copilotFocusSelected}
                           onChange={(e) => setCopilotFocusSelected(e.target.checked)}
                         />
-                        <span>🎯 仅针对选中节点「{selectedNode.label ?? selectedNode.id}」定向修改</span>
+                        <span>仅针对选中节点「{selectedNode.label ?? selectedNode.id}」定向修改</span>
                       </label>
                     )}
                     <textarea

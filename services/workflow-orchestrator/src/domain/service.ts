@@ -1823,8 +1823,10 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
       cancelledRuns.add(run.id);
       const latestMap = repository.getLatestStepMap(run.id);
       const now = Date.now();
+      const childRunIds: string[] = [];
       for (const step of latestMap.values()) {
         if (step.status === 'running' || step.status === 'waiting_human' || step.status === 'queued') {
+          if (step.childRunId) childRunIds.push(step.childRunId);
           repository.updateStepRun(step.id, {
             status: 'cancelled',
             error: input.reason ?? 'Cancelled by user',
@@ -1840,6 +1842,12 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         updatedAtMs: now,
       })!;
       emitRunUpdated(ctx, updated, []);
+      for (const cid of childRunIds) {
+        const child = repository.getRunById(cid);
+        if (child && (child.status === 'running' || child.status === 'waiting_human' || child.status === 'queued')) {
+          await service.cancelRun(ctx, { runId: cid, reason: input.reason ?? 'Parent workflow run cancelled' });
+        }
+      }
       return { run: updated, steps: repository.listStepRuns(run.id) };
     },
 
@@ -1901,6 +1909,21 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
 
       // B2.6-A: Transparent gate resolution passthrough when parent run is paused on a sub_workflow gate
       if (gateStep.nodeType === 'sub_workflow' && gateStep.childRunId) {
+        if (
+          input.decision === 'reject_to_node' &&
+          input.targetNodeId &&
+          run.definitionSnapshot.nodes.some((n) => n.id === input.targetNodeId)
+        ) {
+          await service.cancelRun(ctx, {
+            runId: gateStep.childRunId,
+            reason: input.comment ?? `Parent run rejected back to node "${input.targetNodeId}"`,
+          });
+          return service.rejectToNode(ctx, {
+            runId: run.id,
+            targetNodeId: input.targetNodeId,
+            ...(input.comment ? { reason: input.comment } : {}),
+          });
+        }
         await service.resolveHumanGate(ctx, {
           runId: gateStep.childRunId,
           decision: input.decision,

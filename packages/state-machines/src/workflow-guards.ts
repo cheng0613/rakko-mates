@@ -408,10 +408,10 @@ export function computeAutoLayoutPositions(
   dsl: WorkflowDslV1,
   opts?: { xGap?: number; yGap?: number; startX?: number; startY?: number },
 ): Record<string, { x: number; y: number }> {
-  const xGap = opts?.xGap ?? 260;
-  const yGap = opts?.yGap ?? 136;
-  const startX = opts?.startX ?? 48;
-  const startY = opts?.startY ?? 72;
+  const xGap = opts?.xGap ?? 310;
+  const yGap = opts?.yGap ?? 148;
+  const startX = opts?.startX ?? 56;
+  const startY = opts?.startY ?? 76;
 
   const parents = new Map<string, string[]>();
   for (const n of dsl.nodes) parents.set(n.id, []);

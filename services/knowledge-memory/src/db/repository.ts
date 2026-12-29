@@ -2281,13 +2281,15 @@ export class KnowledgeMemoryRepository {
   }
 
   searchWikiRevisions(workspaceId: string, projectId: string, query: string, limit = 15): WikiRevisionRecord[] {
-    const like = `%${query.trim()}%`;
-    if (!query.trim()) return [];
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const escaped = trimmed.replace(/[\\%_]/g, '\\$&');
+    const like = `%${escaped}%`;
     const rows = this.db
       .prepare(
         `SELECT * FROM km_wiki_revisions
          WHERE workspace_id = ? AND project_id = ?
-           AND (path LIKE ? OR title LIKE ? OR summary LIKE ? OR content LIKE ? OR commit_message LIKE ?)
+           AND (path LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR commit_message LIKE ? ESCAPE '\\')
          ORDER BY created_at_ms DESC LIMIT ?`,
       )
       .all(workspaceId, projectId, like, like, like, like, like, limit) as Record<string, unknown>[];
