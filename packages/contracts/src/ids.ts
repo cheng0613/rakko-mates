@@ -33,6 +33,9 @@ export const ID_PREFIXES = {
   hostedAppShareLink: 'shr_',
   schedule: 'sch_',
   saga: 'sag_',
+  memoryEntry: 'mem_',
+  skill: 'skl_',
+  mcpServer: 'mcp_',
 } as const;
 
 export type IdEntity = keyof typeof ID_PREFIXES;

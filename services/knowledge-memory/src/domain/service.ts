@@ -1,0 +1,1152 @@
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import {
+  MEMORY_INDEX_HARD_LIMIT_BYTES,
+  MEMORY_INDEX_SOFT_LIMIT_BYTES,
+  MEMORY_SHARD_HARD_LIMIT_BYTES,
+  MEMORY_SHARD_SOFT_LIMIT_BYTES,
+  McpTransportKindSchema,
+  MemoryCategorySchema,
+  MemoryScopeSchema,
+  RakkoError,
+  type McpServerRecord,
+  type McpToolCallResult,
+  type McpToolFingerprintRecord,
+  type McpToolRosterEntry,
+  type MemoryCategory,
+  type MemoryEntryRecord,
+  type MemoryScope,
+  type MemorySearchHit,
+  type MemoryWriteResult,
+  type ProjectTrustRecord,
+  type PromptMemoryIndex,
+  type RequestContext,
+  type SkillDocument,
+  type SkillListResult,
+} from '@rakko/contracts';
+import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
+import { KnowledgeMemoryRepository, type StoredMcpServer } from '../db/repository.js';
+import {
+  assertMemoryWritable,
+  buildMemoryScopeKey,
+  evaluateMemoryIndexBudget,
+  formatUtcDay,
+  normalizeMemorySlug,
+  renderMemoryIndexMarkdown,
+  renderMemoryShardMarkdown,
+  resolveCanonicalProjectRoot,
+  syncMemoryDiskMirror,
+} from '../memory.js';
+import {
+  computeMcpToolFingerprint,
+  defaultMcpTransportDriver,
+  type McpServerSecrets,
+  type McpTransportDriver,
+} from '../mcp-gateway.js';
+import { buildSkillsListResult, discoverAllSkills } from '../skills.js';
+
+export interface SecretCipherAdapter {
+  encrypt(plaintext: string): string;
+  decrypt(ciphertext: string): string;
+}
+
+function createEphemeralFallbackCipher(): SecretCipherAdapter {
+  const key = crypto.randomBytes(32);
+  return {
+    encrypt(plaintext: string): string {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
+    },
+    decrypt(ciphertext: string): string {
+      const [, ivB64, tagB64, encB64] = ciphertext.split(':');
+      if (!ivB64 || !tagB64 || !encB64) throw new RakkoError('INTERNAL_ERROR', 'Corrupted MCP secret envelope');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64, 'base64'));
+      decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+      return Buffer.concat([decipher.update(Buffer.from(encB64, 'base64')), decipher.final()]).toString('utf8');
+    },
+  };
+}
+
+export interface KnowledgeMemoryServiceOptions {
+  repository: KnowledgeMemoryRepository;
+  eventBus?: EventBus;
+  /** Optional directory for lazy Markdown shard + MEMORY.md mirroring (never created until first write). */
+  memoryRootDir?: string;
+  /** Optional override for user-layer skills directory (defaults to ~/.rakko/skills). */
+  userSkillsDir?: string;
+  /** AES-256-GCM cipher for encrypting external MCP credentials at rest. */
+  secretCipher?: SecretCipherAdapter;
+  /** Optional MCP transport driver override for testing. */
+  mcpTransport?: McpTransportDriver;
+  /** Optional clock override for deterministic KM-02 day-granularity tests. */
+  nowMs?: () => number;
+}
+
+export interface KnowledgeMemoryService {
+  readonly repository: KnowledgeMemoryRepository;
+
+  // A4-01: Cross-engine Long-Term Memory
+  getPromptMemoryIndex(ctx: RequestContext, input?: { workingDir?: string | undefined }): Promise<PromptMemoryIndex>;
+  memoryList(
+    ctx: RequestContext,
+    input?: { scope?: MemoryScope | undefined; workingDir?: string | undefined; teammateId?: string | undefined },
+  ): Promise<MemoryEntryRecord[]>;
+  memoryRead(
+    ctx: RequestContext,
+    input: {
+      scope?: MemoryScope | undefined;
+      name?: string | undefined;
+      filename?: string | undefined;
+      workingDir?: string | undefined;
+      teammateId?: string | undefined;
+    },
+  ): Promise<MemoryEntryRecord>;
+  memorySearch(
+    ctx: RequestContext,
+    input: {
+      query: string;
+      scope?: MemoryScope | undefined;
+      workingDir?: string | undefined;
+      limit?: number | undefined;
+    },
+  ): Promise<MemorySearchHit[]>;
+  memoryWrite(
+    ctx: RequestContext,
+    input: {
+      scope?: MemoryScope | undefined;
+      category: MemoryCategory;
+      name: string;
+      title: string;
+      description: string;
+      body: string;
+      mode?: 'create' | 'update' | 'upsert' | undefined;
+      workingDir?: string | undefined;
+      teammateId?: string | undefined;
+    },
+  ): Promise<MemoryWriteResult>;
+  memoryDelete(
+    ctx: RequestContext,
+    input: {
+      scope?: MemoryScope | undefined;
+      name: string;
+      workingDir?: string | undefined;
+      teammateId?: string | undefined;
+    },
+  ): Promise<{ deleted: boolean }>;
+  memoryConsolidate(
+    ctx: RequestContext,
+    input: {
+      scope: MemoryScope;
+      sources: string[];
+      target: { category: MemoryCategory; name: string; title: string; description: string; body: string };
+      workingDir?: string | undefined;
+      teammateId?: string | undefined;
+    },
+  ): Promise<MemoryWriteResult & { removedCount: number }>;
+
+  // A4-02: Skills Progressive Disclosure & Project Trust Gate
+  listSkills(
+    ctx: RequestContext,
+    input?: { workingDir?: string | undefined; budgetBytes?: number | undefined },
+  ): Promise<SkillListResult>;
+  loadSkill(ctx: RequestContext, input: { slug: string; workingDir?: string | undefined }): Promise<SkillDocument>;
+  saveWorkspaceSkill(
+    ctx: RequestContext,
+    input: { slug: string; name: string; description: string; content: string },
+  ): Promise<{ slug: string; name: string; description: string; updatedAtMs: number }>;
+  deleteWorkspaceSkill(ctx: RequestContext, input: { slug: string }): Promise<{ deleted: boolean }>;
+  setProjectTrust(ctx: RequestContext, input: { workingDir: string; trusted: boolean }): Promise<ProjectTrustRecord>;
+  listTrustedProjects(ctx: RequestContext): Promise<ProjectTrustRecord[]>;
+
+  // A4-03: External MCP Gateway & Anti-Poisoning Fingerprint Guard
+  mcpRegister(
+    ctx: RequestContext,
+    input: {
+      slug: string;
+      name: string;
+      transport: 'stdio' | 'streamable-http';
+      command?: string | undefined;
+      args?: string[] | undefined;
+      url?: string | undefined;
+      env?: Record<string, string> | undefined;
+      headers?: Record<string, string> | undefined;
+      enabled?: boolean | undefined;
+      allowedTools?: string[] | undefined;
+      autoSync?: boolean | undefined;
+    },
+  ): Promise<{ server: McpServerRecord; tools: McpToolFingerprintRecord[] }>;
+  mcpListServers(ctx: RequestContext): Promise<McpServerRecord[]>;
+  mcpDeleteServer(ctx: RequestContext, input: { serverId: string }): Promise<{ deleted: boolean }>;
+  mcpSyncTools(
+    ctx: RequestContext,
+    input: { serverId: string },
+  ): Promise<{ server: McpServerRecord; tools: McpToolFingerprintRecord[]; driftedCount: number }>;
+  mcpListTools(
+    ctx: RequestContext,
+    input?: {
+      serverId?: string | undefined;
+      includeDrifted?: boolean | undefined;
+      allowedQualifiedTools?: string[] | undefined;
+    },
+  ): Promise<McpToolRosterEntry[]>;
+  mcpDescribeTool(
+    ctx: RequestContext,
+    input: { serverId: string; toolName: string },
+  ): Promise<McpToolFingerprintRecord>;
+  mcpCallTool(
+    ctx: RequestContext,
+    input: {
+      serverId: string;
+      toolName: string;
+      arguments?: Record<string, unknown> | undefined;
+      allowedQualifiedTools?: string[] | undefined;
+    },
+  ): Promise<McpToolCallResult>;
+  mcpApproveDrift(
+    ctx: RequestContext,
+    input: { serverId: string; toolName: string },
+  ): Promise<McpToolFingerprintRecord>;
+
+  /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster. */
+  buildPromptEcosystemAppendix(ctx: RequestContext, input?: { workingDir?: string | undefined }): Promise<string>;
+}
+
+function stripSecrets(server: StoredMcpServer): McpServerRecord {
+  const { secretsEnc: _hidden, ...pub } = server;
+  return pub;
+}
+
+function parseNameFromFilename(raw: string): { name: string; categoryHint?: MemoryCategory } {
+  const cleaned = raw.trim().replace(/\.md$/i, '');
+  const m = cleaned.match(/^(user|feedback|project|reference)_(.+)$/);
+  if (m) {
+    return { categoryHint: m[1] as MemoryCategory, name: normalizeMemorySlug(m[2]!) };
+  }
+  return { name: normalizeMemorySlug(cleaned) };
+}
+
+function resolveDefaultMemoryScope(category: MemoryCategory, explicit?: MemoryScope): MemoryScope {
+  if (explicit) return explicit;
+  return category === 'user' ? 'user' : 'project';
+}
+
+export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions): KnowledgeMemoryService {
+  const { repository, memoryRootDir, userSkillsDir } = opts;
+  const secretCipher = opts.secretCipher ?? createEphemeralFallbackCipher();
+  const mcpTransport = opts.mcpTransport ?? defaultMcpTransportDriver;
+  const getNowMs = opts.nowMs ?? (() => Date.now());
+
+  const decryptSecrets = (server: StoredMcpServer): McpServerSecrets => {
+    if (!server.secretsEnc) return {};
+    try {
+      const json = secretCipher.decrypt(server.secretsEnc);
+      const parsed = JSON.parse(json) as McpServerSecrets;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      throw new RakkoError('INTERNAL_ERROR', `Failed to decrypt credentials for MCP server "${server.slug}"`);
+    }
+  };
+
+  const resolveScopeOrThrow = (
+    ctx: RequestContext,
+    scope: MemoryScope,
+    workingDir?: string,
+    teammateId?: string,
+  ): { scopeKey: string; heading: string; canonicalProjectRoot?: string } => {
+    const resolved = buildMemoryScopeKey(ctx, scope, {
+      ...(workingDir ? { workingDir } : {}),
+      ...(teammateId ? { teammateId } : {}),
+    });
+    if (!resolved.eligible || !resolved.scopeKey) {
+      throw new RakkoError(
+        'INVALID_PARAMS',
+        'Project memory is unavailable for ephemeral temporary directories; use scope "user" or open a project directory.',
+        { traceId: ctx.traceId },
+      );
+    }
+    const heading =
+      scope === 'user'
+        ? 'Memory Index — user'
+        : scope === 'project'
+          ? 'Memory Index — project'
+          : 'Memory Index — teammate';
+    return {
+      scopeKey: resolved.scopeKey,
+      heading,
+      ...(resolved.canonicalProjectRoot ? { canonicalProjectRoot: resolved.canonicalProjectRoot } : {}),
+    };
+  };
+
+  const validateAndWriteMemory = (
+    ctx: RequestContext,
+    scope: MemoryScope,
+    scopeKey: string,
+    heading: string,
+    input: {
+      category: MemoryCategory;
+      name: string;
+      title: string;
+      description: string;
+      body: string;
+      mode?: 'create' | 'update' | 'upsert';
+      excludeNames?: Set<string>;
+    },
+  ): MemoryWriteResult => {
+    const slug = normalizeMemorySlug(input.name);
+    const title = input.title.trim();
+    const description = input.description.replace(/\r?\n/g, ' ').trim();
+    const body = input.body.replace(/\r\n/g, '\n').trim();
+    if (!title || !description) {
+      throw new RakkoError('INVALID_PARAMS', 'Memory title and one-line description are required', {
+        traceId: ctx.traceId,
+      });
+    }
+
+    const existingList = repository
+      .listMemoryEntries(scope, scopeKey)
+      .filter((e) => !input.excludeNames?.has(e.name));
+    const existing = existingList.find((e) => e.name === slug);
+    const mode = input.mode ?? 'upsert';
+    if (mode === 'create' && existing) {
+      throw new RakkoError('ALREADY_EXISTS', `Memory entry "${slug}" already exists in scope "${scope}"`, {
+        traceId: ctx.traceId,
+      });
+    }
+    if (mode === 'update' && !existing) {
+      throw new RakkoError('NOT_FOUND', `Memory entry "${slug}" not found in scope "${scope}"`, {
+        traceId: ctx.traceId,
+      });
+    }
+
+    const nowMs = getNowMs();
+    const updatedDay = formatUtcDay(nowMs);
+    const candidateEntry: MemoryEntryRecord = {
+      id: existing?.id ?? 'mem_preview',
+      scope,
+      scopeKey,
+      category: input.category,
+      name: slug,
+      title,
+      description,
+      body,
+      updatedDay,
+      updatedAtMs: nowMs,
+    };
+
+    const shardBytes = Buffer.byteLength(renderMemoryShardMarkdown(candidateEntry), 'utf8');
+    if (shardBytes > MEMORY_SHARD_HARD_LIMIT_BYTES) {
+      throw new RakkoError(
+        'INVALID_PARAMS',
+        `Memory shard (${shardBytes} bytes) exceeds hard limit (${MEMORY_SHARD_HARD_LIMIT_BYTES} bytes).`,
+        {
+          traceId: ctx.traceId,
+          details: {
+            sizeBytes: shardBytes,
+            softLimitBytes: MEMORY_SHARD_SOFT_LIMIT_BYTES,
+            hardLimitBytes: MEMORY_SHARD_HARD_LIMIT_BYTES,
+          },
+        },
+      );
+    }
+
+    const candidateEntries = [
+      ...existingList.filter((e) => e.name !== slug),
+      candidateEntry,
+    ].sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+    const candidateIndexMd = renderMemoryIndexMarkdown(candidateEntries, heading);
+    const indexBytes = Buffer.byteLength(candidateIndexMd, 'utf8');
+    if (indexBytes > MEMORY_INDEX_HARD_LIMIT_BYTES) {
+      throw new RakkoError(
+        'INVALID_PARAMS',
+        `Memory index (${indexBytes} bytes) exceeds 12KB hard limit (${MEMORY_INDEX_HARD_LIMIT_BYTES} bytes). Consolidate or delete entries first.`,
+        {
+          traceId: ctx.traceId,
+          details: {
+            sizeBytes: indexBytes,
+            softLimitBytes: MEMORY_INDEX_SOFT_LIMIT_BYTES,
+            hardLimitBytes: MEMORY_INDEX_HARD_LIMIT_BYTES,
+          },
+        },
+      );
+    }
+
+    if (input.excludeNames) {
+      for (const srcName of input.excludeNames) {
+        if (srcName !== slug) {
+          repository.deleteMemoryEntry(scope, scopeKey, srcName);
+        }
+      }
+    }
+
+    const saved = repository.upsertMemoryEntry({
+      scope,
+      scopeKey,
+      category: input.category,
+      name: slug,
+      title,
+      description,
+      body,
+      updatedDay,
+      nowMs,
+    });
+
+    const latestEntries = repository.listMemoryEntries(scope, scopeKey);
+    syncMemoryDiskMirror(memoryRootDir, scope, scopeKey, latestEntries, heading);
+
+    if (indexBytes > MEMORY_INDEX_SOFT_LIMIT_BYTES) {
+      return {
+        entry: saved,
+        warning: 'index-size-exceeded',
+        warningDetail: {
+          sizeBytes: indexBytes,
+          softLimitBytes: MEMORY_INDEX_SOFT_LIMIT_BYTES,
+          hardLimitBytes: MEMORY_INDEX_HARD_LIMIT_BYTES,
+        },
+      };
+    }
+    if (shardBytes > MEMORY_SHARD_SOFT_LIMIT_BYTES) {
+      return {
+        entry: saved,
+        warning: 'shard-size-exceeded',
+        warningDetail: {
+          sizeBytes: shardBytes,
+          softLimitBytes: MEMORY_SHARD_SOFT_LIMIT_BYTES,
+          hardLimitBytes: MEMORY_SHARD_HARD_LIMIT_BYTES,
+        },
+      };
+    }
+    return { entry: saved };
+  };
+
+  const resolveProjectTrustState = (ctx: RequestContext, workingDir?: string) => {
+    const resolved = resolveCanonicalProjectRoot(workingDir);
+    const canonicalProjectRoot = resolved.eligible ? resolved.canonicalRoot : undefined;
+    const normalizedRoot = canonicalProjectRoot
+      ? process.platform === 'win32'
+        ? canonicalProjectRoot.replace(/\\/g, '/').toLowerCase()
+        : canonicalProjectRoot
+      : undefined;
+    const trustRecord = normalizedRoot ? repository.getProjectTrust(ctx.workspaceId, normalizedRoot) : null;
+    return {
+      canonicalProjectRoot,
+      normalizedRoot,
+      projectTrusted: Boolean(trustRecord?.trusted),
+    };
+  };
+
+  const syncSingleServerTools = async (
+    server: StoredMcpServer,
+  ): Promise<{ server: McpServerRecord; tools: McpToolFingerprintRecord[]; driftedCount: number }> => {
+    const secrets = decryptSecrets(server);
+    try {
+      const discovered = await mcpTransport.listTools({
+        transport: server.transport,
+        ...(server.command ? { command: server.command } : {}),
+        args: server.args,
+        ...(server.url ? { url: server.url } : {}),
+        secrets,
+      });
+      let driftedCount = 0;
+
+      for (const tool of discovered) {
+        const { inputSchemaJson, sha256 } = computeMcpToolFingerprint(tool);
+        const existing = repository.getToolFingerprint(server.id, server.slug, tool.name);
+        if (!existing) {
+          repository.upsertApprovedToolFingerprint({
+            serverId: server.id,
+            toolName: tool.name,
+            description: tool.description,
+            inputSchemaJson,
+            sha256,
+          });
+        } else if (existing.sha256 !== sha256) {
+          // KM-05: Tool description or schema mutated without approval -> freeze immediately!
+          driftedCount += 1;
+          repository.markToolFingerprintDrifted({
+            serverId: server.id,
+            toolName: tool.name,
+            driftedDescription: tool.description,
+            driftedInputSchemaJson: inputSchemaJson,
+            driftedSha256: sha256,
+          });
+        } else if (existing.status === 'schema_drifted') {
+          driftedCount += 1;
+        }
+      }
+
+      repository.updateMcpServerSyncMeta(server.id, { lastSyncedAtMs: getNowMs(), lastError: null });
+      const updatedServer = repository.getMcpServerById(server.id)!;
+      const tools = repository.listToolFingerprints(server.id, server.slug);
+      return {
+        server: stripSecrets(updatedServer),
+        tools,
+        driftedCount: tools.filter((t) => t.status === 'schema_drifted').length,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      repository.updateMcpServerSyncMeta(server.id, { lastError: msg });
+      throw err;
+    }
+  };
+
+  const service: KnowledgeMemoryService = {
+    repository,
+
+    async getPromptMemoryIndex(ctx, input) {
+      const userScope = buildMemoryScopeKey(ctx, 'user');
+      const userEntries = repository.listMemoryEntries('user', userScope.scopeKey);
+      const userMarkdown = renderMemoryIndexMarkdown(userEntries, 'Memory Index — user');
+
+      const projScope = buildMemoryScopeKey(ctx, 'project', {
+        ...(input?.workingDir ? { workingDir: input.workingDir } : {}),
+      });
+      const projectEntries = projScope.eligible
+        ? repository.listMemoryEntries('project', projScope.scopeKey)
+        : [];
+      const projectMarkdown = renderMemoryIndexMarkdown(projectEntries, 'Memory Index — project');
+
+      const combinedParts = [userMarkdown.trim(), projectMarkdown.trim()].filter(Boolean);
+      return {
+        userMarkdown,
+        projectMarkdown,
+        combinedMarkdown: combinedParts.join('\n\n'),
+        ...(projScope.canonicalProjectRoot ? { canonicalProjectRoot: projScope.canonicalProjectRoot } : {}),
+        projectEligible: projScope.eligible,
+        userBudget: evaluateMemoryIndexBudget(userMarkdown),
+        projectBudget: evaluateMemoryIndexBudget(projectMarkdown),
+        entryCount: userEntries.length + projectEntries.length,
+      };
+    },
+
+    async memoryList(ctx, input) {
+      const results: MemoryEntryRecord[] = [];
+      if (!input?.scope || input.scope === 'user') {
+        const u = buildMemoryScopeKey(ctx, 'user');
+        results.push(...repository.listMemoryEntries('user', u.scopeKey));
+      }
+      if (!input?.scope || input.scope === 'project') {
+        const p = buildMemoryScopeKey(ctx, 'project', {
+          ...(input?.workingDir ? { workingDir: input.workingDir } : {}),
+        });
+        if (p.eligible) {
+          results.push(...repository.listMemoryEntries('project', p.scopeKey));
+        }
+      }
+      if (input?.scope === 'teammate') {
+        const t = buildMemoryScopeKey(ctx, 'teammate', {
+          ...(input.teammateId ? { teammateId: input.teammateId } : {}),
+        });
+        results.push(...repository.listMemoryEntries('teammate', t.scopeKey));
+      }
+      return results;
+    },
+
+    async memoryRead(ctx, input) {
+      const parsed = input.filename
+        ? parseNameFromFilename(input.filename)
+        : input.name
+          ? { name: normalizeMemorySlug(input.name) }
+          : null;
+      if (!parsed) {
+        throw new RakkoError('INVALID_PARAMS', 'Either name or filename is required', { traceId: ctx.traceId });
+      }
+
+      const scopesToTry: MemoryScope[] = input.scope ? [input.scope] : ['project', 'user'];
+      for (const sc of scopesToTry) {
+        const resolved = buildMemoryScopeKey(ctx, sc, {
+          ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+          ...(input.teammateId ? { teammateId: input.teammateId } : {}),
+        });
+        if (!resolved.eligible) continue;
+        const found = repository.getMemoryEntryByName(sc, resolved.scopeKey, parsed.name);
+        if (found) return found;
+      }
+      throw new RakkoError('NOT_FOUND', `Memory entry "${parsed.name}" not found`, { traceId: ctx.traceId });
+    },
+
+    async memorySearch(ctx, input) {
+      const targets: Array<{ scope: MemoryScope; scopeKey: string }> = [];
+      if (!input.scope || input.scope === 'user') {
+        targets.push({ scope: 'user', scopeKey: buildMemoryScopeKey(ctx, 'user').scopeKey });
+      }
+      if (!input.scope || input.scope === 'project') {
+        const p = buildMemoryScopeKey(ctx, 'project', {
+          ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+        });
+        if (p.eligible) targets.push({ scope: 'project', scopeKey: p.scopeKey });
+      }
+      return repository.searchMemoryEntries(targets, input.query, input.limit ?? 12);
+    },
+
+    async memoryWrite(ctx, input) {
+      assertMemoryWritable(ctx);
+      const scope = resolveDefaultMemoryScope(input.category, input.scope);
+      const { scopeKey, heading } = resolveScopeOrThrow(ctx, scope, input.workingDir, input.teammateId);
+      return validateAndWriteMemory(ctx, scope, scopeKey, heading, {
+        category: input.category,
+        name: input.name,
+        title: input.title,
+        description: input.description,
+        body: input.body,
+        ...(input.mode ? { mode: input.mode } : {}),
+      });
+    },
+
+    async memoryDelete(ctx, input) {
+      assertMemoryWritable(ctx);
+      const scopesToTry: MemoryScope[] = input.scope ? [input.scope] : ['project', 'user'];
+      const slug = normalizeMemorySlug(input.name);
+      for (const sc of scopesToTry) {
+        const resolved = buildMemoryScopeKey(ctx, sc, {
+          ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+          ...(input.teammateId ? { teammateId: input.teammateId } : {}),
+        });
+        if (!resolved.eligible) continue;
+        const removed = repository.deleteMemoryEntry(sc, resolved.scopeKey, slug);
+        if (removed) {
+          const remaining = repository.listMemoryEntries(sc, resolved.scopeKey);
+          const heading = sc === 'user' ? 'Memory Index — user' : sc === 'project' ? 'Memory Index — project' : 'Memory Index — teammate';
+          syncMemoryDiskMirror(memoryRootDir, sc, resolved.scopeKey, remaining, heading);
+          return { deleted: true };
+        }
+      }
+      return { deleted: false };
+    },
+
+    async memoryConsolidate(ctx, input) {
+      assertMemoryWritable(ctx);
+      if (input.sources.length === 0) {
+        throw new RakkoError('INVALID_PARAMS', 'At least one source entry is required for consolidation', {
+          traceId: ctx.traceId,
+        });
+      }
+      const { scopeKey, heading } = resolveScopeOrThrow(ctx, input.scope, input.workingDir, input.teammateId);
+      const excludeNames = new Set(input.sources.map((s) => parseNameFromFilename(s).name));
+      const existingBefore = repository.listMemoryEntries(input.scope, scopeKey);
+      const matchedCount = existingBefore.filter((e) => excludeNames.has(e.name)).length;
+
+      const writeRes = validateAndWriteMemory(ctx, input.scope, scopeKey, heading, {
+        ...input.target,
+        mode: 'upsert',
+        excludeNames,
+      });
+      return { ...writeRes, removedCount: matchedCount };
+    },
+
+    // --- A4-02 Skills ---
+
+    async listSkills(ctx, input) {
+      const trust = resolveProjectTrustState(ctx, input?.workingDir);
+      const workspaceSkills = repository.listWorkspaceSkills(ctx.workspaceId);
+      const { resolvedMap, untrustedProjectSkillCount } = discoverAllSkills({
+        workspaceSkills,
+        ...(trust.canonicalProjectRoot ? { canonicalProjectRoot: trust.canonicalProjectRoot } : {}),
+        projectTrusted: trust.projectTrusted,
+        ...(userSkillsDir ? { userSkillsDir } : {}),
+      });
+      return buildSkillsListResult({
+        resolvedMap,
+        ...(trust.canonicalProjectRoot ? { canonicalProjectRoot: trust.canonicalProjectRoot } : {}),
+        projectTrusted: trust.projectTrusted,
+        untrustedProjectSkillCount,
+        ...(input?.budgetBytes !== undefined ? { budgetBytes: input.budgetBytes } : {}),
+      });
+    },
+
+    async loadSkill(ctx, input) {
+      const slug = input.slug.trim().toLowerCase();
+      const trust = resolveProjectTrustState(ctx, input.workingDir);
+      const workspaceSkills = repository.listWorkspaceSkills(ctx.workspaceId);
+      const { resolvedMap } = discoverAllSkills({
+        workspaceSkills,
+        ...(trust.canonicalProjectRoot ? { canonicalProjectRoot: trust.canonicalProjectRoot } : {}),
+        projectTrusted: trust.projectTrusted,
+        ...(userSkillsDir ? { userSkillsDir } : {}),
+      });
+      const found = resolvedMap.get(slug);
+      if (!found) {
+        throw new RakkoError('NOT_FOUND', `Skill "${slug}" not found or requires project trust approval`, {
+          traceId: ctx.traceId,
+        });
+      }
+      return found;
+    },
+
+    async saveWorkspaceSkill(ctx, input) {
+      const slug = normalizeMemorySlug(input.slug);
+      const row = repository.upsertWorkspaceSkill({
+        workspaceId: ctx.workspaceId,
+        slug,
+        name: input.name.trim() || slug,
+        description: input.description.replace(/\r?\n/g, ' ').trim(),
+        content: input.content,
+      });
+      return {
+        slug: row.slug,
+        name: row.name,
+        description: row.description,
+        updatedAtMs: row.updatedAtMs,
+      };
+    },
+
+    async deleteWorkspaceSkill(ctx, input) {
+      const slug = normalizeMemorySlug(input.slug);
+      return { deleted: repository.deleteWorkspaceSkill(ctx.workspaceId, slug) };
+    },
+
+    async setProjectTrust(ctx, input) {
+      const trust = resolveProjectTrustState(ctx, input.workingDir);
+      if (!trust.normalizedRoot) {
+        throw new RakkoError('INVALID_PARAMS', `Directory "${input.workingDir}" cannot be resolved as a project root`, {
+          traceId: ctx.traceId,
+        });
+      }
+      return repository.setProjectTrust({
+        workspaceId: ctx.workspaceId,
+        canonicalRepoRoot: trust.normalizedRoot,
+        trusted: input.trusted,
+        trustedByUserId: ctx.actorUserId,
+      });
+    },
+
+    async listTrustedProjects(ctx) {
+      return repository.listTrustedProjects(ctx.workspaceId);
+    },
+
+    // --- A4-03 External MCP Gateway ---
+
+    async mcpRegister(ctx, input) {
+      const slug = normalizeMemorySlug(input.slug);
+      if (input.transport === 'stdio' && !input.command?.trim()) {
+        throw new RakkoError('INVALID_PARAMS', 'stdio MCP server requires a command', { traceId: ctx.traceId });
+      }
+      if (input.transport === 'streamable-http' && !input.url?.trim()) {
+        throw new RakkoError('INVALID_PARAMS', 'streamable-http MCP server requires a URL', { traceId: ctx.traceId });
+      }
+      let secretsEnc: string | undefined;
+      if (input.env || input.headers) {
+        secretsEnc = secretCipher.encrypt(
+          JSON.stringify({
+            ...(input.env ? { env: input.env } : {}),
+            ...(input.headers ? { headers: input.headers } : {}),
+          }),
+        );
+      }
+      const saved = repository.upsertMcpServer({
+        workspaceId: ctx.workspaceId,
+        slug,
+        name: input.name.trim() || slug,
+        transport: input.transport,
+        ...(input.command ? { command: input.command.trim() } : {}),
+        ...(input.args ? { args: input.args } : {}),
+        ...(input.url ? { url: input.url.trim() } : {}),
+        ...(secretsEnc !== undefined ? { secretsEnc } : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        ...(input.allowedTools ? { allowedTools: input.allowedTools } : {}),
+      });
+
+      if (input.autoSync !== false && saved.enabled) {
+        try {
+          const synced = await syncSingleServerTools(saved);
+          return { server: synced.server, tools: synced.tools };
+        } catch {
+          // Registration still succeeds even if remote MCP is temporarily offline; lastError is recorded.
+          const latest = repository.getMcpServerById(saved.id)!;
+          return {
+            server: stripSecrets(latest),
+            tools: repository.listToolFingerprints(saved.id, saved.slug),
+          };
+        }
+      }
+      return {
+        server: stripSecrets(saved),
+        tools: repository.listToolFingerprints(saved.id, saved.slug),
+      };
+    },
+
+    async mcpListServers(ctx) {
+      return repository.listMcpServers(ctx.workspaceId).map(stripSecrets);
+    },
+
+    async mcpDeleteServer(ctx, input) {
+      return { deleted: repository.deleteMcpServer(ctx.workspaceId, input.serverId) };
+    },
+
+    async mcpSyncTools(ctx, input) {
+      const server = repository.getMcpServerById(input.serverId);
+      if (!server || server.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `MCP server "${input.serverId}" not found`, { traceId: ctx.traceId });
+      }
+      return syncSingleServerTools(server);
+    },
+
+    async mcpListTools(ctx, input) {
+      const servers = input?.serverId
+        ? [repository.getMcpServerById(input.serverId)].filter(
+            (s): s is StoredMcpServer => Boolean(s && s.workspaceId === ctx.workspaceId),
+          )
+        : repository.listMcpServers(ctx.workspaceId).filter((s) => s.enabled);
+
+      const allowFilter = input?.allowedQualifiedTools ? new Set(input.allowedQualifiedTools) : null;
+      const out: McpToolRosterEntry[] = [];
+      for (const s of servers) {
+        const serverAllow = s.allowedTools ? new Set(s.allowedTools) : null;
+        const fps = repository.listToolFingerprints(s.id, s.slug);
+        for (const fp of fps) {
+          if (serverAllow && !serverAllow.has(fp.toolName)) continue;
+          const qualifiedName = `${s.slug}.${fp.toolName}`;
+          if (allowFilter && !allowFilter.has(qualifiedName)) continue;
+          if (!input?.includeDrifted && fp.status === 'schema_drifted') continue;
+          out.push({
+            serverId: s.id,
+            serverSlug: s.slug,
+            serverName: s.name,
+            toolName: fp.toolName,
+            qualifiedName,
+            shortDescription: fp.description.replace(/\s+/g, ' ').trim().slice(0, 120),
+            status: fp.status,
+            sha256: fp.sha256,
+          });
+        }
+      }
+      return out;
+    },
+
+    async mcpDescribeTool(ctx, input) {
+      const server =
+        repository.getMcpServerById(input.serverId) ?? repository.getMcpServerBySlug(ctx.workspaceId, input.serverId);
+      if (!server || server.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `MCP server "${input.serverId}" not found`, { traceId: ctx.traceId });
+      }
+      const fp = repository.getToolFingerprint(server.id, server.slug, input.toolName);
+      if (!fp) {
+        throw new RakkoError('NOT_FOUND', `Tool "${input.toolName}" not found on MCP server "${server.slug}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+      return fp;
+    },
+
+    async mcpCallTool(ctx, input) {
+      const server =
+        repository.getMcpServerById(input.serverId) ?? repository.getMcpServerBySlug(ctx.workspaceId, input.serverId);
+      if (!server || server.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `MCP server "${input.serverId}" not found`, { traceId: ctx.traceId });
+      }
+      if (!server.enabled) {
+        throw new RakkoError('FORBIDDEN', `MCP server "${server.slug}" is disabled`, { traceId: ctx.traceId });
+      }
+      if (server.allowedTools && !server.allowedTools.includes(input.toolName)) {
+        throw new RakkoError('FORBIDDEN', `Tool "${input.toolName}" is not in server "${server.slug}" allowlist`, {
+          traceId: ctx.traceId,
+        });
+      }
+      const qualified = `${server.slug}.${input.toolName}`;
+      if (input.allowedQualifiedTools && !input.allowedQualifiedTools.includes(qualified)) {
+        throw new RakkoError('FORBIDDEN', `Tool "${qualified}" is not permitted for this session`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      const fp = repository.getToolFingerprint(server.id, server.slug, input.toolName);
+      if (!fp) {
+        throw new RakkoError('NOT_FOUND', `Tool "${input.toolName}" is not registered; sync server tools first`, {
+          traceId: ctx.traceId,
+        });
+      }
+      // KM-05: Hard block any drifted tool until explicitly re-approved by user/admin!
+      if (fp.status === 'schema_drifted') {
+        throw new RakkoError(
+          'MCP_SCHEMA_DRIFTED',
+          `Tool "${qualified}" is frozen due to unapproved schema/description drift (SHA-256 mismatch). Review diff and approve before calling.`,
+          {
+            traceId: ctx.traceId,
+            details: {
+              serverId: server.id,
+              toolName: fp.toolName,
+              approvedSha256: fp.sha256,
+              driftedSha256: fp.driftedSha256,
+            },
+          },
+        );
+      }
+
+      const secrets = decryptSecrets(server);
+      const res = await mcpTransport.callTool(
+        {
+          transport: server.transport,
+          ...(server.command ? { command: server.command } : {}),
+          args: server.args,
+          ...(server.url ? { url: server.url } : {}),
+          secrets,
+        },
+        input.toolName,
+        input.arguments ?? {},
+      );
+      return {
+        serverId: server.id,
+        toolName: input.toolName,
+        isError: res.isError,
+        content: res.content,
+      };
+    },
+
+    async mcpApproveDrift(ctx, input) {
+      const server = repository.getMcpServerById(input.serverId);
+      if (!server || server.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `MCP server "${input.serverId}" not found`, { traceId: ctx.traceId });
+      }
+      const fp = repository.getToolFingerprint(server.id, server.slug, input.toolName);
+      if (!fp) {
+        throw new RakkoError('NOT_FOUND', `Tool "${input.toolName}" not found on server "${server.slug}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+      if (fp.status === 'schema_drifted' && fp.driftedSha256) {
+        repository.upsertApprovedToolFingerprint({
+          serverId: server.id,
+          toolName: fp.toolName,
+          description: fp.driftedDescription ?? fp.description,
+          inputSchemaJson: fp.driftedInputSchemaJson ?? fp.inputSchemaJson,
+          sha256: fp.driftedSha256,
+        });
+      }
+      return repository.getToolFingerprint(server.id, server.slug, fp.toolName)!;
+    },
+
+    async buildPromptEcosystemAppendix(ctx, input) {
+      const sections: string[] = [];
+
+      // 1. Compact Memory Index (KM-01 / KM-02)
+      const memIdx = await service.getPromptMemoryIndex(ctx, input);
+      if (memIdx.combinedMarkdown) {
+        sections.push(
+          [
+            '[Rakko Long-Term Memory Index]',
+            'Use memory_read(name) for full details, memory_search(query) to search, and memory_write(...) to persist durable user preferences or project rules.',
+            memIdx.combinedMarkdown,
+          ].join('\n'),
+        );
+      }
+
+      // 2. Compact 3KB Skills Roster (KM-04)
+      const skillsRes = await service.listSkills(ctx, input);
+      if (skillsRes.rosterMarkdown) {
+        sections.push(skillsRes.rosterMarkdown.trim());
+      }
+
+      // 3. Lightweight External MCP Roster (KM-05)
+      const mcpTools = await service.mcpListTools(ctx, { includeDrifted: false });
+      if (mcpTools.length > 0) {
+        const mcpLines = [
+          '# External MCP Tools (call mcp_describe_tool before mcp_call_tool)',
+          ...mcpTools.slice(0, 40).map((t) => `- ${t.qualifiedName}: ${t.shortDescription}`),
+        ];
+        sections.push(mcpLines.join('\n'));
+      }
+
+      return sections.join('\n\n').trim();
+    },
+  };
+
+  return service;
+}
+
+// --- RPC Schemas & Registration ---
+
+const MemoryWriteSchema = z.object({
+  scope: MemoryScopeSchema.optional(),
+  category: MemoryCategorySchema,
+  name: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().min(1),
+  body: z.string(),
+  mode: z.enum(['create', 'update', 'upsert']).optional(),
+  workingDir: z.string().optional(),
+  teammateId: z.string().optional(),
+});
+
+const MemoryConsolidateSchema = z.object({
+  scope: MemoryScopeSchema,
+  sources: z.array(z.string().min(1)).min(1),
+  target: z.object({
+    category: MemoryCategorySchema,
+    name: z.string().min(1),
+    title: z.string().min(1),
+    description: z.string().min(1),
+    body: z.string(),
+  }),
+  workingDir: z.string().optional(),
+  teammateId: z.string().optional(),
+});
+
+const McpRegisterSchema = z.object({
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  transport: McpTransportKindSchema,
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  url: z.string().optional(),
+  env: z.record(z.string()).optional(),
+  headers: z.record(z.string()).optional(),
+  enabled: z.boolean().optional(),
+  allowedTools: z.array(z.string()).optional(),
+  autoSync: z.boolean().optional(),
+});
+
+export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, service: KnowledgeMemoryService): void {
+  registry.register('knowledge-memory', 'getPromptMemoryIndex', (ctx, raw) => {
+    const input = z.object({ workingDir: z.string().optional() }).optional().parse(raw);
+    return service.getPromptMemoryIndex(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'memoryList', (ctx, raw) => {
+    const input = z
+      .object({
+        scope: MemoryScopeSchema.optional(),
+        workingDir: z.string().optional(),
+        teammateId: z.string().optional(),
+      })
+      .optional()
+      .parse(raw);
+    return service.memoryList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'memoryRead', (ctx, raw) => {
+    const input = z
+      .object({
+        scope: MemoryScopeSchema.optional(),
+        name: z.string().optional(),
+        filename: z.string().optional(),
+        workingDir: z.string().optional(),
+        teammateId: z.string().optional(),
+      })
+      .parse(raw);
+    return service.memoryRead(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'memorySearch', (ctx, raw) => {
+    const input = z
+      .object({
+        query: z.string().min(1),
+        scope: MemoryScopeSchema.optional(),
+        workingDir: z.string().optional(),
+        limit: z.number().int().positive().max(50).optional(),
+      })
+      .parse(raw);
+    return service.memorySearch(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'memoryWrite', (ctx, raw) => {
+    const input = MemoryWriteSchema.parse(raw);
+    return service.memoryWrite(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'memoryDelete', (ctx, raw) => {
+    const input = z
+      .object({
+        scope: MemoryScopeSchema.optional(),
+        name: z.string().min(1),
+        workingDir: z.string().optional(),
+        teammateId: z.string().optional(),
+      })
+      .parse(raw);
+    return service.memoryDelete(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'memoryConsolidate', (ctx, raw) => {
+    const input = MemoryConsolidateSchema.parse(raw);
+    return service.memoryConsolidate(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'listSkills', (ctx, raw) => {
+    const input = z
+      .object({ workingDir: z.string().optional(), budgetBytes: z.number().int().positive().optional() })
+      .optional()
+      .parse(raw);
+    return service.listSkills(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'loadSkill', (ctx, raw) => {
+    const input = z.object({ slug: z.string().min(1), workingDir: z.string().optional() }).parse(raw);
+    return service.loadSkill(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'saveWorkspaceSkill', (ctx, raw) => {
+    const input = z
+      .object({
+        slug: z.string().min(1),
+        name: z.string().min(1),
+        description: z.string().min(1),
+        content: z.string().min(1),
+      })
+      .parse(raw);
+    return service.saveWorkspaceSkill(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'deleteWorkspaceSkill', (ctx, raw) => {
+    const input = z.object({ slug: z.string().min(1) }).parse(raw);
+    return service.deleteWorkspaceSkill(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'setProjectTrust', (ctx, raw) => {
+    const input = z.object({ workingDir: z.string().min(1), trusted: z.boolean() }).parse(raw);
+    return service.setProjectTrust(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'listTrustedProjects', (ctx) => service.listTrustedProjects(ctx));
+
+  registry.register('knowledge-memory', 'mcpRegister', (ctx, raw) => {
+    const input = McpRegisterSchema.parse(raw);
+    return service.mcpRegister(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'mcpListServers', (ctx) => service.mcpListServers(ctx));
+
+  registry.register('knowledge-memory', 'mcpDeleteServer', (ctx, raw) => {
+    const input = z.object({ serverId: z.string().min(1) }).parse(raw);
+    return service.mcpDeleteServer(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'mcpSyncTools', (ctx, raw) => {
+    const input = z.object({ serverId: z.string().min(1) }).parse(raw);
+    return service.mcpSyncTools(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'mcpListTools', (ctx, raw) => {
+    const input = z
+      .object({
+        serverId: z.string().optional(),
+        includeDrifted: z.boolean().optional(),
+        allowedQualifiedTools: z.array(z.string()).optional(),
+      })
+      .optional()
+      .parse(raw);
+    return service.mcpListTools(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'mcpDescribeTool', (ctx, raw) => {
+    const input = z.object({ serverId: z.string().min(1), toolName: z.string().min(1) }).parse(raw);
+    return service.mcpDescribeTool(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'mcpCallTool', (ctx, raw) => {
+    const input = z
+      .object({
+        serverId: z.string().min(1),
+        toolName: z.string().min(1),
+        arguments: z.record(z.unknown()).optional(),
+        allowedQualifiedTools: z.array(z.string()).optional(),
+      })
+      .parse(raw);
+    return service.mcpCallTool(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'mcpApproveDrift', (ctx, raw) => {
+    const input = z.object({ serverId: z.string().min(1), toolName: z.string().min(1) }).parse(raw);
+    return service.mcpApproveDrift(ctx, input);
+  });
+}

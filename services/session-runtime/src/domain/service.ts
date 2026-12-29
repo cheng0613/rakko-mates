@@ -85,6 +85,7 @@ export interface RuntimeSessionBindings {
   policyEndpointUrl?: string;
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
+  kmEndpointUrl?: string;
   dockerSandbox?: DockerSandboxExecConfig;
 }
 
@@ -111,6 +112,7 @@ export interface SessionRuntimeServiceDeps {
   autoCompactThresholdRatio?: number;
   checkpointHooks?: SessionCheckpointHooks;
   resolveRuntimeBindings?: (ctx: RequestContext, session: SessionRecord) => Promise<RuntimeSessionBindings>;
+  resolveContextAppendix?: (ctx: RequestContext, session: SessionRecord) => Promise<string | undefined>;
   onAuditLog?: (ctx: RequestContext, event: SessionAuditEvent) => Promise<void>;
   eventBus?: EventBus;
   onLiveDelta?: (sessionId: string, event: CanonicalAgentEvent) => void;
@@ -276,6 +278,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     autoCompactThresholdRatio = 0.8,
     checkpointHooks,
     resolveRuntimeBindings,
+    resolveContextAppendix,
     onAuditLog,
     eventBus,
     onLiveDelta,
@@ -398,7 +401,16 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     const bindings = resolveRuntimeBindings ? await resolveRuntimeBindings(ctx, session) : {};
     const effectiveProxy = proxyAuth ?? bindings.proxyAuth;
     const workLedger = repository.getWorkLedger(session.id);
-    const systemAppendix = loadProjectSystemAppendix(session, workLedger);
+    const baseAppendix = loadProjectSystemAppendix(session, workLedger);
+    let extraAppendix = '';
+    if (resolveContextAppendix) {
+      try {
+        extraAppendix = (await resolveContextAppendix(ctx, session))?.trim() ?? '';
+      } catch {
+        extraAppendix = '';
+      }
+    }
+    const systemAppendix = [baseAppendix, extraAppendix].filter(Boolean).join('\n\n') || undefined;
     const handle = await adapter.startSession({
       sessionId: session.id,
       workingDir: session.workingDir,
@@ -411,6 +423,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(bindings.policyEndpointUrl ? { policyEndpointUrl: bindings.policyEndpointUrl } : {}),
       ...(bindings.forgeEndpointUrl ? { forgeEndpointUrl: bindings.forgeEndpointUrl } : {}),
       ...(bindings.questionEndpointUrl ? { questionEndpointUrl: bindings.questionEndpointUrl } : {}),
+      ...(bindings.kmEndpointUrl ? { kmEndpointUrl: bindings.kmEndpointUrl } : {}),
       ...(bindings.dockerSandbox ? { dockerSandbox: bindings.dockerSandbox } : {}),
     });
     activeHandles.set(session.id, {

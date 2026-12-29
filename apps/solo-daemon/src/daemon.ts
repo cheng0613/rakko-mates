@@ -32,6 +32,12 @@ import {
   type IdentityTeamService,
 } from '@rakko/service-identity-team';
 import {
+  KnowledgeMemoryRepository,
+  createKnowledgeMemoryService,
+  registerKnowledgeMemoryEndpoints,
+  type KnowledgeMemoryService,
+} from '@rakko/service-knowledge-memory';
+import {
   ModelGatewayRepository,
   calculateCostMicros,
   createModelGatewayService,
@@ -111,6 +117,7 @@ export interface SoloDaemonHandle {
   readonly db: SoloDatabase;
   readonly identityTeam: IdentityTeamService;
   readonly modelGateway: ModelGatewayService;
+  readonly knowledgeMemory: KnowledgeMemoryService;
   readonly workspaceNode: WorkspaceNodeService;
   readonly sessionRuntime: SessionRuntimeService;
   readonly appHosting: AppHostingService;
@@ -130,6 +137,15 @@ const CONTAINER_CALLBACK_PATHS = new Set([
   '/api/runtime/question',
   '/api/forge/validate',
   '/api/forge/pack-draft',
+  '/api/km/memory/read',
+  '/api/km/memory/search',
+  '/api/km/memory/write',
+  '/api/km/memory/delete',
+  '/api/km/memory/consolidate',
+  '/api/km/skills/load',
+  '/api/km/mcp/list-tools',
+  '/api/km/mcp/describe-tool',
+  '/api/km/mcp/call-tool',
 ]);
 
 function loadOrCreateLocalToken(dataDir: string): string {
@@ -212,6 +228,15 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     upstreamStreamExecutor: opts.upstreamStreamExecutor ?? createOpenAiHttpStreamExecutor(),
   });
   registerModelGatewayEndpoints(registry, modelGateway);
+
+  const knowledgeMemoryRepo = new KnowledgeMemoryRepository(db.db);
+  const knowledgeMemory = createKnowledgeMemoryService({
+    repository: knowledgeMemoryRepo,
+    secretCipher,
+    ...(opts.dataDir ? { memoryRootDir: path.join(opts.dataDir, 'memory') } : {}),
+    eventBus,
+  });
+  registerKnowledgeMemoryEndpoints(registry, knowledgeMemory);
 
   // Initialize PiRuntimeVersionManager early so both workspace-node (Docker mounts) and session-runtime share the same managed runtime.
   const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
@@ -441,6 +466,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           policyEndpointUrl: `${containerBaseUrl}/policy/check`,
           forgeEndpointUrl: `${containerBaseUrl}/api/forge`,
           questionEndpointUrl: `${containerBaseUrl}/api/runtime/question`,
+          kmEndpointUrl: `${containerBaseUrl}/api/km`,
           dockerSandbox: {
             containerId,
             hostAgentDir,
@@ -456,7 +482,11 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         policyEndpointUrl: `${activeBaseUrl}/policy/check`,
         forgeEndpointUrl: `${activeBaseUrl}/api/forge`,
         questionEndpointUrl: `${activeBaseUrl}/api/runtime/question`,
+        kmEndpointUrl: `${activeBaseUrl}/api/km`,
       };
+    },
+    resolveContextAppendix: async (ctx, session) => {
+      return await knowledgeMemory.buildPromptEcosystemAppendix(ctx, { workingDir: session.workingDir });
     },
     onAuditLog: async (ctx, ev) => {
       await identityTeam.appendAuditLog(ctx, {
@@ -969,6 +999,115 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
+    // Stage A4: Knowledge-Memory, Skills & External MCP Gateway endpoints for Pi (/api/km/*), host-authenticated via sessionToken
+    if (req.method === 'POST' && url.pathname.startsWith('/api/km/')) {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const ctx = db.createRequestContext(`trc_km_${Date.now()}`);
+          const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
+          const workingDir = session?.workingDir;
+
+          let result: unknown;
+          switch (url.pathname) {
+            case '/api/km/memory/read':
+              result = await knowledgeMemory.memoryRead(ctx, {
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                ...(typeof body.name === 'string' ? { name: body.name } : {}),
+                ...(typeof body.filename === 'string' ? { filename: body.filename } : {}),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/search':
+              result = await knowledgeMemory.memorySearch(ctx, {
+                query: String(body.query ?? ''),
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/write':
+              result = await knowledgeMemory.memoryWrite(ctx, {
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                category: body.category as 'user' | 'feedback' | 'project' | 'reference',
+                name: String(body.name ?? ''),
+                title: String(body.title ?? ''),
+                description: String(body.description ?? ''),
+                body: String(body.body ?? ''),
+                ...(typeof body.mode === 'string' ? { mode: body.mode as 'create' | 'update' | 'upsert' } : {}),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/delete':
+              result = await knowledgeMemory.memoryDelete(ctx, {
+                ...(typeof body.scope === 'string' ? { scope: body.scope as 'user' | 'project' } : {}),
+                name: String(body.name ?? ''),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/memory/consolidate':
+              result = await knowledgeMemory.memoryConsolidate(ctx, {
+                scope: body.scope as 'user' | 'project',
+                sources: Array.isArray(body.sources) ? body.sources.map(String) : [],
+                target: body.target as {
+                  category: 'user' | 'feedback' | 'project' | 'reference';
+                  name: string;
+                  title: string;
+                  description: string;
+                  body: string;
+                },
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/skills/load':
+              result = await knowledgeMemory.loadSkill(ctx, {
+                slug: String(body.slug ?? ''),
+                ...(workingDir ? { workingDir } : {}),
+              });
+              break;
+            case '/api/km/mcp/list-tools':
+              result = await knowledgeMemory.mcpListTools(ctx, {
+                ...(typeof body.serverId === 'string' ? { serverId: body.serverId } : {}),
+                includeDrifted: false,
+              });
+              break;
+            case '/api/km/mcp/describe-tool':
+              result = await knowledgeMemory.mcpDescribeTool(ctx, {
+                serverId: String(body.serverId ?? ''),
+                toolName: String(body.toolName ?? ''),
+              });
+              break;
+            case '/api/km/mcp/call-tool':
+              result = await knowledgeMemory.mcpCallTool(ctx, {
+                serverId: String(body.serverId ?? ''),
+                toolName: String(body.toolName ?? ''),
+                ...(body.arguments && typeof body.arguments === 'object'
+                  ? { arguments: body.arguments as Record<string, unknown> }
+                  : {}),
+              });
+              break;
+            default:
+              throw new RakkoError('NOT_FOUND', `Unknown KM endpoint: ${url.pathname}`);
+          }
+
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+        }
+      })();
+      return;
+    }
+
     // Standalone hosted micro-app capability bridge (/api/app-bridge/v1/*) authenticated via app_capability_token (APP-08/09)
     if (
       sandboxHandle &&
@@ -1262,6 +1401,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     db,
     identityTeam,
     modelGateway,
+    knowledgeMemory,
     workspaceNode,
     sessionRuntime,
     appHosting,

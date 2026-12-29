@@ -21,12 +21,16 @@ export const CallContextSchema = z.object({
 });
 export type CallContext = z.infer<typeof CallContextSchema>;
 
+export const OrcaRoleSchema = z.enum(['lead', 'worker']);
+export type OrcaRole = z.infer<typeof OrcaRoleSchema>;
+
 export const RequestContextSchema = z.object({
   traceId: z.string().min(1),
   orgId: z.string().min(1),
   workspaceId: z.string().min(1),
   actorUserId: z.string().min(1),
   actorRole: ActorRoleSchema,
+  orcaRole: OrcaRoleSchema.optional(),
   idempotencyKey: z.string().min(1).optional(),
   channelOrigin: ChannelOriginSchema.optional(),
   callContext: CallContextSchema.optional(),
