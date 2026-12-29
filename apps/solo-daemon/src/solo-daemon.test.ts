@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -685,6 +686,97 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       expect(reportJson.ok).toBe(true);
       expect(reportJson.result.reportId).toMatch(/^rpt_/);
       expect(reportJson.result.reportFulfilled).toBe(true);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage B2 (WT-01..05 / KM-07): executes LoopForge SOP with Module 2 preview extraction and HMAC-verified /hooks/schedule/:id webhook trigger', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b2-daemon-'));
+    const workDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const daemon = await createSoloDaemon({ dataDir: path.join(tmpDir, 'data'), port: 0, sandboxPort: 0 });
+    const ctx = daemon.db.createRequestContext('tr_b2_e2e');
+    try {
+      const proj = await daemon.workspaceNode.registerProject(ctx, { rootPath: workDir, name: 'B2 Proj' });
+      await daemon.workflowOrchestrator.saveWorkflow(ctx, {
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'preview-sop', name: 'Preview SOP', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 600, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 20 },
+          inputs: {},
+          nodes: [
+            {
+              id: 'gen_preview',
+              type: 'deterministic',
+              label: 'Generate Preview',
+              config: {
+                kind: 'preview_extract',
+                title: 'SOP Landing Preview',
+                htmlContent: '<!doctype html><html><body><h1>LoopForge Preview OK</h1></body></html>',
+              },
+            },
+            { id: 'approve_gate', type: 'human_gate', label: 'Human Review', config: { mode: 'approve_reject' } },
+          ],
+          edges: [{ from: 'gen_preview', to: 'approve_gate' }],
+        },
+      });
+
+      // Trigger SOP via HMAC-signed webhook endpoint /hooks/schedule/:id
+      const secret = 'whsec_b2_daemon_secret';
+      const sched = await daemon.knowledgeMemory.scheduleUpsert(ctx, {
+        name: 'Webhook SOP Trigger',
+        triggerKind: 'webhook',
+        webhookSecret: secret,
+        actionKind: 'run_workflow',
+        actionConfig: { workflowSlug: 'preview-sop', projectId: proj.id, workingDir: workDir },
+      });
+
+      const body = JSON.stringify({ trigger: 'ci' });
+      const tsSec = Math.floor(Date.now() / 1000);
+      const sig = crypto.createHmac('sha256', secret).update(`${tsSec}.${body}`).digest('hex');
+
+      // Bad signature -> 403
+      const badRes = await fetch(`${daemon.baseUrl}/hooks/schedule/${sched.id}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-rakko-timestamp': String(tsSec),
+          'x-rakko-signature': 'deadbeef',
+        },
+        body,
+      });
+      expect(badRes.status).toBe(403);
+
+      // Valid signature -> starts workflow run, extracts preview into Module 2 sandbox, pauses at human_gate!
+      const okRes = await fetch(`${daemon.baseUrl}/hooks/schedule/${sched.id}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-rakko-timestamp': String(tsSec),
+          'x-rakko-signature': `sha256=${sig}`,
+        },
+        body,
+      });
+      expect(okRes.status).toBe(200);
+
+      const runs = await daemon.workflowOrchestrator.listRuns(ctx, { workflowSlug: 'preview-sop' });
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.status).toBe('waiting_human');
+      expect(runs[0]?.previewUrls[0]).toContain(`${daemon.sandboxOrigin}/app/`);
+      expect(runs[0]?.previewAssetUris[0]).toContain(`asset://${proj.id}/`);
+
+      // Approve human_gate -> completes cleanly
+      const done = await daemon.workflowOrchestrator.resolveHumanGate(ctx, {
+        runId: runs[0]!.id,
+        decision: 'approve',
+      });
+      expect(done.run.status).toBe('succeeded');
     } finally {
       await daemon.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
