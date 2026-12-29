@@ -1163,7 +1163,15 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         '.png': 'image/png',
         '.ico': 'image/x-icon',
       };
-      const headers: Record<string, string> = { 'content-type': mimeMap[ext] ?? 'application/octet-stream' };
+      const headers: Record<string, string> = {
+        'content-type': mimeMap[ext] ?? 'application/octet-stream',
+        'cache-control':
+          ext === '.html'
+            ? 'no-store'
+            : reqRel.startsWith('assets/')
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache',
+      };
       if (urlToken && timingSafeTokenMatch(urlToken, localAccessToken)) {
         headers['set-cookie'] = `rakko_solo_token=${encodeURIComponent(localAccessToken)}; HttpOnly; SameSite=Strict; Path=/`;
       }
