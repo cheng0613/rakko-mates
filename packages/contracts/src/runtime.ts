@@ -6,6 +6,26 @@ export type RuntimeKind = z.infer<typeof RuntimeKindSchema>;
 export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh']);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
+export const ProjectSourceKindSchema = z.enum(['local_dir', 'git_repo']);
+export type ProjectSourceKind = z.infer<typeof ProjectSourceKindSchema>;
+
+export const WorkspaceDriverKindSchema = z.enum(['local_worktree', 'docker_sandbox', 'cloud_runner', 'ssh']);
+export type WorkspaceDriverKind = z.infer<typeof WorkspaceDriverKindSchema>;
+
+export interface WorkspaceDriverCapability {
+  kind: WorkspaceDriverKind;
+  available: boolean;
+  label: string;
+  detail?: string;
+}
+
+export const TurnImageAttachmentSchema = z.object({
+  type: z.literal('image'),
+  data: z.string().min(1),
+  mimeType: z.string().min(1),
+});
+export type TurnImageAttachment = z.infer<typeof TurnImageAttachmentSchema>;
+
 export const ManagedRuntimeManifestSchema = z.object({
   runtime: z.literal('pi'),
   package: z.string().min(1),

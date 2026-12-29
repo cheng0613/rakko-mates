@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type MouseEvent } from 'react';
-import { microsToUsd, type PermissionMode, type ReasoningEffort, type RuntimeKind } from '@rakko/contracts';
+import {
+  microsToUsd,
+  type PermissionMode,
+  type ProjectSourceKind,
+  type ReasoningEffort,
+  type RuntimeKind,
+  type WorkspaceDriverCapability,
+  type WorkspaceDriverKind,
+} from '@rakko/contracts';
 import type { HostShellBridge, StreamEventMessage } from '@rakko/ui-host-sdk';
 import { MarkdownView } from './MarkdownView.js';
 import { TurnScrubber, type ScrubberTurnItem } from './TurnScrubber.js';
@@ -12,6 +20,7 @@ export interface SessionSummary {
   reasoningEffort?: ReasoningEffort;
   workingDir: string;
   worktreeId?: string;
+  workspaceDriver?: WorkspaceDriverKind;
   permissionMode: PermissionMode;
   status: string;
   updatedAtMs?: number;
@@ -86,6 +95,10 @@ export interface SessionWorkbenchProps {
   activeSession: SessionSummary | null;
   defaultWorkingDir?: string;
   defaultIsGit?: boolean;
+  defaultSourceKind?: ProjectSourceKind;
+  defaultDriver?: WorkspaceDriverKind;
+  defaultRepoUrl?: string;
+  driverCapabilities?: WorkspaceDriverCapability[];
   activeProjectName?: string;
   worktreeBranch?: string;
   availableHarnesses: HarnessOption[];
@@ -111,6 +124,7 @@ export interface SessionWorkbenchProps {
     reasoningEffort?: ReasoningEffort;
     workingDir: string;
     useWorktree: boolean;
+    workspaceDriver?: WorkspaceDriverKind;
     permissionMode: PermissionMode;
     attachments: PromptAttachment[];
   }) => Promise<void>;
@@ -181,6 +195,48 @@ const GROUP_DESCRIPTIONS: Record<string, { label: string; hint: string; effort: 
   expert: { label: 'expert · 深度推理', hint: '复杂架构设计与疑难排错', effort: '极高' },
   'vision-cua': { label: 'vision-cua · 多模态视觉', hint: '截图识别与界面分析', effort: '中' },
 };
+
+function extractForgePreviewCard(output: unknown): {
+  appId: string;
+  slug: string;
+  version: string;
+  releaseId?: string;
+  previewUrl?: string;
+  preflightOk?: boolean;
+} | null {
+  if (!output || typeof output !== 'object') return null;
+  const rec = output as Record<string, unknown>;
+  let candidate: Record<string, unknown> | null = null;
+  if (rec.details && typeof rec.details === 'object') {
+    candidate = rec.details as Record<string, unknown>;
+  } else if (typeof rec.appId === 'string' && typeof rec.slug === 'string') {
+    candidate = rec;
+  } else if (Array.isArray(rec.content)) {
+    for (const part of rec.content as Array<Record<string, unknown>>) {
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        try {
+          const parsed = JSON.parse(part.text) as Record<string, unknown>;
+          if (parsed && typeof parsed.appId === 'string' && typeof parsed.slug === 'string') {
+            candidate = parsed;
+            break;
+          }
+        } catch {
+          // Ignore non-JSON text
+        }
+      }
+    }
+  }
+  if (!candidate || typeof candidate.appId !== 'string' || typeof candidate.slug !== 'string') return null;
+  const preflight = candidate.preflight as { ok?: boolean } | undefined;
+  return {
+    appId: candidate.appId,
+    slug: candidate.slug,
+    version: typeof candidate.version === 'string' ? candidate.version : 'draft',
+    ...(typeof candidate.releaseId === 'string' ? { releaseId: candidate.releaseId } : {}),
+    ...(typeof candidate.previewUrl === 'string' && candidate.previewUrl ? { previewUrl: candidate.previewUrl } : {}),
+    ...(preflight && typeof preflight.ok === 'boolean' ? { preflightOk: preflight.ok } : {}),
+  };
+}
 
 function formatCompactJson(value: unknown, maxLen = 220): string {
   try {
@@ -373,6 +429,10 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     activeSession,
     defaultWorkingDir = '.',
     defaultIsGit = false,
+    defaultSourceKind = 'local_dir',
+    defaultDriver = 'local_worktree',
+    defaultRepoUrl,
+    driverCapabilities = [],
     activeProjectName,
     worktreeBranch,
     availableHarnesses,
@@ -413,6 +473,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(activeSession?.reasoningEffort ?? 'high');
   const [workingDir, setWorkingDir] = useState<string>(activeSession?.workingDir ?? defaultWorkingDir);
   const [useWorktree, setUseWorktree] = useState(false);
+  const [workspaceDriver, setWorkspaceDriver] = useState<WorkspaceDriverKind>(
+    activeSession?.workspaceDriver ?? defaultDriver,
+  );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
     activeSession?.permissionMode ?? 'workspace-write',
   );
@@ -442,8 +505,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   useEffect(() => {
     if (!activeSession) {
       setWorkingDir(defaultWorkingDir);
+      setWorkspaceDriver(defaultDriver);
     }
-  }, [defaultWorkingDir, activeSession]);
+  }, [defaultWorkingDir, defaultDriver, activeSession]);
 
   useEffect(() => {
     if (pendingExternalAttachments.length > 0) {
@@ -762,7 +826,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       modelGroup: effectiveModelGroup,
       reasoningEffort: effectiveEffort,
       workingDir: effectiveWorkingDir.trim() || '.',
-      useWorktree: !activeSession && useWorktree,
+      useWorktree: !activeSession && (useWorktree || defaultSourceKind === 'git_repo'),
+      workspaceDriver: activeSession?.workspaceDriver ?? workspaceDriver,
       permissionMode: effectivePermission,
       attachments: toSend,
     });
@@ -1064,6 +1129,10 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 }
 
                 const completedCount = turn.tools.filter((t) => t.status === 'ok').length;
+                const forgeCards = turn.tools
+                  .filter((t) => t.toolName === 'app_pack_draft' && t.status === 'ok')
+                  .map((t) => extractForgePreviewCard(t.output))
+                  .filter((c): c is NonNullable<ReturnType<typeof extractForgePreviewCard>> => c !== null);
 
                 return (
                   <article key={turn.id} className="rk-msg-assistant">
@@ -1119,6 +1188,46 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                           ))}
                         </div>
                       </details>
+                    )}
+
+                    {forgeCards.length > 0 && (
+                      <div className="rk-approval-card" data-kind="app-preview">
+                        {forgeCards.map((card) => (
+                          <div key={`${card.appId}-${card.version}`} className="rk-approval-row">
+                            <div className="rk-approval-head">
+                              <strong className="rk-card-title">
+                                微应用草稿已打包 · <span className="font-mono">{card.slug}</span>
+                              </strong>
+                              <span className="rk-pill-ok tabular-nums">v{card.version}</span>
+                            </div>
+                            <div className="rk-approval-meta">
+                              <span>{card.preflightOk === false ? '自检存在告警' : 'Pre-flight 清单自检通过'}</span>
+                              {card.releaseId && <span className="font-mono">{card.releaseId}</span>}
+                            </div>
+                            <div className="rk-capsules">
+                              {onOpenHostedApp && (
+                                <button
+                                  type="button"
+                                  className="rk-btn-solid"
+                                  onClick={() => onOpenHostedApp(card.appId)}
+                                >
+                                  在右侧栏预览 / 安装
+                                </button>
+                              )}
+                              {card.previewUrl && (
+                                <a
+                                  href={card.previewUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="rk-btn-outline"
+                                >
+                                  隔离沙箱新窗打开
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     )}
 
                     {turn.error && (
@@ -1689,8 +1798,18 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 <div className="rk-popover rk-ws-popover" role="dialog">
                   <div className="rk-approval-head">
                     <strong style={{ fontSize: 13 }}>当前会话工作区</strong>
-                    <span className={activeSession.worktreeId ? 'rk-pill-ok' : 'rk-pill'}>
-                      {activeSession.worktreeId ? 'Git Worktree 隔离' : '本地目录'}
+                    <span
+                      className={
+                        activeSession.workspaceDriver === 'docker_sandbox' || activeSession.worktreeId
+                          ? 'rk-pill-ok'
+                          : 'rk-pill'
+                      }
+                    >
+                      {activeSession.workspaceDriver === 'docker_sandbox'
+                        ? 'Docker 容器沙箱'
+                        : activeSession.worktreeId
+                          ? 'Git Worktree 隔离'
+                          : '本地目录'}
                     </span>
                   </div>
                   <div className="rk-ws-path-box font-mono">
@@ -1793,35 +1912,69 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
           ) : (
             <div className="rk-new-ws-bar">
               <div className="rk-status-group" style={{ flexWrap: 'wrap' }}>
+                <span className="rk-pill">
+                  {defaultSourceKind === 'git_repo' ? '云端 Git 仓库' : '本地目录'}
+                </span>
                 <input
                   className="rk-new-dir-input font-mono"
                   aria-label="工作目录"
-                  title="新建任务绑定的工作目录"
+                  title={defaultRepoUrl ? `云端仓库：${defaultRepoUrl}` : '新建任务绑定的工作目录'}
                   placeholder="工作目录"
-                  value={workingDir}
+                  value={defaultSourceKind === 'git_repo' && defaultRepoUrl ? defaultRepoUrl : workingDir}
+                  readOnly={defaultSourceKind === 'git_repo'}
                   onChange={(e) => setWorkingDir(e.target.value)}
                 />
-                {defaultIsGit && (
-                  <div className="rk-new-ws-seg" role="group" aria-label="工作区隔离模式">
+                {(defaultIsGit || defaultSourceKind === 'git_repo') && (
+                  <div className="rk-new-ws-seg" role="group" aria-label="执行驱动与隔离模式">
+                    {defaultSourceKind !== 'git_repo' && (
+                      <button
+                        type="button"
+                        className={`rk-new-ws-opt${workspaceDriver === 'local_worktree' && !useWorktree ? ' active' : ''}`}
+                        onClick={() => {
+                          setWorkspaceDriver('local_worktree');
+                          setUseWorktree(false);
+                        }}
+                      >
+                        当前目录
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className={`rk-new-ws-opt${!useWorktree ? ' active' : ''}`}
-                      onClick={() => setUseWorktree(false)}
+                      className={`rk-new-ws-opt${workspaceDriver === 'local_worktree' && (useWorktree || defaultSourceKind === 'git_repo') ? ' active' : ''}`}
+                      onClick={() => {
+                        setWorkspaceDriver('local_worktree');
+                        setUseWorktree(true);
+                      }}
                     >
-                      当前工作目录
+                      本地 Worktree
                     </button>
-                    <button
-                      type="button"
-                      className={`rk-new-ws-opt${useWorktree ? ' active' : ''}`}
-                      onClick={() => setUseWorktree(true)}
-                    >
-                      新建隔离 Worktree
-                    </button>
+                    {(() => {
+                      const dockerCap = driverCapabilities.find((c) => c.kind === 'docker_sandbox');
+                      const dockerReady = dockerCap ? dockerCap.available : false;
+                      return (
+                        <button
+                          type="button"
+                          className={`rk-new-ws-opt${workspaceDriver === 'docker_sandbox' ? ' active' : ''}`}
+                          disabled={!dockerReady}
+                          title={dockerCap?.detail ?? '需要本机 Docker Desktop / Engine'}
+                          onClick={() => {
+                            setWorkspaceDriver('docker_sandbox');
+                            setUseWorktree(true);
+                          }}
+                        >
+                          Docker 沙箱{!dockerReady ? ' (未就绪)' : ''}
+                        </button>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
               <span className="rk-new-ws-hint">
-                {useWorktree ? '创建后自动切出独立分支，不污染主目录' : '直接在该项目目录执行任务'}
+                {workspaceDriver === 'docker_sandbox'
+                  ? '隔离容器挂载独立 Worktree；沙箱内畅写，越出沙箱操作强制审批'
+                  : useWorktree || defaultSourceKind === 'git_repo'
+                    ? '自动切出独立 Worktree 分支，不污染主目录'
+                    : '直接在该项目目录执行任务'}
               </span>
             </div>
           )}

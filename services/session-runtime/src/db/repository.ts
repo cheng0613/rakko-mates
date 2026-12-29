@@ -7,6 +7,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
   type RuntimeKind,
+  type WorkspaceDriverKind,
 } from '@rakko/contracts';
 
 export type SessionStatus = 'idle' | 'running' | 'hibernated' | 'closed' | 'error';
@@ -23,6 +24,7 @@ export interface SessionRecord {
   modelGroup: string;
   reasoningEffort?: ReasoningEffort;
   nodeId: string;
+  workspaceDriver?: WorkspaceDriverKind;
   workingDir: string;
   worktreeId?: string;
   permissionMode: PermissionMode;
@@ -160,6 +162,13 @@ export class SessionRuntimeRepository {
         answered_at_ms INTEGER
       );
 
+      CREATE TABLE IF NOT EXISTS sr_session_allowed_tools (
+        session_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        granted_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (session_id, tool_name)
+      );
+
       CREATE TABLE IF NOT EXISTS sr_outbox_events (
         id TEXT PRIMARY KEY,
         topic TEXT NOT NULL,
@@ -180,6 +189,11 @@ export class SessionRuntimeRepository {
     } catch {
       // Column already exists
     }
+    try {
+      this.db.exec('ALTER TABLE sr_sessions ADD COLUMN workspace_driver TEXT');
+    } catch {
+      // Column already exists
+    }
   }
 
   insertSession(input: Omit<SessionRecord, 'id' | 'lastSeq' | 'createdAtMs' | 'updatedAtMs'>): SessionRecord {
@@ -195,8 +209,8 @@ export class SessionRuntimeRepository {
       .prepare(
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
-           model_group, reasoning_effort, node_id, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+           model_group, reasoning_effort, node_id, workspace_driver, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -210,6 +224,7 @@ export class SessionRuntimeRepository {
         rec.modelGroup,
         rec.reasoningEffort ?? null,
         rec.nodeId,
+        rec.workspaceDriver ?? null,
         rec.workingDir,
         rec.worktreeId ?? null,
         rec.permissionMode,
@@ -252,6 +267,7 @@ export class SessionRuntimeRepository {
         | 'nativeSessionId'
         | 'modelGroup'
         | 'reasoningEffort'
+        | 'workspaceDriver'
         | 'workingDir'
         | 'worktreeId'
         | 'permissionMode'
@@ -263,7 +279,7 @@ export class SessionRuntimeRepository {
     this.db
       .prepare(
         `UPDATE sr_sessions
-         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, working_dir = ?, worktree_id = ?, permission_mode = ?, updated_at_ms = ?
+         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, workspace_driver = ?, working_dir = ?, worktree_id = ?, permission_mode = ?, updated_at_ms = ?
          WHERE id = ?`,
       )
       .run(
@@ -273,6 +289,7 @@ export class SessionRuntimeRepository {
         patch.nativeSessionId !== undefined ? patch.nativeSessionId || null : (cur.nativeSessionId ?? null),
         patch.modelGroup ?? cur.modelGroup,
         patch.reasoningEffort !== undefined ? patch.reasoningEffort || null : (cur.reasoningEffort ?? null),
+        patch.workspaceDriver !== undefined ? patch.workspaceDriver || null : (cur.workspaceDriver ?? null),
         patch.workingDir ?? cur.workingDir,
         patch.worktreeId !== undefined ? patch.worktreeId || null : (cur.worktreeId ?? null),
         patch.permissionMode ?? cur.permissionMode,
@@ -288,6 +305,7 @@ export class SessionRuntimeRepository {
       this.db.prepare('DELETE FROM sr_session_events WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM sr_session_handovers WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM sr_approvals WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_session_allowed_tools WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM sr_async_questions WHERE session_id = ?').run(sessionId);
       const res = this.db.prepare('DELETE FROM sr_sessions WHERE id = ?').run(sessionId);
       this.db.exec('COMMIT');
@@ -418,6 +436,38 @@ export class SessionRuntimeRepository {
     return rows.map((r) => this.mapApproval(r));
   }
 
+  expireOrphanPendingApprovals(aliveSessionIds: ReadonlySet<string>): number {
+    const pending = this.listPendingApprovals();
+    const now = Date.now();
+    let count = 0;
+    const stmt = this.db.prepare(
+      'UPDATE sr_approvals SET status = ?, decision_reason = ?, resolved_at_ms = ? WHERE id = ?',
+    );
+    for (const apr of pending) {
+      if (aliveSessionIds.has(apr.sessionId)) continue;
+      stmt.run('denied', 'host_restart_orphan', now, apr.id);
+      count += 1;
+    }
+    return count;
+  }
+
+  addSessionAllowedTool(sessionId: string, toolName: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO sr_session_allowed_tools(session_id, tool_name, granted_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(session_id, tool_name) DO UPDATE SET granted_at_ms = excluded.granted_at_ms`,
+      )
+      .run(sessionId, toolName.toLowerCase(), Date.now());
+  }
+
+  listSessionAllowedTools(sessionId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT tool_name FROM sr_session_allowed_tools WHERE session_id = ?')
+      .all(sessionId) as Array<{ tool_name: string }>;
+    return rows.map((r) => String(r.tool_name));
+  }
+
   insertAsyncQuestion(sessionId: string, prompt: string, options: string[] = []): AsyncQuestionRecord {
     const rec: AsyncQuestionRecord = {
       id: createPrefixedId(ID_PREFIXES.asyncQuestion),
@@ -470,6 +520,7 @@ export class SessionRuntimeRepository {
       modelGroup: String(row.model_group),
       ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort as ReasoningEffort } : {}),
       nodeId: String(row.node_id),
+      ...(row.workspace_driver ? { workspaceDriver: row.workspace_driver as WorkspaceDriverKind } : {}),
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
       permissionMode: row.permission_mode as PermissionMode,

@@ -51,6 +51,7 @@ import {
 import {
   FakeHarnessAdapter,
   PiAdapter,
+  PiRuntimeVersionManager,
   SessionRuntimeRepository,
   createAcpAdapter,
   createClaudeCodeAdapter,
@@ -349,23 +350,26 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     }
   };
 
-  // Register managed Pi + multi-harness adapters (Claude Code / Codex / ACP).
-  const bundledPiCli = path.join(
-    process.cwd(),
-    '.runtime-cache',
-    'pi',
-    '1.10.0',
-    'node_modules',
-    '@earendil-works',
-    'pi-coding-agent',
-    'dist',
-    'bundle',
-    'cli.js',
-  );
-  const piAdapter: AgentAdapter = fs.existsSync(bundledPiCli)
+  // Register managed Pi via PiRuntimeVersionManager (resolved from module root, never cwd-dependent) + multi-harness adapters.
+  const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+  const piUserRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'runtimes', 'pi')
+    : path.join(os.tmpdir(), `rakko-pi-runtime-${process.pid}`);
+  const piRuntimeManager = new PiRuntimeVersionManager({
+    bundledManifestPath: path.join(repoRoot, 'tools', 'runtimes', 'pi', 'manifest.json'),
+    bundledVersionsRoot: path.join(repoRoot, '.runtime-cache', 'pi'),
+    userRuntimeRoot: piUserRoot,
+  });
+  let resolvedPi: ReturnType<PiRuntimeVersionManager['resolve']> | null = null;
+  try {
+    resolvedPi = piRuntimeManager.resolve();
+  } catch {
+    resolvedPi = null;
+  }
+  const piAdapter: AgentAdapter = resolvedPi
     ? new PiAdapter({
-        resolveCliPath: () => bundledPiCli,
-        ...(opts.dataDir ? { agentHomesRoot: path.join(opts.dataDir, 'runtimes', 'pi', 'agent-homes') } : {}),
+        resolveCliPath: () => piRuntimeManager.resolve().cliPath,
+        agentHomesRoot: path.join(piUserRoot, 'agent-homes'),
       })
     : new FakeHarnessAdapter({ kind: 'pi' });
 
@@ -381,7 +385,9 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const sessionRuntime = createSessionRuntimeService({
     repository: sessionRuntimeRepo,
     adapters: sessionAdapters,
-    managedPiInstalled: fs.existsSync(bundledPiCli),
+    runtimeManager: piRuntimeManager,
+    managedPiInstalled: Boolean(resolvedPi),
+    ...(resolvedPi ? { managedPiVersion: resolvedPi.version } : {}),
     resolveRuntimeBindings: async (ctx, session) => {
       const { sessionToken } = await modelGateway.issueSessionToken(ctx, {
         sessionId: session.id,
@@ -392,6 +398,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         proxyAuth: { baseUrl: `${activeBaseUrl}/proxy/v1`, sessionToken },
         policyEndpointUrl: `${activeBaseUrl}/policy/check`,
         forgeEndpointUrl: `${activeBaseUrl}/api/forge`,
+        questionEndpointUrl: `${activeBaseUrl}/api/runtime/question`,
       };
     },
     onAuditLog: async (ctx, ev) => {
@@ -768,6 +775,46 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const rk = toRakkoError(err);
           res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ allow: false, reason: rk.message }));
+        }
+      })();
+      return;
+    }
+
+    // Non-blocking async user decision endpoint for rakko-pi-bridge (RT-02 / A2-02)
+    if (req.method === 'POST' && url.pathname === '/api/runtime/question') {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          // Host authority: sessionId ALWAYS comes from the validated sessionToken, never body
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+            prompt?: string;
+            options?: string[];
+          };
+          const promptText = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+          if (!promptText) {
+            throw new RakkoError('INVALID_PARAMS', 'Question prompt is required');
+          }
+          const options = Array.isArray(body.options)
+            ? body.options.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8)
+            : [];
+          const ctx = db.createRequestContext(`trc_qst_${Date.now()}`);
+          const question = await sessionRuntime.askAsyncQuestion(ctx, {
+            sessionId: tokenRec.sessionId,
+            prompt: promptText,
+            options,
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: question }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message } }));
         }
       })();
       return;

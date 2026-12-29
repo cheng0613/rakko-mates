@@ -30,15 +30,16 @@ function extractCandidatePaths(input: unknown): string[] {
   return out;
 }
 
-/** 3-tier tool permission & sensitive-path policy evaluator (RT-06). */
+/** 3-tier tool permission, sandbox boundary & sensitive-path policy evaluator (RT-06). */
 export function evaluateToolPermission(opts: {
   permissionMode: PermissionMode;
   workingDir: string;
   toolName: string;
   input: unknown;
   sessionAllowedTools?: ReadonlySet<string>;
+  isIsolatedSandbox?: boolean;
 }): PermissionVerdict {
-  const { permissionMode, workingDir, toolName, input, sessionAllowedTools } = opts;
+  const { permissionMode, workingDir, toolName, input, sessionAllowedTools, isIsolatedSandbox } = opts;
   const paths = extractCandidatePaths(input);
   const cmdText =
     input && typeof input === 'object' && typeof (input as { command?: unknown }).command === 'string'
@@ -92,11 +93,13 @@ export function evaluateToolPermission(opts: {
   if (cmdText && (EXTERNAL_WRITE_CMD_RE.test(cmdText) || SHELL_ABS_WRITE_RE.test(cmdText))) {
     return {
       decision: 'require_approval',
-      reason: `External or destructive command "${cmdText.slice(0, 80)}" requires approval`,
+      reason: isIsolatedSandbox
+        ? `External/cross-sandbox command "${cmdText.slice(0, 80)}" crosses sandbox boundary and requires approval`
+        : `External or destructive command "${cmdText.slice(0, 80)}" requires approval`,
       riskLevel: 'high',
     };
   }
-  return { decision: 'allow', audit: false };
+  return { decision: 'allow', audit: Boolean(isIsolatedSandbox && cmdText) };
 }
 
 /** Deterministic tool call loop breaker: trips on 4 consecutive identical structured errors (RT-07). */

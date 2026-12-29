@@ -325,7 +325,7 @@ export async function executeAppBridgeMethod(
       ...(payload.visitorRef ? { shareVisitorRef: payload.visitorRef } : {}),
     } as Parameters<AppHostingService['filesOp']>[1]);
   }
-  if (method === 'ai/complete') {
+  if (method === 'ai/complete' || method === 'ai/stream') {
     const tier = ((body.tier as AiModelTier | undefined) ?? 'fast') as AiModelTier;
     deps.appHosting.assertAiTierAllowed(payload, tier);
 
@@ -379,11 +379,13 @@ export async function executeAppBridgeMethod(
           choices?: Array<{ message?: { content?: string } }>;
           model?: string;
         };
+        const byokText = data.choices?.[0]?.message?.content ?? '';
         return {
-          text: data.choices?.[0]?.message?.content ?? '',
+          text: byokText,
           model: data.model ?? route.modelId,
           costMicros: 0,
           usedVisitorByok: true,
+          ...(method === 'ai/stream' ? { chunks: [{ kind: 'text_delta', text: byokText }] } : {}),
         };
       }
     }
@@ -395,6 +397,38 @@ export async function executeAppBridgeMethod(
       .trim();
     const canonicalMessages = messages
       .filter((m): m is { role: 'user' | 'assistant'; content: string } => m.role === 'user' || m.role === 'assistant');
+
+    if (method === 'ai/stream') {
+      const collected: Array<{ kind: 'text_delta' | 'thinking_delta'; text: string }> = [];
+      const streamed = await deps.modelGateway.stream(
+        ctx,
+        {
+          modelGroup: group,
+          request: {
+            model: group,
+            ...(systemPrompt ? { system: systemPrompt } : {}),
+            messages: canonicalMessages,
+            ...(body.maxTokens ? { maxTokens: Number(body.maxTokens) } : {}),
+            stream: true,
+          },
+        },
+        (chunk) => {
+          if (chunk.kind === 'text_delta' || chunk.kind === 'thinking_delta') {
+            collected.push({ kind: chunk.kind, text: chunk.text });
+          }
+        },
+      );
+      if (payload.shareLinkId && streamed.costMicros > 0) {
+        deps.appHosting.chargeShareAiSpend(payload.shareLinkId, streamed.costMicros);
+      }
+      return {
+        text: streamed.text,
+        model: streamed.model,
+        costMicros: streamed.costMicros,
+        usedVisitorByok: false,
+        chunks: collected,
+      };
+    }
 
     const completed = await deps.modelGateway.complete(ctx, {
       modelGroup: group,
@@ -489,13 +523,106 @@ export function handleAppBridgeHttp(
         actorUserId: payload.userId ?? `visitor:${payload.visitorRef ?? 'anon'}`,
         actorRole: payload.userId ? 'builder' : 'viewer',
       };
+
+      // Live SSE streaming endpoint for standalone hosted apps (APP-06 / A2-04)
+      if (method === 'ai/stream') {
+        const tier = ((body.tier as AiModelTier | undefined) ?? 'fast') as AiModelTier;
+        deps.appHosting.assertAiTierAllowed(payload, tier);
+        const group = mapAiTierToModelGroup(tier);
+        const messages = (Array.isArray(body.messages) ? body.messages : []) as Array<{
+          role: 'system' | 'user' | 'assistant';
+          content: string;
+        }>;
+        let usingByok = false;
+        if (payload.shareLinkId) {
+          const link = deps.appHosting.repository.getShareLinkById(payload.shareLinkId);
+          if (!link || link.revokedAtMs != null) throw new RakkoError('UNAUTHORIZED', 'Share link revoked');
+          deps.appHosting.checkShareRateLimit(link.id, payload.visitorRef ?? 'anon', link.rateLimitRpm);
+          usingByok = Boolean(visitorByok && link.allowVisitorByok);
+          if (!usingByok && link.quotaMicros > 0 && link.spentMicros >= link.quotaMicros) {
+            throw new RakkoError('SHARE_QUOTA_EXCEEDED', 'Share link AI quota exceeded');
+          }
+        }
+
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+          ...corsHeaders,
+        });
+
+        if (usingByok && visitorByok) {
+          const byokRes = (await executeAppBridgeMethod(
+            deps,
+            ctx,
+            payload,
+            'ai/complete',
+            body,
+            visitorByok,
+          )) as { text: string; model?: string; costMicros?: number; usedVisitorByok?: boolean };
+          if (byokRes.text) {
+            res.write(`data: ${JSON.stringify({ kind: 'text_delta', text: byokRes.text })}\n\n`);
+          }
+          res.write(`data: ${JSON.stringify({ kind: 'done', ...byokRes })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+
+        const systemPrompt = messages
+          .filter((m) => m.role === 'system')
+          .map((m) => m.content)
+          .join('\n')
+          .trim();
+        const canonicalMessages = messages.filter(
+          (m): m is { role: 'user' | 'assistant'; content: string } => m.role === 'user' || m.role === 'assistant',
+        );
+        const streamed = await deps.modelGateway.stream(
+          ctx,
+          {
+            modelGroup: group,
+            request: {
+              model: group,
+              ...(systemPrompt ? { system: systemPrompt } : {}),
+              messages: canonicalMessages,
+              ...(body.maxTokens ? { maxTokens: Number(body.maxTokens) } : {}),
+              stream: true,
+            },
+          },
+          (chunk) => {
+            if (chunk.kind === 'text_delta' || chunk.kind === 'thinking_delta') {
+              res.write(`data: ${JSON.stringify({ kind: chunk.kind, text: chunk.text })}\n\n`);
+            }
+          },
+        );
+        if (payload.shareLinkId && streamed.costMicros > 0) {
+          deps.appHosting.chargeShareAiSpend(payload.shareLinkId, streamed.costMicros);
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            kind: 'done',
+            text: streamed.text,
+            model: streamed.model,
+            costMicros: streamed.costMicros,
+            usedVisitorByok: false,
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
       const result = await executeAppBridgeMethod(deps, ctx, payload, method, body, visitorByok);
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders });
       res.end(JSON.stringify({ ok: true, result }));
     } catch (err) {
       const rk = toRakkoError(err);
-      res.writeHead(rk.httpStatus, { 'content-type': 'application/json', ...corsHeaders });
-      res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+      if (!res.headersSent) {
+        res.writeHead(rk.httpStatus, { 'content-type': 'application/json', ...corsHeaders });
+        res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+      } else {
+        res.end();
+      }
     }
   })();
 

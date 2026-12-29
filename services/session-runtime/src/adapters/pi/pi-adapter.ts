@@ -23,7 +23,8 @@ const STRIP_API_KEY_ENVS = [
 
 /** Generates the rakko-pi-bridge extension loaded by `pi --mode rpc` (RT-02 / RT-03 / RT-06). */
 export function buildPiBridgeExtensionSource(modelId: string): string {
-  return `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+  return `import fs from "node:fs";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
   const proxyUrl = process.env.RAKKO_PROXY_URL;
@@ -31,6 +32,8 @@ export default function (pi: ExtensionAPI) {
   const reasoningEffort = process.env.RAKKO_REASONING_EFFORT ?? "";
   const policyUrl = process.env.RAKKO_POLICY_URL;
   const forgeUrl = process.env.RAKKO_FORGE_URL;
+  const questionUrl = process.env.RAKKO_QUESTION_URL;
+  const appendixPath = process.env.RAKKO_SYSTEM_APPENDIX_PATH;
 
   if (proxyUrl) {
     pi.registerProvider("rakko-proxy", {
@@ -45,14 +48,30 @@ export default function (pi: ExtensionAPI) {
         {
           id: ${JSON.stringify(modelId)},
           name: ${JSON.stringify(modelId)},
-          reasoning: false,
-          input: ["text"],
+          reasoning: true,
+          input: ["text", "image"],
           cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
           contextWindow: 128000,
-          maxTokens: 4096,
+          maxTokens: 16384,
         },
       ],
     });
+  }
+
+  if (appendixPath) {
+    let appendixText = "";
+    try {
+      appendixText = fs.readFileSync(appendixPath, "utf8").trim();
+    } catch {
+      appendixText = "";
+    }
+    if (appendixText) {
+      pi.on("before_agent_start", (event) => {
+        if (!event.systemPrompt.includes(appendixText)) {
+          return { systemPrompt: event.systemPrompt + "\\n\\n" + appendixText };
+        }
+      });
+    }
   }
 
   if (policyUrl) {
@@ -139,6 +158,54 @@ export default function (pi: ExtensionAPI) {
       },
     });
   }
+
+  // Non-blocking async user decision prompt tool (RT-02 / A2-02)
+  if (questionUrl && typeof (pi as any).registerTool === "function") {
+    (pi as any).registerTool({
+      name: "ask_user_question_async",
+      label: "Ask User Question (Async)",
+      description: "Post a structured decision question to the user without blocking the host event loop. Use when clarification or a choice is needed.",
+      promptSnippet: "ask_user_question_async(prompt, options?): send an async decision card to the user UI.",
+      parameters: {
+        type: "object",
+        properties: {
+          prompt: { type: "string", description: "Clear question for the user" },
+          options: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional quick-select choices",
+          },
+        },
+        required: ["prompt"],
+      },
+      async execute(_id: string, params: { prompt: string; options?: string[] }) {
+        const resp = await fetch(questionUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-rakko-session-token": sessionToken,
+          },
+          body: JSON.stringify({ prompt: params.prompt, options: Array.isArray(params.options) ? params.options : [] }),
+        });
+        const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { message?: string } };
+        if (!resp.ok || !json.ok) {
+          throw new Error((json.error && json.error.message) || ("Question endpoint HTTP " + resp.status));
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ...((json.result as Record<string, unknown>) ?? {}),
+                note: "Question sent to the user UI asynchronously. Pause dependent work until the user responds.",
+              }),
+            },
+          ],
+          details: json.result,
+        };
+      },
+    });
+  }
 }
 `;
 }
@@ -212,6 +279,14 @@ export class PiAdapter implements AgentAdapter {
     }
     if (input.forgeEndpointUrl) {
       childEnv.RAKKO_FORGE_URL = input.forgeEndpointUrl;
+    }
+    if (input.questionEndpointUrl) {
+      childEnv.RAKKO_QUESTION_URL = input.questionEndpointUrl;
+    }
+    if (input.systemAppendix?.trim()) {
+      const appendixPath = path.join(agentDir, 'system-appendix.txt');
+      fs.writeFileSync(appendixPath, input.systemAppendix.trim(), 'utf8');
+      childEnv.RAKKO_SYSTEM_APPENDIX_PATH = appendixPath;
     }
     if (input.reasoningEffort) {
       childEnv.RAKKO_REASONING_EFFORT = input.reasoningEffort;
@@ -409,7 +484,12 @@ export class PiAdapter implements AgentAdapter {
 
           child.once('exit', onExit);
           listeners.add(onRec);
-          sendCmd({ id: promptId, type: 'prompt', message: prompt });
+          sendCmd({
+            id: promptId,
+            type: 'prompt',
+            message: prompt,
+            ...(opts?.images?.length ? { images: opts.images } : {}),
+          });
         });
       },
 

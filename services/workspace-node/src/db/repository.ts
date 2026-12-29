@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ID_PREFIXES, createPrefixedId } from '@rakko/contracts';
+import {
+  ID_PREFIXES,
+  createPrefixedId,
+  type ProjectSourceKind,
+  type WorkspaceDriverKind,
+} from '@rakko/contracts';
 
 export interface WorktreeRecord {
   id: string;
@@ -9,6 +14,8 @@ export interface WorktreeRecord {
   orgId: string;
   workspaceId: string;
   nodeId: string;
+  driver: WorkspaceDriverKind;
+  containerId?: string;
   repoRoot: string;
   branch: string;
   baseCommitSha: string;
@@ -21,7 +28,12 @@ export interface ProjectRecord {
   id: string;
   workspaceId: string;
   name: string;
+  sourceKind: ProjectSourceKind;
+  nodeId: string;
   rootPath: string;
+  repoUrl?: string;
+  gitProviderId?: string;
+  defaultDriver: WorkspaceDriverKind;
   isGit: boolean;
   defaultBranch?: string;
   createdAtMs: number;
@@ -54,6 +66,8 @@ export class WorkspaceNodeRepository {
         org_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
         node_id TEXT NOT NULL,
+        driver TEXT NOT NULL DEFAULT 'local_worktree',
+        container_id TEXT,
         repo_root TEXT NOT NULL,
         branch TEXT NOT NULL,
         base_commit_sha TEXT NOT NULL,
@@ -67,7 +81,12 @@ export class WorkspaceNodeRepository {
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,
         name TEXT NOT NULL,
+        source_kind TEXT NOT NULL DEFAULT 'local_dir',
+        node_id TEXT NOT NULL DEFAULT 'local',
         root_path TEXT NOT NULL,
+        repo_url TEXT,
+        git_provider_id TEXT,
+        default_driver TEXT NOT NULL DEFAULT 'local_worktree',
         is_git INTEGER NOT NULL DEFAULT 0,
         default_branch TEXT,
         created_at_ms INTEGER NOT NULL,
@@ -85,6 +104,21 @@ export class WorkspaceNodeRepository {
         last_error TEXT
       );
     `);
+
+    const safeAlter = (sql: string) => {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Column already exists
+      }
+    };
+    safeAlter("ALTER TABLE wn_worktrees ADD COLUMN driver TEXT NOT NULL DEFAULT 'local_worktree'");
+    safeAlter('ALTER TABLE wn_worktrees ADD COLUMN container_id TEXT');
+    safeAlter("ALTER TABLE wn_projects ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'local_dir'");
+    safeAlter("ALTER TABLE wn_projects ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'");
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN repo_url TEXT');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN git_provider_id TEXT');
+    safeAlter("ALTER TABLE wn_projects ADD COLUMN default_driver TEXT NOT NULL DEFAULT 'local_worktree'");
   }
 
   findWorktreeByReqId(reqId: string): WorktreeRecord | undefined {
@@ -108,17 +142,20 @@ export class WorkspaceNodeRepository {
     return rows.map((r) => this.mapRow(r));
   }
 
-  insertWorktree(input: Omit<WorktreeRecord, 'id' | 'createdAtMs'>): WorktreeRecord {
+  insertWorktree(
+    input: Omit<WorktreeRecord, 'id' | 'createdAtMs' | 'driver'> & { driver?: WorkspaceDriverKind },
+  ): WorktreeRecord {
     const record: WorktreeRecord = {
       ...input,
+      driver: input.driver ?? 'local_worktree',
       id: createPrefixedId(ID_PREFIXES.worktree),
       createdAtMs: Date.now(),
     };
     this.db
       .prepare(
         `INSERT INTO wn_worktrees(
-           id, req_id, org_id, workspace_id, node_id, repo_root, branch, base_commit_sha, path, status, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, req_id, org_id, workspace_id, node_id, driver, container_id, repo_root, branch, base_commit_sha, path, status, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -126,6 +163,8 @@ export class WorkspaceNodeRepository {
         record.orgId,
         record.workspaceId,
         record.nodeId,
+        record.driver,
+        record.containerId ?? null,
         record.repoRoot,
         record.branch,
         record.baseCommitSha,
@@ -140,37 +179,66 @@ export class WorkspaceNodeRepository {
     this.db.prepare('UPDATE wn_worktrees SET status = ? WHERE id = ?').run(status, id);
   }
 
-  upsertProject(input: Omit<ProjectRecord, 'id' | 'createdAtMs' | 'updatedAtMs'>): ProjectRecord {
+  upsertProject(
+    input: Omit<ProjectRecord, 'id' | 'createdAtMs' | 'updatedAtMs' | 'sourceKind' | 'nodeId' | 'defaultDriver'> & {
+      sourceKind?: ProjectSourceKind;
+      nodeId?: string;
+      defaultDriver?: WorkspaceDriverKind;
+    },
+  ): ProjectRecord {
     const now = Date.now();
-    const id = createPrefixedId(ID_PREFIXES.workspace);
+    const id = createPrefixedId(ID_PREFIXES.project);
+    const sourceKind: ProjectSourceKind = input.sourceKind ?? 'local_dir';
+    const nodeId = input.nodeId ?? 'local';
+    const defaultDriver: WorkspaceDriverKind = input.defaultDriver ?? 'local_worktree';
     this.db
       .prepare(
-        `INSERT INTO wn_projects(id, workspace_id, name, root_path, is_git, default_branch, created_at_ms, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO wn_projects(
+           id, workspace_id, name, source_kind, node_id, root_path, repo_url, git_provider_id,
+           default_driver, is_git, default_branch, created_at_ms, updated_at_ms
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id, root_path) DO UPDATE SET
            name = excluded.name,
+           source_kind = excluded.source_kind,
+           node_id = excluded.node_id,
+           repo_url = excluded.repo_url,
+           git_provider_id = excluded.git_provider_id,
+           default_driver = excluded.default_driver,
            is_git = excluded.is_git,
            default_branch = excluded.default_branch,
            updated_at_ms = excluded.updated_at_ms`,
       )
-      .run(id, input.workspaceId, input.name, input.rootPath, input.isGit ? 1 : 0, input.defaultBranch ?? null, now, now);
+      .run(
+        id,
+        input.workspaceId,
+        input.name,
+        sourceKind,
+        nodeId,
+        input.rootPath,
+        input.repoUrl ?? null,
+        input.gitProviderId ?? null,
+        defaultDriver,
+        input.isGit ? 1 : 0,
+        input.defaultBranch ?? null,
+        now,
+        now,
+      );
     return this.listProjects(input.workspaceId).find((p) => p.rootPath === input.rootPath)!;
+  }
+
+  getProject(workspaceId: string, projectId: string): ProjectRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM wn_projects WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, projectId) as Record<string, unknown> | undefined;
+    return row ? this.mapProject(row) : undefined;
   }
 
   listProjects(workspaceId: string): ProjectRecord[] {
     const rows = this.db
       .prepare('SELECT * FROM wn_projects WHERE workspace_id = ? ORDER BY updated_at_ms DESC')
       .all(workspaceId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      workspaceId: String(r.workspace_id),
-      name: String(r.name),
-      rootPath: String(r.root_path),
-      isGit: Number(r.is_git) === 1,
-      ...(r.default_branch ? { defaultBranch: String(r.default_branch) } : {}),
-      createdAtMs: Number(r.created_at_ms),
-      updatedAtMs: Number(r.updated_at_ms),
-    }));
+    return rows.map((r) => this.mapProject(r));
   }
 
   removeProject(workspaceId: string, projectId: string): boolean {
@@ -180,6 +248,24 @@ export class WorkspaceNodeRepository {
     return Number(res.changes) > 0;
   }
 
+  private mapProject(r: Record<string, unknown>): ProjectRecord {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      name: String(r.name),
+      sourceKind: (r.source_kind as ProjectSourceKind | undefined) ?? 'local_dir',
+      nodeId: String(r.node_id ?? 'local'),
+      rootPath: String(r.root_path),
+      ...(r.repo_url ? { repoUrl: String(r.repo_url) } : {}),
+      ...(r.git_provider_id ? { gitProviderId: String(r.git_provider_id) } : {}),
+      defaultDriver: (r.default_driver as WorkspaceDriverKind | undefined) ?? 'local_worktree',
+      isGit: Number(r.is_git) === 1,
+      ...(r.default_branch ? { defaultBranch: String(r.default_branch) } : {}),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    };
+  }
+
   private mapRow(row: Record<string, unknown>): WorktreeRecord {
     return {
       id: String(row.id),
@@ -187,6 +273,8 @@ export class WorkspaceNodeRepository {
       orgId: String(row.org_id),
       workspaceId: String(row.workspace_id),
       nodeId: String(row.node_id),
+      driver: (row.driver as WorkspaceDriverKind | undefined) ?? 'local_worktree',
+      ...(row.container_id ? { containerId: String(row.container_id) } : {}),
       repoRoot: String(row.repo_root),
       branch: String(row.branch),
       baseCommitSha: String(row.base_commit_sha),

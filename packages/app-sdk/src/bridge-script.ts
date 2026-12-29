@@ -34,7 +34,61 @@ export const RAKKO_BRIDGE_JS = `(function () {
   var reqSeq = 0;
   var themeListeners = new Set();
   var runtimeInfo = null;
+  var inMemoryByokKey = '';
   var helloResolve = null;
+
+  function openByokDialog(reasonText) {
+    if (!isStandalone || !shareCtx || !shareCtx.allowVisitorByok) {
+      return Promise.resolve(null);
+    }
+    return new Promise(function (resolve) {
+      var overlay = document.createElement('div');
+      overlay.setAttribute('role', 'dialog');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;';
+      var box = document.createElement('div');
+      box.style.cssText = 'width:min(380px,92vw);padding:18px;border-radius:12px;background:#fff;color:#1f1e1c;border:1px solid #e5e3dc;box-shadow:0 12px 32px rgba(0,0,0,0.18);';
+      var title = document.createElement('div');
+      title.textContent = '访客临时 API Key（BYOK · 仅内存透传不落库）';
+      title.style.cssText = 'font-weight:600;font-size:14px;margin-bottom:6px;';
+      var desc = document.createElement('div');
+      desc.textContent = reasonText || '当前分享链接支持使用你自己的临时 API Key 继续调用 AI；页面关闭后自动清除，绝不写入本地存储或服务器数据库。';
+      desc.style.cssText = 'font-size:12px;color:#5c5a56;margin-bottom:12px;line-height:1.5;';
+      var input = document.createElement('input');
+      input.type = 'password';
+      input.placeholder = '输入临时 API Key (sk-...)';
+      input.value = inMemoryByokKey;
+      input.style.cssText = 'width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid #d6d3c9;margin-bottom:12px;font-size:13px;';
+      var actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;';
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = '取消';
+      cancelBtn.style.cssText = 'padding:6px 12px;border-radius:8px;border:1px solid #d6d3c9;background:#fff;cursor:pointer;font-size:12px;';
+      var okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.textContent = '仅本次生效';
+      okBtn.style.cssText = 'padding:6px 14px;border-radius:8px;border:none;background:#1f1e1c;color:#fff;cursor:pointer;font-size:12px;';
+      function finish(val) {
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        resolve(val);
+      }
+      cancelBtn.onclick = function () { finish(null); };
+      okBtn.onclick = function () {
+        inMemoryByokKey = (input.value || '').trim();
+        finish(inMemoryByokKey || null);
+      };
+      input.onkeydown = function (e) { if (e.key === 'Enter') okBtn.click(); };
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      box.appendChild(title);
+      box.appendChild(desc);
+      box.appendChild(input);
+      box.appendChild(actions);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+      input.focus();
+    });
+  }
   var helloPromise = new Promise(function (resolve) {
     helloResolve = resolve;
   });
@@ -214,10 +268,97 @@ export const RAKKO_BRIDGE_JS = `(function () {
     ai: {
       complete: function (opts) {
         var o = opts || {};
-        var headers = o.visitorByokKey ? { 'x-rakko-visitor-byok': String(o.visitorByokKey) } : undefined;
+        var effectiveKey = o.visitorByokKey || inMemoryByokKey;
+        var headers = effectiveKey ? { 'x-rakko-visitor-byok': String(effectiveKey) } : undefined;
         var body = { tier: o.tier || 'fast', messages: o.messages || [], maxTokens: o.maxTokens };
-        return invokeBridge('ai/complete', body, headers);
+        return invokeBridge('ai/complete', body, headers).catch(function (err) {
+          if (err && err.code === 'SHARE_QUOTA_EXCEEDED' && isStandalone && shareCtx && shareCtx.allowVisitorByok && !effectiveKey) {
+            return openByokDialog('分享链接内置 AI 配额已用尽，可输入临时 API Key 继续体验：').then(function (k) {
+              if (!k) throw err;
+              return invokeBridge('ai/complete', body, { 'x-rakko-visitor-byok': k });
+            });
+          }
+          throw err;
+        });
       },
+      stream: function (opts, onChunk) {
+        var o = opts || {};
+        var cb = typeof onChunk === 'function' ? onChunk : function () {};
+        var effectiveKey = o.visitorByokKey || inMemoryByokKey;
+        var body = { tier: o.tier || 'fast', messages: o.messages || [], maxTokens: o.maxTokens };
+        if (isStandalone) {
+          var runSse = function (byokKey) {
+            var url = String(shareCtx.bridgeOrigin || '') + '/api/app-bridge/v1/ai/stream';
+            var headers = {
+              'content-type': 'application/json',
+              authorization: 'Bearer ' + shareCtx.capabilityToken,
+            };
+            if (byokKey) headers['x-rakko-visitor-byok'] = String(byokKey);
+            return fetch(url, { method: 'POST', headers: headers, body: JSON.stringify(body) }).then(function (res) {
+              if (!res.ok || !res.body) {
+                return res.text().then(function (txt) {
+                  var e = new Error('HTTP ' + res.status);
+                  e.code = 'INTERNAL_ERROR';
+                  try {
+                    var parsed = JSON.parse(txt);
+                    if (parsed && parsed.error) {
+                      e.message = parsed.error.message || e.message;
+                      e.code = parsed.error.code || e.code;
+                    }
+                  } catch (_ignore) {}
+                  throw e;
+                });
+              }
+              var reader = res.body.getReader();
+              var decoder = new TextDecoder('utf-8');
+              var buf = '';
+              var fullText = '';
+              var finalResp = { text: '' };
+              function pump() {
+                return reader.read().then(function (step) {
+                  if (step.done) return finalResp.text ? finalResp : Object.assign(finalResp, { text: fullText });
+                  buf += decoder.decode(step.value, { stream: true });
+                  var idx;
+                  while ((idx = buf.indexOf('\\n')) !== -1) {
+                    var line = buf.slice(0, idx).replace(/\\r$/, '');
+                    buf = buf.slice(idx + 1);
+                    if (line.indexOf('data:') !== 0) continue;
+                    var raw = line.slice(5).trim();
+                    if (!raw || raw === '[DONE]') continue;
+                    try {
+                      var chunk = JSON.parse(raw);
+                      if (chunk.kind === 'text_delta' && chunk.text) fullText += chunk.text;
+                      if (chunk.kind === 'done') finalResp = chunk;
+                      cb(chunk);
+                    } catch (_e) {}
+                  }
+                  return pump();
+                });
+              }
+              return pump();
+            });
+          };
+          return runSse(effectiveKey).catch(function (err) {
+            if (err && err.code === 'SHARE_QUOTA_EXCEEDED' && shareCtx && shareCtx.allowVisitorByok && !effectiveKey) {
+              return openByokDialog('分享链接内置 AI 配额已用尽，可输入临时 API Key 继续流式体验：').then(function (k) {
+                if (!k) throw err;
+                return runSse(k);
+              });
+            }
+            throw err;
+          });
+        }
+        return invokeBridge('ai/stream', body).then(function (result) {
+          if (result && Array.isArray(result.chunks)) {
+            result.chunks.forEach(function (c) { cb(c); });
+          } else if (result && typeof result.text === 'string' && result.text) {
+            cb({ kind: 'text_delta', text: result.text });
+          }
+          cb({ kind: 'done', text: (result && result.text) || '', model: result && result.model, costMicros: result && result.costMicros });
+          return result;
+        });
+      },
+      openByokDialog: openByokDialog,
     },
     kb: {
       search: function (query, opts) {

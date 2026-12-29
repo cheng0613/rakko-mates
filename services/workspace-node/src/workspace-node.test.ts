@@ -221,4 +221,53 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       await handle.close();
     }
   });
+
+  it('Stage A1 (A1-01/02): supports dual-mode local_dir & git_repo projects, blocks URL credentials, probes drivers, and materializes git_repo into isolated worktree', async () => {
+    const originRepo = initTempGitRepo();
+    const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-a1-wt-'));
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({ repository: repo, worktreesRoot: wtRoot });
+    const ctx = makeCtx();
+
+    try {
+      // Driver capabilities always include local_worktree + docker_sandbox + future Stage D drivers
+      const caps = await svc.getDriverCapabilities(ctx);
+      expect(caps.find((c) => c.kind === 'local_worktree')?.available).toBe(true);
+      expect(caps.some((c) => c.kind === 'docker_sandbox')).toBe(true);
+
+      // Embedded credentials in HTTPS repoUrl must be rejected (security boundary)
+      await expect(
+        svc.registerProject(ctx, {
+          sourceKind: 'git_repo',
+          repoUrl: 'https://user:ghp_secret@github.com/org/private.git',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+
+      // Register git_repo pointing to local Git repo URL and prepare an isolated workspace run
+      const gitProj = await svc.registerProject(ctx, {
+        sourceKind: 'git_repo',
+        repoUrl: originRepo,
+        name: 'cloud-sim-repo',
+        defaultDriver: 'local_worktree',
+      });
+      expect(gitProj.sourceKind).toBe('git_repo');
+      expect(gitProj.repoUrl).toBe(originRepo);
+      expect(gitProj.defaultDriver).toBe('local_worktree');
+
+      const prepared = await svc.prepareWorkspaceRun(ctx, {
+        projectId: gitProj.id,
+        workerLabel: 'pi',
+      });
+      expect(prepared.isolated).toBe(true);
+      expect(prepared.driver).toBe('local_worktree');
+      expect(prepared.worktreeId).toBeTruthy();
+      expect(fs.existsSync(path.join(prepared.workingDir, 'README.md'))).toBe(true);
+
+      await svc.removeWorktree(ctx, { worktreeId: prepared.worktreeId!, deleteBranch: true });
+    } finally {
+      await svc.close();
+      fs.rmSync(originRepo, { recursive: true, force: true });
+      fs.rmSync(wtRoot, { recursive: true, force: true });
+    }
+  });
 });

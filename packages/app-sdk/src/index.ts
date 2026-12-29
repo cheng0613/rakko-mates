@@ -32,6 +32,14 @@ export interface RakkoAiCompleteResponse {
   usedVisitorByok?: boolean;
 }
 
+export interface RakkoAiStreamChunk {
+  kind: 'text_delta' | 'thinking_delta' | 'done';
+  text?: string;
+  model?: string;
+  costMicros?: number;
+  usedVisitorByok?: boolean;
+}
+
 export interface RakkoAppSdk {
   readonly protocolVersion: string;
   readonly context: {
@@ -66,6 +74,11 @@ export interface RakkoAppSdk {
   };
   readonly ai: {
     complete(req: RakkoAiCompleteRequest): Promise<RakkoAiCompleteResponse>;
+    stream(
+      req: RakkoAiCompleteRequest,
+      onChunk: (chunk: RakkoAiStreamChunk) => void,
+    ): Promise<RakkoAiCompleteResponse>;
+    openByokDialog?(): Promise<string | null>;
   };
   readonly kb: {
     search(query: string, opts?: { kb?: 'dedicated' | string; topK?: number }): Promise<unknown>;
@@ -152,6 +165,66 @@ export function createRakkoAppSdk(opts?: {
           { tier: req.tier ?? 'fast', messages: req.messages, ...(req.maxTokens ? { maxTokens: req.maxTokens } : {}) },
           req.visitorByokKey ? { 'x-rakko-visitor-byok': req.visitorByokKey } : undefined,
         ),
+      stream: async (req, onChunk) => {
+        const res = await fetchFn(`${bridgeOrigin}/api/app-bridge/v1/ai/stream`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            ...(req.visitorByokKey ? { 'x-rakko-visitor-byok': req.visitorByokKey } : {}),
+          },
+          body: JSON.stringify({
+            tier: req.tier ?? 'fast',
+            messages: req.messages,
+            ...(req.maxTokens ? { maxTokens: req.maxTokens } : {}),
+          }),
+        });
+        if (!res.ok || !res.body) {
+          const text = await res.text().catch(() => '');
+          let code = 'INTERNAL_ERROR';
+          let message = `Bridge stream HTTP ${res.status}`;
+          try {
+            const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+            if (parsed.error?.code) code = parsed.error.code;
+            if (parsed.error?.message) message = parsed.error.message;
+          } catch {
+            if (text) message = text;
+          }
+          const err = new Error(message) as Error & { code?: string };
+          err.code = code;
+          throw err;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buf = '';
+        let fullText = '';
+        let finalResp: RakkoAiCompleteResponse = { text: '' };
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, idx).replace(/\r$/, '');
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            const parsed = JSON.parse(dataStr) as RakkoAiStreamChunk & { text?: string };
+            if (parsed.kind === 'text_delta' && parsed.text) fullText += parsed.text;
+            if (parsed.kind === 'done') {
+              finalResp = {
+                text: parsed.text ?? fullText,
+                ...(parsed.model ? { model: parsed.model } : {}),
+                ...(parsed.costMicros !== undefined ? { costMicros: parsed.costMicros } : {}),
+                ...(parsed.usedVisitorByok !== undefined ? { usedVisitorByok: parsed.usedVisitorByok } : {}),
+              };
+            }
+            onChunk(parsed);
+          }
+        }
+        return finalResp.text ? finalResp : { ...finalResp, text: fullText };
+      },
     },
     kb: {
       search: (query, o) => invoke('kb/search', { query, ...(o ?? {}) }),
