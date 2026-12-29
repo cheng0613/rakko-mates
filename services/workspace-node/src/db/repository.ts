@@ -5,6 +5,7 @@ import {
   ID_PREFIXES,
   createPrefixedId,
   type ProjectSourceKind,
+  type SidebarTagColor,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
 
@@ -37,6 +38,11 @@ export interface ProjectRecord {
   defaultDriver: WorkspaceDriverKind;
   isGit: boolean;
   defaultBranch?: string;
+  isPinned?: boolean;
+  archivedAtMs?: number;
+  isUnread?: boolean;
+  isMuted?: boolean;
+  tagColor?: SidebarTagColor;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -122,6 +128,11 @@ export class WorkspaceNodeRepository {
     safeAlter('ALTER TABLE wn_projects ADD COLUMN repo_url TEXT');
     safeAlter('ALTER TABLE wn_projects ADD COLUMN git_provider_id TEXT');
     safeAlter("ALTER TABLE wn_projects ADD COLUMN default_driver TEXT NOT NULL DEFAULT 'local_worktree'");
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN archived_at_ms INTEGER');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN is_unread INTEGER NOT NULL DEFAULT 0');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN tag_color TEXT');
   }
 
   findWorktreeByReqId(reqId: string): WorktreeRecord | undefined {
@@ -245,6 +256,48 @@ export class WorkspaceNodeRepository {
     return rows.map((r) => this.mapProject(r));
   }
 
+  updateProject(
+    workspaceId: string,
+    projectId: string,
+    patch: {
+      name?: string;
+      defaultDriver?: WorkspaceDriverKind;
+      defaultBranch?: string | null;
+      isPinned?: boolean;
+      archivedAtMs?: number | null;
+      isUnread?: boolean;
+      isMuted?: boolean;
+      tagColor?: SidebarTagColor | null;
+    },
+  ): ProjectRecord | undefined {
+    const cur = this.getProject(workspaceId, projectId);
+    if (!cur) return undefined;
+    const touchesSubstantive =
+      patch.name !== undefined || patch.defaultDriver !== undefined || patch.defaultBranch !== undefined;
+    this.db
+      .prepare(
+        `UPDATE wn_projects
+         SET name = ?, default_driver = ?, default_branch = ?,
+             is_pinned = ?, archived_at_ms = ?, is_unread = ?, is_muted = ?, tag_color = ?,
+             updated_at_ms = ?
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .run(
+        patch.name ?? cur.name,
+        patch.defaultDriver ?? cur.defaultDriver,
+        patch.defaultBranch !== undefined ? patch.defaultBranch : (cur.defaultBranch ?? null),
+        patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : (cur.isPinned ? 1 : 0),
+        patch.archivedAtMs !== undefined ? patch.archivedAtMs : (cur.archivedAtMs ?? null),
+        patch.isUnread !== undefined ? (patch.isUnread ? 1 : 0) : (cur.isUnread ? 1 : 0),
+        patch.isMuted !== undefined ? (patch.isMuted ? 1 : 0) : (cur.isMuted ? 1 : 0),
+        patch.tagColor !== undefined ? patch.tagColor : (cur.tagColor ?? null),
+        touchesSubstantive ? Date.now() : cur.updatedAtMs,
+        workspaceId,
+        projectId,
+      );
+    return this.getProject(workspaceId, projectId);
+  }
+
   removeProject(workspaceId: string, projectId: string): boolean {
     const res = this.db
       .prepare('DELETE FROM wn_projects WHERE workspace_id = ? AND id = ?')
@@ -265,6 +318,11 @@ export class WorkspaceNodeRepository {
       defaultDriver: (r.default_driver as WorkspaceDriverKind | undefined) ?? 'local_worktree',
       isGit: Number(r.is_git) === 1,
       ...(r.default_branch ? { defaultBranch: String(r.default_branch) } : {}),
+      ...(Number(r.is_pinned) === 1 ? { isPinned: true } : {}),
+      ...(r.archived_at_ms !== null && r.archived_at_ms !== undefined ? { archivedAtMs: Number(r.archived_at_ms) } : {}),
+      ...(Number(r.is_unread) === 1 ? { isUnread: true } : {}),
+      ...(Number(r.is_muted) === 1 ? { isMuted: true } : {}),
+      ...(r.tag_color ? { tagColor: r.tag_color as SidebarTagColor } : {}),
       createdAtMs: Number(r.created_at_ms),
       updatedAtMs: Number(r.updated_at_ms),
     };

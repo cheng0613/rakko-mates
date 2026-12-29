@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   UI_SESSION_MANIFEST,
   buildScrubberItems,
+  buildSparklineSvgPaths,
   computeFisheyeWidthPx,
+  formatCompactTokens,
+  formatDurationMinSec,
   parseMarkdownBlocks,
   tokenizeCode,
 } from './index.js';
@@ -110,5 +113,21 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
       const blocks = parseMarkdownBlocks(streamingDoc.slice(0, len));
       expect(blocks.length).toBeLessThanOrEqual(len + 1);
     }
+  });
+
+  it('formats live Cindy telemetry durations, compact token counts, and sparkline SVG paths cleanly', () => {
+    expect(formatDurationMinSec(0)).toBe('0s');
+    expect(formatDurationMinSec(45)).toBe('45s');
+    expect(formatDurationMinSec(158)).toBe('2m 38s');
+    expect(formatCompactTokens(420)).toBe('420 tok');
+    expect(formatCompactTokens(63_500)).toBe('63.5k tok');
+
+    const emptySpark = buildSparklineSvgPaths([]);
+    expect(emptySpark.linePoints).toContain(',');
+    expect(emptySpark.areaPoints).toContain(',');
+
+    const spark = buildSparklineSvgPaths([30, 120, 180, 95, 190]);
+    expect(spark.linePoints.split(' ')).toHaveLength(5);
+    expect(spark.areaPoints.split(' ')).toHaveLength(7);
   });
 });

@@ -583,4 +583,51 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('persists P0 sidebar organization metadata (pin, archive, unread, mute, tagColor, projectId) across DB restart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-sr-org-'));
+    const dbFile = path.join(tmpDir, 'sr.sqlite');
+    const ctx = makeCtx();
+    const svc1 = createSessionRuntimeService({ repository: new SessionRuntimeRepository(dbFile), adapters: { pi: new FakeHarnessAdapter({ kind: 'pi' }) } });
+    try {
+      const s = await svc1.createSession(ctx, { title: 'Org Test', harness: 'pi', workingDir: tmpDir, projectId: 'prj_01' });
+      expect(s.projectId).toBe('prj_01');
+      const now = Date.now();
+      const updated = await svc1.updateSession(ctx, {
+        sessionId: s.id,
+        isPinned: true,
+        isUnread: true,
+        isMuted: true,
+        tagColor: 'blue',
+        archivedAtMs: now,
+        projectId: 'prj_02',
+      });
+      expect(updated.isPinned).toBe(true);
+      expect(updated.isUnread).toBe(true);
+      expect(updated.isMuted).toBe(true);
+      expect(updated.tagColor).toBe('blue');
+      expect(updated.archivedAtMs).toBe(now);
+      expect(updated.projectId).toBe('prj_02');
+      await expect(
+        svc1.updateSession(ctx, { sessionId: s.id, tagColor: 'neon-pink' as never }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      await svc1.close();
+
+      const svc2 = createSessionRuntimeService({ repository: new SessionRuntimeRepository(dbFile), adapters: { pi: new FakeHarnessAdapter({ kind: 'pi' }) } });
+      try {
+        const reloaded = await svc2.getSession(ctx, { sessionId: s.id });
+        expect(reloaded.isPinned).toBe(true);
+        expect(reloaded.tagColor).toBe('blue');
+        expect(reloaded.archivedAtMs).toBe(now);
+        const cleared = await svc2.updateSession(ctx, { sessionId: s.id, tagColor: null, archivedAtMs: null, projectId: null });
+        expect(cleared.tagColor).toBeUndefined();
+        expect(cleared.archivedAtMs).toBeUndefined();
+        expect(cleared.projectId).toBeUndefined();
+      } finally {
+        await svc2.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
