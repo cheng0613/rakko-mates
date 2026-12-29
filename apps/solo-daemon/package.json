@@ -17,6 +17,7 @@
     "@rakko/service-app-hosting": "workspace:*",
     "@rakko/service-identity-team": "workspace:*",
     "@rakko/service-kit": "workspace:*",
+    "@rakko/service-knowledge-memory": "workspace:*",
     "@rakko/service-model-gateway": "workspace:*",
     "@rakko/service-session-runtime": "workspace:*",
     "@rakko/service-workspace-node": "workspace:*",

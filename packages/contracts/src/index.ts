@@ -7,3 +7,4 @@ export * from './workflow.js';
 export * from './app-manifest.js';
 export * from './ports.js';
 export * from './runtime.js';
+export * from './knowledge-memory.js';

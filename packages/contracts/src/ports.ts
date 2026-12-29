@@ -56,6 +56,7 @@ export interface ModelGatewayPort {
 
 export interface KnowledgeMemoryPort {
   getPromptMemoryIndex: PortMethod;
+  memoryList: PortMethod;
   memoryRead: PortMethod;
   memorySearch: PortMethod;
   memoryWrite: PortMethod;
@@ -67,8 +68,16 @@ export interface KnowledgeMemoryPort {
   kbSearch: PortMethod;
   listSkills: PortMethod;
   loadSkill: PortMethod;
+  saveWorkspaceSkill: PortMethod;
+  deleteWorkspaceSkill: PortMethod;
+  setProjectTrust: PortMethod;
+  listTrustedProjects: PortMethod;
   mcpRegister: PortMethod;
+  mcpListServers: PortMethod;
+  mcpDeleteServer: PortMethod;
+  mcpSyncTools: PortMethod;
   mcpListTools: PortMethod;
+  mcpDescribeTool: PortMethod;
   mcpCallTool: PortMethod;
   mcpApproveDrift: PortMethod;
   scheduleCrud: PortMethod;
