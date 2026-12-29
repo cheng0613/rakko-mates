@@ -27,8 +27,12 @@ export interface IdentityTeamPort {
   crudTeammate: PortMethod;
   upsertTeammate: PortMethod;
   listTeammates: PortMethod;
+  searchTeammates: PortMethod;
   getTeammate: PortMethod;
   deleteTeammate: PortMethod;
+  bindProjectTeammate: PortMethod;
+  listProjectTeammates: PortMethod;
+  unbindProjectTeammate: PortMethod;
   crudTeamBlueprint: PortMethod;
   upsertTeamBlueprint: PortMethod;
   listTeamBlueprints: PortMethod;
@@ -83,6 +87,16 @@ export interface KnowledgeMemoryPort {
   kbListDocs: PortMethod;
   kbDeleteDoc: PortMethod;
   kbSearch: PortMethod;
+  wikiEnsureIndex: PortMethod;
+  wikiList: PortMethod;
+  wikiRead: PortMethod;
+  wikiWrite: PortMethod;
+  wikiDelete: PortMethod;
+  wikiSearch: PortMethod;
+  wikiLog: PortMethod;
+  wikiLint: PortMethod;
+  wikiGetPromptIndex: PortMethod;
+  wikiExportToDir: PortMethod;
   listSkills: PortMethod;
   loadSkill: PortMethod;
   saveWorkspaceSkill: PortMethod;
@@ -229,6 +243,7 @@ export interface WorkflowOrchestratorPort {
   setDefaultVersion: PortMethod;
   configureShadowRun: PortMethod;
   startRun: PortMethod;
+  startTestRun: PortMethod;
   getRun: PortMethod;
   listRuns: PortMethod;
   cancelRun: PortMethod;

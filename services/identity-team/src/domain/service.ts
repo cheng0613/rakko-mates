@@ -4,11 +4,14 @@ import {
   RakkoError,
   createPrefixedId,
   type ActorRole,
+  type HumanTeammateProfile,
   type PermissionMode,
+  type ProjectTeammateBinding,
   type RequestContext,
   type RuntimeKind,
   type TeamBlueprintMember,
   type TeamBlueprintRecord,
+  type TeammateKind,
   type TeammateModelPolicy,
   type TeammateRecord,
   type TeammateRoleCategory,
@@ -68,16 +71,17 @@ export interface IdentityTeamService {
   ): Promise<AuditLogEntry>;
   listAuditLogs(ctx: RequestContext, input?: { limit?: number }): Promise<AuditLogEntry[]>;
 
-  // B2-02: AI Digital Teammates & TeamBlueprints
+  // B2-02 / B2.5: Unified AI & Human Teammates, Project Bindings & TeamBlueprints
   upsertTeammate(
     ctx: RequestContext,
     input: {
       slug: string;
       displayName: string;
       avatar?: string | undefined;
+      kind?: TeammateKind | undefined;
       roleCategory?: TeammateRoleCategory | undefined;
       visibility?: WorkflowVisibility | undefined;
-      personaPrompt: string;
+      personaPrompt?: string | undefined;
       defaultHarness?: RuntimeKind | undefined;
       modelPolicy?: Partial<TeammateModelPolicy> | undefined;
       permissionMode?: PermissionMode | undefined;
@@ -87,15 +91,48 @@ export interface IdentityTeamService {
       cuaEnabled?: boolean | undefined;
       readProjectMemory?: boolean | undefined;
       writeProjectMemory?: boolean | undefined;
+      wikiWritePaths?: string[] | undefined;
       dedicatedMemoryScope?: string | undefined;
+      humanProfile?: Partial<HumanTeammateProfile> | undefined;
+      bindProjectId?: string | undefined;
     },
   ): Promise<TeammateRecord>;
-  listTeammates(ctx: RequestContext, input?: { includeAllVersions?: boolean | undefined }): Promise<TeammateRecord[]>;
+  listTeammates(
+    ctx: RequestContext,
+    input?: { includeAllVersions?: boolean | undefined; kind?: TeammateKind | undefined },
+  ): Promise<TeammateRecord[]>;
+  searchTeammates(
+    ctx: RequestContext,
+    input?: {
+      query?: string | undefined;
+      kind?: TeammateKind | undefined;
+      roleCategory?: TeammateRoleCategory | undefined;
+      projectId?: string | undefined;
+      limit?: number | undefined;
+    },
+  ): Promise<Array<TeammateRecord & { score: number; boundToProject: boolean }>>;
   getTeammate(
     ctx: RequestContext,
     input: { slugOrId: string; version?: number | undefined },
   ): Promise<TeammateRecord>;
   deleteTeammate(ctx: RequestContext, input: { slugOrId: string }): Promise<{ deleted: boolean }>;
+  bindProjectTeammate(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      teammateSlugOrId: string;
+      roleOverride?: string | undefined;
+      wikiWritePathsOverride?: string[] | undefined;
+    },
+  ): Promise<{ binding: ProjectTeammateBinding; teammate: TeammateRecord }>;
+  listProjectTeammates(
+    ctx: RequestContext,
+    input: { projectId: string },
+  ): Promise<Array<{ binding: ProjectTeammateBinding; teammate: TeammateRecord }>>;
+  unbindProjectTeammate(
+    ctx: RequestContext,
+    input: { projectId: string; teammateSlugOrId: string },
+  ): Promise<{ unbound: boolean }>;
 
   upsertTeamBlueprint(
     ctx: RequestContext,
@@ -324,31 +361,57 @@ export function createIdentityTeamService(deps: IdentityTeamServiceDeps): Identi
       if (slug.length < 2) {
         throw new RakkoError('INVALID_PARAMS', `Invalid teammate slug "${input.slug}"`, { traceId: ctx.traceId });
       }
+      const kind: TeammateKind = input.kind ?? 'ai';
+      const wikiWritePaths =
+        input.wikiWritePaths && input.wikiWritePaths.length > 0
+          ? input.wikiWritePaths.map((p) => p.trim()).filter(Boolean)
+          : ['wiki/**'];
       const rec = repository.upsertTeammate({
         orgId: ctx.orgId,
         workspaceId: ctx.workspaceId,
         slug,
         displayName: input.displayName.trim() || slug,
         ...(input.avatar ? { avatar: input.avatar } : {}),
-        roleCategory: input.roleCategory ?? 'developer',
+        kind,
+        roleCategory: input.roleCategory ?? (kind === 'human' ? 'reviewer' : 'developer'),
         visibility,
-        personaPrompt: input.personaPrompt,
+        personaPrompt: input.personaPrompt ?? '',
         defaultHarness: input.defaultHarness ?? 'pi',
         modelPolicy: {
           primaryRoute: input.modelPolicy?.primaryRoute ?? 'standard',
           fallbackRoutes: input.modelPolicy?.fallbackRoutes ?? [],
           ...(input.modelPolicy?.reasoningEffort ? { reasoningEffort: input.modelPolicy.reasoningEffort } : {}),
         },
-        permissionMode: input.permissionMode ?? 'workspace-write',
-        worktreeMode: input.worktreeMode ?? 'isolated_worktree',
+        permissionMode: input.permissionMode ?? (kind === 'human' ? 'read-only' : 'workspace-write'),
+        worktreeMode: input.worktreeMode ?? (kind === 'human' ? 'shared_root' : 'isolated_worktree'),
         boundSkills: input.boundSkills ?? [],
         allowedMcpTools: input.allowedMcpTools ?? '*',
         cuaEnabled: Boolean(input.cuaEnabled),
         readProjectMemory: input.readProjectMemory ?? true,
         writeProjectMemory: input.writeProjectMemory ?? false,
+        wikiWritePaths: wikiWritePaths.length > 0 ? wikiWritePaths : ['wiki/**'],
         ...(input.dedicatedMemoryScope ? { dedicatedMemoryScope: input.dedicatedMemoryScope } : {}),
+        ...(kind === 'human'
+          ? {
+              humanProfile: {
+                ...(input.humanProfile?.userId ? { userId: input.humanProfile.userId } : {}),
+                ...(input.humanProfile?.email ? { email: input.humanProfile.email } : {}),
+                ...(input.humanProfile?.title ? { title: input.humanProfile.title } : {}),
+                notifyChannel: input.humanProfile?.notifyChannel ?? 'inbox',
+              },
+            }
+          : {}),
         createdBy: ctx.actorUserId,
       });
+      if (input.bindProjectId) {
+        repository.bindProjectTeammate({
+          workspaceId: ctx.workspaceId,
+          projectId: input.bindProjectId,
+          teammateId: rec.id,
+          teammateSlug: rec.slug,
+          addedBy: ctx.actorUserId,
+        });
+      }
       repository.appendAuditLog({
         orgId: ctx.orgId,
         workspaceId: ctx.workspaceId,
@@ -357,15 +420,96 @@ export function createIdentityTeamService(deps: IdentityTeamServiceDeps): Identi
         action: 'teammate.upserted',
         resourceType: 'teammate',
         resourceId: rec.id,
-        metadata: { slug: rec.slug, version: rec.version, visibility: rec.visibility },
+        metadata: { slug: rec.slug, kind: rec.kind, version: rec.version, visibility: rec.visibility },
       });
       return rec;
     },
 
     async listTeammates(ctx, input) {
-      return repository.listTeammates(ctx.workspaceId, {
+      const all = repository.listTeammates(ctx.workspaceId, {
         ...(input?.includeAllVersions ? { includeAllVersions: true } : {}),
       });
+      return input?.kind ? all.filter((t) => t.kind === input.kind) : all;
+    },
+
+    async searchTeammates(ctx, input) {
+      const all = repository.listTeammates(ctx.workspaceId);
+      const boundSlugs = new Set(
+        input?.projectId ? repository.listProjectTeammates(ctx.workspaceId, input.projectId).map((b) => b.teammateSlug) : [],
+      );
+      const q = (input?.query ?? '').trim().toLowerCase();
+      const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+      const scored = all
+        .filter((t) => (!input?.kind || t.kind === input.kind) && (!input?.roleCategory || t.roleCategory === input.roleCategory))
+        .map((t) => {
+          const boundToProject = boundSlugs.has(t.slug);
+          if (tokens.length === 0) {
+            return { ...t, score: boundToProject ? 10 : 5, boundToProject };
+          }
+          const haystack = [
+            t.slug,
+            t.displayName,
+            t.roleCategory,
+            t.personaPrompt,
+            ...t.boundSkills,
+            t.humanProfile?.title ?? '',
+            t.humanProfile?.email ?? '',
+          ]
+            .join(' ')
+            .toLowerCase();
+          let score = 0;
+          if (t.slug.toLowerCase() === q) score += 100;
+          else if (t.slug.toLowerCase().includes(q) || t.displayName.toLowerCase().includes(q)) score += 40;
+          for (const tok of tokens) {
+            if (haystack.includes(tok)) score += 15;
+          }
+          if (score > 0 && boundToProject) score += 10;
+          return { ...t, score, boundToProject };
+        })
+        .filter((item) => tokens.length === 0 || item.score > 0)
+        .sort((a, b) => b.score - a.score || a.slug.localeCompare(b.slug));
+      return scored.slice(0, Math.min(50, input?.limit ?? 20));
+    },
+
+    async bindProjectTeammate(ctx, input) {
+      if (ROLE_RANK[ctx.actorRole] < ROLE_RANK.builder) {
+        throw new RakkoError('FORBIDDEN', 'Requires builder role or above to bind project teammates', {
+          traceId: ctx.traceId,
+        });
+      }
+      const tm = repository.getTeammate(ctx.workspaceId, input.teammateSlugOrId);
+      if (!tm) {
+        throw new RakkoError('NOT_FOUND', `Teammate "${input.teammateSlugOrId}" not found`, { traceId: ctx.traceId });
+      }
+      const binding = repository.bindProjectTeammate({
+        workspaceId: ctx.workspaceId,
+        projectId: input.projectId,
+        teammateId: tm.id,
+        teammateSlug: tm.slug,
+        ...(input.roleOverride ? { roleOverride: input.roleOverride } : {}),
+        ...(input.wikiWritePathsOverride ? { wikiWritePathsOverride: input.wikiWritePathsOverride } : {}),
+        addedBy: ctx.actorUserId,
+      });
+      return { binding, teammate: tm };
+    },
+
+    async listProjectTeammates(ctx, input) {
+      const bindings = repository.listProjectTeammates(ctx.workspaceId, input.projectId);
+      const out: Array<{ binding: ProjectTeammateBinding; teammate: TeammateRecord }> = [];
+      for (const b of bindings) {
+        const tm = repository.getTeammate(ctx.workspaceId, b.teammateSlug);
+        if (tm) out.push({ binding: b, teammate: tm });
+      }
+      return out;
+    },
+
+    async unbindProjectTeammate(ctx, input) {
+      if (ROLE_RANK[ctx.actorRole] < ROLE_RANK.builder) {
+        throw new RakkoError('FORBIDDEN', 'Requires builder role or above to unbind project teammates', {
+          traceId: ctx.traceId,
+        });
+      }
+      return { unbound: repository.unbindProjectTeammate(ctx.workspaceId, input.projectId, input.teammateSlugOrId) };
     },
 
     async getTeammate(ctx, input) {
@@ -529,13 +673,25 @@ export function registerIdentityTeamEndpoints(registry: ServiceRegistry, service
     service.upsertTeammate(ctx, i as Parameters<IdentityTeamService['upsertTeammate']>[1]),
   );
   registry.register('identity-team', 'listTeammates', (ctx, i) =>
-    service.listTeammates(ctx, i as { includeAllVersions?: boolean } | undefined),
+    service.listTeammates(ctx, i as { includeAllVersions?: boolean; kind?: TeammateKind } | undefined),
+  );
+  registry.register('identity-team', 'searchTeammates', (ctx, i) =>
+    service.searchTeammates(ctx, i as Parameters<IdentityTeamService['searchTeammates']>[1]),
   );
   registry.register('identity-team', 'getTeammate', (ctx, i) =>
     service.getTeammate(ctx, i as { slugOrId: string; version?: number }),
   );
   registry.register('identity-team', 'deleteTeammate', (ctx, i) =>
     service.deleteTeammate(ctx, i as { slugOrId: string }),
+  );
+  registry.register('identity-team', 'bindProjectTeammate', (ctx, i) =>
+    service.bindProjectTeammate(ctx, i as Parameters<IdentityTeamService['bindProjectTeammate']>[1]),
+  );
+  registry.register('identity-team', 'listProjectTeammates', (ctx, i) =>
+    service.listProjectTeammates(ctx, i as { projectId: string }),
+  );
+  registry.register('identity-team', 'unbindProjectTeammate', (ctx, i) =>
+    service.unbindProjectTeammate(ctx, i as { projectId: string; teammateSlugOrId: string }),
   );
   registry.register('identity-team', 'upsertTeamBlueprint', (ctx, i) =>
     service.upsertTeamBlueprint(ctx, i as Parameters<IdentityTeamService['upsertTeamBlueprint']>[1]),

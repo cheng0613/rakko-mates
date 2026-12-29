@@ -15,6 +15,7 @@ import {
   type TeammateRecord,
   type WorkflowDslV1,
   type WorkflowNode,
+  type WorkflowNodeContextMode,
   type WorkflowRecord,
   type WorkflowRunRecord,
   type WorkflowStepRunRecord,
@@ -46,6 +47,9 @@ export interface WorkflowRuntimeDeps {
       projectId?: string;
       teammate?: TeammateRecord | null;
       modelGroup?: string;
+      resumeSessionId?: string;
+      contextMode?: WorkflowNodeContextMode;
+      reworkReason?: string;
       callContext: CallContext;
     },
   ): Promise<{ text: string; output?: unknown; costMicros?: number; sessionId?: string; previewAssetUris?: string[] }>;
@@ -121,21 +125,26 @@ export interface WorkflowOrchestratorService {
     input: {
       definition?: WorkflowDslV1 | undefined;
       yaml?: string | undefined;
+      projectId?: string | undefined;
       name?: string | undefined;
       visibility?: WorkflowVisibility | undefined;
       publish?: boolean | undefined;
+      verifiedRunId?: string | undefined;
     },
   ): Promise<{ workflow: WorkflowRecord; yaml: string }>;
   listWorkflows(
     ctx: RequestContext,
-    input?: { includeAllVersions?: boolean | undefined },
+    input?: { includeAllVersions?: boolean | undefined; projectId?: string | undefined; includeGlobal?: boolean | undefined },
   ): Promise<WorkflowRecord[]>;
   getWorkflow(
     ctx: RequestContext,
     input: { slugOrId: string; version?: number | undefined },
   ): Promise<{ workflow: WorkflowRecord; yaml: string }>;
   deleteWorkflow(ctx: RequestContext, input: { slugOrId: string }): Promise<{ deleted: boolean }>;
-  publishWorkflow(ctx: RequestContext, input: { workflowId: string }): Promise<WorkflowRecord>;
+  publishWorkflow(
+    ctx: RequestContext,
+    input: { workflowId: string; verifiedRunId?: string | undefined },
+  ): Promise<WorkflowRecord>;
   validateWorkflow(
     ctx: RequestContext,
     input: { definition?: WorkflowDslV1 | undefined; yaml?: string | undefined },
@@ -154,10 +163,24 @@ export interface WorkflowOrchestratorService {
       budgetCapMicros?: number | undefined;
     },
   ): Promise<WorkflowRunDetail>;
+  startTestRun(
+    ctx: RequestContext,
+    input: {
+      definition?: WorkflowDslV1 | undefined;
+      yaml?: string | undefined;
+      slugOrId?: string | undefined;
+      version?: number | undefined;
+      inputs?: Record<string, unknown> | undefined;
+      projectId?: string | undefined;
+      workingDir?: string | undefined;
+      workspaceRunId?: string | undefined;
+      budgetCapMicros?: number | undefined;
+    },
+  ): Promise<WorkflowRunDetail>;
   getRun(ctx: RequestContext, input: { runId: string }): Promise<WorkflowRunDetail>;
   listRuns(
     ctx: RequestContext,
-    input?: { workflowSlug?: string | undefined; limit?: number | undefined },
+    input?: { workflowSlug?: string | undefined; projectId?: string | undefined; limit?: number | undefined },
   ): Promise<WorkflowRunRecord[]>;
   cancelRun(ctx: RequestContext, input: { runId: string; reason?: string | undefined }): Promise<WorkflowRunDetail>;
   resumeRun(
@@ -326,15 +349,45 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
     const scope = buildTemplateScope(run, latestSteps);
     const resolvedConfig = evaluateSafeTemplate(node.config, scope) as Record<string, unknown>;
 
-    // human_gate suspends execution immediately without consuming compute
-    if (node.type === 'human_gate') {
+    // Helper to suspend at a human approval gate (used by human_gate nodes and human teammates)
+    const suspendAtHumanGate = async (
+      gateConfig: Record<string, unknown>,
+      teammateSlugs: string[],
+    ): Promise<WorkflowStepRunRecord> => {
+      const resolvedApprovers: Array<{ slug: string; displayName: string; userId?: string; email?: string; title?: string }> = [];
+      const approverUserIds = new Set<string>(
+        Array.isArray(gateConfig.approverUserIds)
+          ? gateConfig.approverUserIds.filter((v): v is string => typeof v === 'string' && v.length > 0)
+          : [],
+      );
+      if (runtime.resolveTeammate) {
+        for (const s of teammateSlugs) {
+          const tm = await runtime.resolveTeammate(ctx, s).catch(() => null);
+          if (tm) {
+            resolvedApprovers.push({
+              slug: tm.slug,
+              displayName: tm.displayName,
+              ...(tm.humanProfile?.userId ? { userId: tm.humanProfile.userId } : {}),
+              ...(tm.humanProfile?.email ? { email: tm.humanProfile.email } : {}),
+              ...(tm.humanProfile?.title ? { title: tm.humanProfile.title } : {}),
+            });
+            if (tm.humanProfile?.userId) approverUserIds.add(tm.humanProfile.userId);
+          }
+        }
+      }
+      const enrichedInput: Record<string, unknown> = {
+        ...gateConfig,
+        ...(teammateSlugs.length > 0 ? { approverTeammateSlugs: teammateSlugs } : {}),
+        ...(resolvedApprovers.length > 0 ? { resolvedApprovers } : {}),
+        ...(approverUserIds.size > 0 ? { approverUserIds: [...approverUserIds] } : {}),
+      };
       const step = repository.insertStepRun({
         runId: run.id,
         nodeId: node.id,
         nodeType: node.type,
         attempt: prevAttempt + 1,
         status: 'waiting_human',
-        input: resolvedConfig,
+        input: enrichedInput,
         previewAssetUris: [],
         costMicros: 0,
         startedAtMs: Date.now(),
@@ -344,13 +397,39 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         pendingGateNodeId: node.id,
         updatedAtMs: Date.now(),
       })!;
-      emitHumanGateWaiting(
-        ctx,
-        updatedRun,
-        step.id,
-        Array.isArray(resolvedConfig.approverRoles) ? (resolvedConfig.approverRoles as string[]) : ['owner', 'admin'],
-      );
+      const roles = Array.isArray(gateConfig.approverRoles) ? (gateConfig.approverRoles as string[]) : ['owner', 'admin'];
+      const labels =
+        resolvedApprovers.length > 0 ? resolvedApprovers.map((a) => `${a.displayName} (@${a.slug})`) : roles;
+      emitHumanGateWaiting(ctx, updatedRun, step.id, labels);
       return step;
+    };
+
+    // human_gate suspends execution immediately without consuming compute
+    if (node.type === 'human_gate') {
+      const slugs: string[] = [];
+      if (typeof resolvedConfig.approverTeammateSlug === 'string' && resolvedConfig.approverTeammateSlug.trim()) {
+        slugs.push(resolvedConfig.approverTeammateSlug.trim());
+      }
+      if (typeof resolvedConfig.teammateSlug === 'string' && resolvedConfig.teammateSlug.trim()) {
+        slugs.push(resolvedConfig.teammateSlug.trim());
+      }
+      if (Array.isArray(resolvedConfig.approverTeammateSlugs)) {
+        for (const s of resolvedConfig.approverTeammateSlugs) {
+          if (typeof s === 'string' && s.trim() && !slugs.includes(s.trim())) slugs.push(s.trim());
+        }
+      }
+      return suspendAtHumanGate(resolvedConfig, slugs);
+    }
+
+    // If a teammate_agent node is bound to a human teammate, treat it seamlessly as a human approval gate!
+    if (node.type === 'teammate_agent' && typeof resolvedConfig.teammateSlug === 'string' && resolvedConfig.teammateSlug.trim() && runtime.resolveTeammate) {
+      const maybeHuman = await runtime.resolveTeammate(ctx, resolvedConfig.teammateSlug.trim()).catch(() => null);
+      if (maybeHuman?.kind === 'human') {
+        return suspendAtHumanGate(
+          { ...resolvedConfig, mode: resolvedConfig.mode ?? 'diff_review' },
+          [maybeHuman.slug],
+        );
+      }
     }
 
     let lastStep: WorkflowStepRunRecord | undefined;
@@ -389,6 +468,7 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
 
         let output: unknown = {};
         let costMicros = 0;
+        let stepSessionId: string | undefined;
         const previewAssetUris: string[] = [];
         const newPreviewUrls: string[] = [];
 
@@ -396,6 +476,20 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           const slug = typeof resolvedConfig.teammateSlug === 'string' ? resolvedConfig.teammateSlug : '';
           const teammate = slug && runtime.resolveTeammate ? await runtime.resolveTeammate(ctx, slug) : null;
           const prompt = typeof resolvedConfig.prompt === 'string' ? resolvedConfig.prompt : String(node.label ?? node.id);
+          const contextMode: WorkflowNodeContextMode =
+            resolvedConfig.contextMode === 'resume_on_rework' ? 'resume_on_rework' : 'fresh';
+          const reworkInfo =
+            run.inputs.__rework && typeof run.inputs.__rework === 'object'
+              ? (run.inputs.__rework as { reason?: string })
+              : undefined;
+          let resumeSessionId: string | undefined;
+          if (contextMode === 'resume_on_rework') {
+            const priorWithSession = repository
+              .listStepRuns(run.id)
+              .filter((s) => s.nodeId === node.id && Boolean(s.sessionId))
+              .pop();
+            resumeSessionId = priorWithSession?.sessionId;
+          }
           if (!runtime.runAgentNode) {
             output = { text: `[Simulated agent ${slug || 'default'}] ${prompt}`, simulated: true };
           } else {
@@ -407,9 +501,13 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
               ...(run.projectId ? { projectId: run.projectId } : {}),
               teammate,
               ...(typeof resolvedConfig.modelGroup === 'string' ? { modelGroup: resolvedConfig.modelGroup } : {}),
+              ...(resumeSessionId ? { resumeSessionId } : {}),
+              contextMode,
+              ...(reworkInfo?.reason ? { reworkReason: reworkInfo.reason } : {}),
               callContext,
             });
             costMicros = res.costMicros ?? 0;
+            stepSessionId = res.sessionId;
             output = res.output ?? { text: res.text, sessionId: res.sessionId };
             if (res.previewAssetUris) previewAssetUris.push(...res.previewAssetUris);
           }
@@ -604,6 +702,7 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
 
         const finished = repository.updateStepRun(step.id, {
           status: 'succeeded',
+          ...(stepSessionId ? { sessionId: stepSessionId } : {}),
           output,
           previewAssetUris,
           costMicros,
@@ -785,11 +884,15 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           })!;
           emitRunUpdated(ctx, failedRun, [blockedByUnroutedFailure.nodeId]);
         } else {
+          const finishedAt = Date.now();
           const doneRun = repository.updateRun(run.id, {
             status: 'succeeded',
-            finishedAtMs: Date.now(),
-            updatedAtMs: Date.now(),
+            finishedAtMs: finishedAt,
+            updatedAtMs: finishedAt,
           })!;
+          if (doneRun.workflowId && doneRun.workflowId !== 'wf_draft_test') {
+            repository.markWorkflowVerified(doneRun.workflowId, doneRun.id, finishedAt);
+          }
           emitRunUpdated(ctx, doneRun, []);
         }
         break;
@@ -869,15 +972,30 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
       const slug = dsl.metadata.slug;
       const name = input.name?.trim() || dsl.metadata.name || slug;
       const visibility = input.visibility ?? dsl.metadata.visibility ?? 'workspace';
+      let verifiedAtMs: number | undefined;
+      if (input.verifiedRunId) {
+        const vr = repository.getRunById(input.verifiedRunId);
+        if (!vr || vr.workspaceId !== ctx.workspaceId || vr.status !== 'succeeded') {
+          throw new RakkoError(
+            'CONFLICT',
+            `Verified run "${input.verifiedRunId}" does not exist or has not succeeded`,
+            { traceId: ctx.traceId },
+          );
+        }
+        verifiedAtMs = vr.finishedAtMs ?? Date.now();
+      }
       const saved = repository.saveWorkflow({
         orgId: ctx.orgId,
         workspaceId: ctx.workspaceId,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         slug,
         name,
         driver: 'rakko_native',
         status: input.publish ? 'published' : 'draft',
         visibility,
         definition: dsl,
+        ...(input.verifiedRunId ? { lastVerifiedRunId: input.verifiedRunId } : {}),
+        ...(verifiedAtMs !== undefined ? { lastVerifiedAtMs: verifiedAtMs } : {}),
         createdBy: ctx.actorUserId,
         nowMs: Date.now(),
       });
@@ -887,6 +1005,8 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
     async listWorkflows(ctx, input) {
       return repository.listWorkflows(ctx.workspaceId, {
         ...(input?.includeAllVersions ? { includeAllVersions: true } : {}),
+        ...(input?.projectId ? { projectId: input.projectId } : {}),
+        ...(input?.includeGlobal ? { includeGlobal: true } : {}),
       });
     },
 
@@ -910,7 +1030,15 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         throw new RakkoError('NOT_FOUND', `Workflow "${input.workflowId}" not found`, { traceId: ctx.traceId });
       }
       validateWorkflowGraph(wf.definition);
-      return repository.updateWorkflowStatus(wf.id, 'published', Date.now())!;
+      if (input.verifiedRunId) {
+        const vr = repository.getRunById(input.verifiedRunId);
+        if (!vr || vr.workspaceId !== ctx.workspaceId || vr.status !== 'succeeded') {
+          throw new RakkoError('CONFLICT', `Verified run "${input.verifiedRunId}" has not succeeded`, {
+            traceId: ctx.traceId,
+          });
+        }
+      }
+      return repository.updateWorkflowStatus(wf.id, 'published', Date.now(), input.verifiedRunId)!;
     },
 
     async validateWorkflow(_ctx, input) {
@@ -968,15 +1096,78 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         workflowId: wf.id,
         workflowSlug: wf.slug,
         workflowVersion: wf.version,
-        ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.projectId ?? wf.projectId ? { projectId: input.projectId ?? wf.projectId } : {}),
         workingDir: input.workingDir ?? '.',
         ...(input.workspaceRunId ? { workspaceRunId: input.workspaceRunId } : {}),
         rootRunId: rootRunId || runId,
         callStackDepth,
         actorUserId: ctx.actorUserId,
+        isTestRun: false,
         status: 'queued',
         inputs: mergedInputs,
         definitionSnapshot: wf.definition,
+        budgetCapMicros,
+        spentMicros: 0,
+        previewUrls: [],
+        previewAssetUris: [],
+        startedAtMs: now,
+      });
+
+      return driveRun(ctx, runId);
+    },
+
+    async startTestRun(ctx, input) {
+      let dsl: WorkflowDslV1;
+      let existingWf: WorkflowRecord | undefined;
+      if (input.yaml) {
+        dsl = yamlToWorkflowDsl(input.yaml);
+      } else if (input.definition) {
+        dsl = WorkflowDslV1Schema.parse(input.definition);
+        validateWorkflowGraph(dsl);
+      } else if (input.slugOrId) {
+        existingWf =
+          repository.getWorkflowById(input.slugOrId) ??
+          repository.getWorkflowBySlug(ctx.workspaceId, input.slugOrId, input.version);
+        if (!existingWf || existingWf.workspaceId !== ctx.workspaceId) {
+          throw new RakkoError('NOT_FOUND', `Workflow "${input.slugOrId}" not found`, { traceId: ctx.traceId });
+        }
+        dsl = existingWf.definition;
+        validateWorkflowGraph(dsl);
+      } else {
+        throw new RakkoError('INVALID_PARAMS', 'startTestRun requires definition, yaml, or slugOrId', {
+          traceId: ctx.traceId,
+        });
+      }
+
+      if (!existingWf) {
+        existingWf = repository.getWorkflowBySlug(ctx.workspaceId, dsl.metadata.slug);
+      }
+
+      const mergedInputs: Record<string, unknown> = {};
+      for (const [k, spec] of Object.entries(dsl.inputs)) {
+        if (spec.default !== undefined) mergedInputs[k] = spec.default;
+      }
+      Object.assign(mergedInputs, input.inputs ?? {});
+
+      const now = Date.now();
+      const runId = createPrefixedId(ID_PREFIXES.workflowRun, now);
+      const budgetCapMicros = input.budgetCapMicros ?? usdToMicros(dsl.limits.maxBudgetUsd);
+      repository.createRun({
+        id: runId,
+        workspaceId: ctx.workspaceId,
+        workflowId: existingWf?.id ?? 'wf_draft_test',
+        workflowSlug: dsl.metadata.slug,
+        workflowVersion: existingWf?.version ?? dsl.metadata.version,
+        ...(input.projectId ?? existingWf?.projectId ? { projectId: input.projectId ?? existingWf?.projectId } : {}),
+        workingDir: input.workingDir ?? '.',
+        ...(input.workspaceRunId ? { workspaceRunId: input.workspaceRunId } : {}),
+        rootRunId: runId,
+        callStackDepth: 0,
+        actorUserId: ctx.actorUserId,
+        isTestRun: true,
+        status: 'queued',
+        inputs: mergedInputs,
+        definitionSnapshot: dsl,
         budgetCapMicros,
         spentMicros: 0,
         previewUrls: [],
@@ -995,6 +1186,7 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
     async listRuns(ctx, input) {
       return repository.listRuns(ctx.workspaceId, {
         ...(input?.workflowSlug ? { workflowSlug: input.workflowSlug } : {}),
+        ...(input?.projectId ? { projectId: input.projectId } : {}),
         ...(input?.limit ? { limit: input.limit } : {}),
       });
     },
@@ -1078,6 +1270,26 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         throw new RakkoError('CONFLICT', `Node "${gateNodeId}" is not waiting for human approval`, {
           traceId: ctx.traceId,
         });
+      }
+
+      // Host Authority check for assigned human approvers (Stage D team mode enforces strict userId/role match; Solo owner may test-approve)
+      const gateInput = (gateStep.input && typeof gateStep.input === 'object' ? gateStep.input : {}) as Record<string, unknown>;
+      const assignedUserIds = Array.isArray(gateInput.approverUserIds)
+        ? gateInput.approverUserIds.filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : [];
+      const assignedRoles = Array.isArray(gateInput.approverRoles)
+        ? gateInput.approverRoles.filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : [];
+      if (ctx.actorRole !== 'owner') {
+        const userOk = assignedUserIds.length === 0 || assignedUserIds.includes(ctx.actorUserId);
+        const roleOk = assignedRoles.length === 0 || assignedRoles.includes(ctx.actorRole);
+        if (!userOk && !roleOk) {
+          throw new RakkoError(
+            'FORBIDDEN',
+            `User "${ctx.actorUserId}" (${ctx.actorRole}) is not an assigned approver for gate "${gateNodeId}"`,
+            { traceId: ctx.traceId },
+          );
+        }
       }
 
       if (input.decision === 'reject_to_node') {
@@ -1272,16 +1484,25 @@ export function registerWorkflowOrchestratorEndpoints(
       .object({
         definition: WorkflowDslV1Schema.optional(),
         yaml: z.string().optional(),
+        projectId: z.string().optional(),
         name: z.string().optional(),
         visibility: WorkflowVisibilitySchema.optional(),
         publish: z.boolean().optional(),
+        verifiedRunId: z.string().optional(),
       })
       .parse(raw);
     return service.saveWorkflow(ctx, input);
   });
 
   registry.register('workflow-orchestrator', 'listWorkflows', (ctx, raw) => {
-    const input = z.object({ includeAllVersions: z.boolean().optional() }).optional().parse(raw);
+    const input = z
+      .object({
+        includeAllVersions: z.boolean().optional(),
+        projectId: z.string().optional(),
+        includeGlobal: z.boolean().optional(),
+      })
+      .optional()
+      .parse(raw);
     return service.listWorkflows(ctx, input);
   });
 
@@ -1296,7 +1517,7 @@ export function registerWorkflowOrchestratorEndpoints(
   });
 
   registry.register('workflow-orchestrator', 'publishWorkflow', (ctx, raw) => {
-    const input = z.object({ workflowId: z.string().min(1) }).parse(raw);
+    const input = z.object({ workflowId: z.string().min(1), verifiedRunId: z.string().optional() }).parse(raw);
     return service.publishWorkflow(ctx, input);
   });
 
@@ -1327,6 +1548,23 @@ export function registerWorkflowOrchestratorEndpoints(
     return service.startRun(ctx, input);
   });
 
+  registry.register('workflow-orchestrator', 'startTestRun', (ctx, raw) => {
+    const input = z
+      .object({
+        definition: WorkflowDslV1Schema.optional(),
+        yaml: z.string().optional(),
+        slugOrId: z.string().optional(),
+        version: z.number().int().positive().optional(),
+        inputs: z.record(z.unknown()).optional(),
+        projectId: z.string().optional(),
+        workingDir: z.string().optional(),
+        workspaceRunId: z.string().optional(),
+        budgetCapMicros: z.number().int().nonnegative().optional(),
+      })
+      .parse(raw);
+    return service.startTestRun(ctx, input);
+  });
+
   registry.register('workflow-orchestrator', 'getRun', (ctx, raw) => {
     const input = z.object({ runId: z.string().min(1) }).parse(raw);
     return service.getRun(ctx, input);
@@ -1334,7 +1572,11 @@ export function registerWorkflowOrchestratorEndpoints(
 
   registry.register('workflow-orchestrator', 'listRuns', (ctx, raw) => {
     const input = z
-      .object({ workflowSlug: z.string().optional(), limit: z.number().int().positive().max(100).optional() })
+      .object({
+        workflowSlug: z.string().optional(),
+        projectId: z.string().optional(),
+        limit: z.number().int().positive().max(100).optional(),
+      })
       .optional()
       .parse(raw);
     return service.listRuns(ctx, input);

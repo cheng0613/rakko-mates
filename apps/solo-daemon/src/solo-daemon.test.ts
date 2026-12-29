@@ -782,4 +782,131 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Stage B2.5: enforces Flow Copilot host bridge (/api/copilot/*), Reuse-First teammates, Wiki bridge, and test-run verification', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b25-copilot-'));
+    const workDir = path.join(tmpDir, 'proj');
+    fs.mkdirSync(workDir, { recursive: true });
+    const daemon = await createSoloDaemon({ dataDir: tmpDir });
+
+    try {
+      const ctx = daemon.db.createRequestContext('tr_b25_e2e');
+      const proj = await daemon.workspaceNode.registerProject(ctx, {
+        name: '订单审批系统',
+        sourceKind: 'local_dir',
+        rootPath: workDir,
+        preferredMode: 'workflow',
+        deploymentTarget: 'cloud_ready',
+      });
+      expect(proj.preferredMode).toBe('workflow');
+      expect(proj.deploymentTarget).toBe('cloud_ready');
+      await daemon.knowledgeMemory.wikiEnsureIndex(ctx, { projectId: proj.id, projectName: proj.name });
+
+      // Existing expert created outside in chat (Workspace pool)
+      await daemon.identityTeam.upsertTeammate(ctx, {
+        slug: 'coding-expert',
+        displayName: '外部编码专家',
+        kind: 'ai',
+        roleCategory: 'developer',
+        personaPrompt: '专注高质量代码实现',
+      });
+
+      // Normal chat session MUST be blocked from calling /api/copilot/*
+      const normalSes = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Normal Chat',
+        workingDir: workDir,
+        projectId: proj.id,
+      });
+      const normalTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: normalSes.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+      const blockedRes = await fetch(`${daemon.baseUrl}/api/copilot/teammates/list`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': normalTok },
+        body: '{}',
+      });
+      expect(blockedRes.status).toBe(403);
+
+      // Flow Copilot session can list/reuse existing teammates, create missing human approver, apply draft, and test-run!
+      const copilotSes = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Flow Copilot',
+        workingDir: workDir,
+        projectId: proj.id,
+        sessionKind: 'flow_copilot',
+      });
+      const cpTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: copilotSes.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      const callCp = async (endpoint: string, body: Record<string, unknown>) => {
+        const res = await fetch(`${daemon.baseUrl}/api/copilot${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()) as { ok: boolean; result?: any; error?: any };
+      };
+
+      // 1. Reuse-First lookup finds coding-expert
+      const listed = await callCp('/teammates/list', { query: '编码' });
+      expect(listed.ok).toBe(true);
+      expect(listed.result.teammates.some((t: any) => t.slug === 'coding-expert')).toBe(true);
+
+      // 2. Create missing human approver teammate (auto-bound to project)
+      const createdHuman = await callCp('/teammates/create', {
+        slug: 'li-reviewer',
+        displayName: '李工（发布审批）',
+        kind: 'human',
+        humanProfile: { email: 'li@example.com', title: 'Release Owner' },
+      });
+      expect(createdHuman.ok).toBe(true);
+      expect(createdHuman.result.boundToProject).toBe(true);
+
+      // 3. Apply draft onto canvas -> emits workflow.draft.proposed event & auto-binds reused coding-expert
+      const applied = await callCp('/workflow/apply-draft', {
+        summary: '复用外部编码专家并新增李工审批节点',
+        reusedTeammateSlugs: ['coding-expert'],
+        createdTeammateSlugs: ['li-reviewer'],
+        dsl: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'order-approval-sop', name: '订单研发审批流' },
+          nodes: [
+            { id: 'check_env', type: 'deterministic', label: '环境校验', config: { kind: 'script', command: 'echo ok' } },
+            { id: 'li_gate', type: 'human_gate', label: '李工审核', config: { approverTeammateSlugs: ['li-reviewer'] } },
+          ],
+          edges: [{ from: 'check_env', to: 'li_gate' }],
+        },
+      });
+      expect(applied.ok).toBe(true);
+      expect(applied.result.nodeCount).toBe(2);
+
+      const events = await daemon.sessionRuntime.listEvents(ctx, { sessionId: copilotSes.id, afterSeq: 0 });
+      expect(events.some((e) => e.topic === 'workflow.draft.proposed')).toBe(true);
+      const projTms = await daemon.identityTeam.listProjectTeammates(ctx, { projectId: proj.id });
+      expect(projTms.map((x) => x.teammate.slug).sort()).toEqual(['coding-expert', 'li-reviewer']);
+
+      // 4. Test-run via Copilot hits deterministic script -> pauses cleanly at li_gate!
+      const testRes = await callCp('/workflow/test-run', {});
+      expect(testRes.ok).toBe(true);
+      expect(testRes.result.status).toBe('waiting_human');
+      expect(testRes.result.pendingGateNodeId).toBe('li_gate');
+
+      // 5. Copilot writes flow spec into shared Project LLM Wiki via /api/km/wiki/write
+      const wikiRes = await fetch(`${daemon.baseUrl}/api/km/wiki/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({
+          path: 'wiki/workflows.md',
+          content: '# SOP 规范\n订单流程由 @coding-expert 实现并由 @li-reviewer 审批。',
+        }),
+      });
+      expect(wikiRes.status).toBe(200);
+      const readWiki = await daemon.knowledgeMemory.wikiRead(ctx, { projectId: proj.id, path: 'wiki/workflows.md' });
+      expect(readWiki.content).toContain('@li-reviewer');
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

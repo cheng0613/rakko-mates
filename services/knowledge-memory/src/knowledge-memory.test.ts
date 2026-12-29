@@ -774,4 +774,77 @@ process.stdin.on('data', (chunk) => {
       repo.close();
     }
   });
+
+  it('B2.5: manages Project LLM Wiki (raw/ + wiki/ + log.md), enforces teammate write paths, lints [[links]], and exports .rakko/wiki', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-wiki-test-'));
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const svc = createKnowledgeMemoryService({ repository: repo, assetsRootDir: path.join(tmpDir, 'blobs') });
+    const ctx = makeCtx();
+    const projectId = 'prj_wiki_demo';
+
+    try {
+      // 1. Initialize wiki/index.md + upload raw/ asset
+      const idx = await svc.wikiEnsureIndex(ctx, { projectId, projectName: '结算中心' });
+      expect(idx.path).toBe('wiki/index.md');
+      expect(idx.links).toContain('architecture');
+
+      const rawAsset = await svc.assetPut(ctx, {
+        projectId,
+        name: 'billing-spec.md',
+        kind: 'document',
+        textContent: '# Billing Spec\nAll amounts use integer micro-USD.',
+        indexInKb: true,
+      });
+
+      // 2. Teammate write path enforcement: api-dev can only write wiki/api/**
+      await expect(
+        svc.wikiWrite(ctx, {
+          projectId,
+          path: 'wiki/architecture.md',
+          content: '# Illegal write',
+          teammateSlug: 'api-dev',
+          allowedWritePaths: ['wiki/api/**'],
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      const apiPage = await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/api/orders.md',
+        content: `# Orders API\n参见 [[architecture]] 与原始文档 ${rawAsset.uri}`,
+        teammateSlug: 'api-dev',
+        allowedWritePaths: ['wiki/api/**'],
+      });
+      expect(apiPage.created).toBe(true);
+      expect(apiPage.page.sourceAssetUris).toEqual([rawAsset.uri]);
+
+      // 3. FTS5 search finds Chinese & English wiki content
+      const hits = await svc.wikiSearch(ctx, { projectId, query: 'Orders' });
+      expect(hits.some((h) => h.path === 'wiki/api/orders.md')).toBe(true);
+
+      // 4. Lint detects broken [[architecture]] link and orphan wiki/api/orders.md
+      const lint = await svc.wikiLint(ctx, { projectId });
+      expect(lint.issues.some((i) => i.kind === 'broken_link' && i.target === 'architecture')).toBe(true);
+      expect(lint.issues.some((i) => i.kind === 'orphan_page' && i.pagePath === 'wiki/api/orders.md')).toBe(true);
+      expect(lint.issues.some((i) => i.kind === 'unreferenced_asset')).toBe(false);
+
+      // 5. Prompt index stays <= 3KB and includes Project LLM Wiki header
+      const promptBlock = await svc.wikiGetPromptIndex(ctx, { projectId, maxBytes: 3072 });
+      expect(promptBlock.bytes).toBeLessThanOrEqual(3072);
+      expect(promptBlock.promptBlock).toContain('wiki/index.md');
+      expect(promptBlock.promptBlock).toContain('wiki/api/orders.md');
+
+      // 6. Export mirror to .rakko/wiki writes markdown pages, log.md, and raw/manifest.json
+      const exp = await svc.wikiExportToDir(ctx, { projectId, targetDir: tmpDir });
+      expect(exp.pagesWritten).toBe(2);
+      expect(exp.assetsManifestCount).toBe(1);
+      expect(fs.existsSync(path.join(tmpDir, '.rakko', 'wiki', 'index.md'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, '.rakko', 'wiki', 'api', 'orders.md'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, '.rakko', 'wiki', 'log.md'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, '.rakko', 'wiki', 'raw', 'manifest.json'))).toBe(true);
+      expect((await svc.wikiLog(ctx, { projectId })).length).toBeGreaterThanOrEqual(4);
+    } finally {
+      repo.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

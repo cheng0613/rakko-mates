@@ -118,6 +118,19 @@ export class WorkflowOrchestratorRepository {
         created_at_ms INTEGER NOT NULL
       );
     `);
+
+    const safeAlter = (sql: string) => {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Column already exists
+      }
+    };
+    safeAlter('ALTER TABLE wf_definitions ADD COLUMN project_id TEXT');
+    safeAlter('ALTER TABLE wf_definitions ADD COLUMN last_verified_run_id TEXT');
+    safeAlter('ALTER TABLE wf_definitions ADD COLUMN last_verified_at_ms INTEGER');
+    safeAlter('ALTER TABLE wf_runs ADD COLUMN is_test_run INTEGER NOT NULL DEFAULT 0');
+    safeAlter('ALTER TABLE wf_step_runs ADD COLUMN session_id TEXT');
   }
 
   private mapDefRow(r: Record<string, unknown>): WorkflowRecord {
@@ -125,6 +138,7 @@ export class WorkflowOrchestratorRepository {
       id: String(r.id),
       orgId: String(r.org_id),
       workspaceId: String(r.workspace_id),
+      ...(r.project_id ? { projectId: String(r.project_id) } : {}),
       slug: String(r.slug),
       name: String(r.name),
       version: Number(r.version),
@@ -136,6 +150,10 @@ export class WorkflowOrchestratorRepository {
       status: String(r.status) as WorkflowDefinitionStatus,
       visibility: String(r.visibility) as WorkflowVisibility,
       definition: JSON.parse(String(r.definition_json)) as WorkflowDslV1,
+      ...(r.last_verified_run_id ? { lastVerifiedRunId: String(r.last_verified_run_id) } : {}),
+      ...(r.last_verified_at_ms !== null && r.last_verified_at_ms !== undefined
+        ? { lastVerifiedAtMs: Number(r.last_verified_at_ms) }
+        : {}),
       createdBy: String(r.created_by),
       createdAtMs: Number(r.created_at_ms),
       updatedAtMs: Number(r.updated_at_ms),
@@ -157,6 +175,7 @@ export class WorkflowOrchestratorRepository {
       rootRunId: String(r.root_run_id),
       callStackDepth: Number(r.call_stack_depth),
       actorUserId: String(r.actor_user_id),
+      isTestRun: Number(r.is_test_run ?? 0) === 1,
       status: String(r.status) as WorkflowRunStatus,
       inputs: JSON.parse(String(r.inputs_json ?? '{}')) as Record<string, unknown>,
       definitionSnapshot: JSON.parse(String(r.definition_snapshot_json)) as WorkflowDslV1,
@@ -180,6 +199,7 @@ export class WorkflowOrchestratorRepository {
       nodeType: String(r.node_type) as WorkflowNodeType,
       attempt: Number(r.attempt),
       status: String(r.status) as WorkflowStepStatus,
+      ...(r.session_id ? { sessionId: String(r.session_id) } : {}),
       ...(r.reused_from_step_id ? { reusedFromStepId: String(r.reused_from_step_id) } : {}),
       ...(r.input_json !== null && r.input_json !== undefined ? { input: JSON.parse(String(r.input_json)) } : {}),
       ...(r.output_json !== null && r.output_json !== undefined ? { output: JSON.parse(String(r.output_json)) } : {}),
@@ -194,12 +214,15 @@ export class WorkflowOrchestratorRepository {
   saveWorkflow(input: {
     orgId: string;
     workspaceId: string;
+    projectId?: string;
     slug: string;
     name: string;
     driver: WorkflowDriver;
     status: WorkflowDefinitionStatus;
     visibility: WorkflowVisibility;
     definition: WorkflowDslV1;
+    lastVerifiedRunId?: string;
+    lastVerifiedAtMs?: number;
     createdBy: string;
     nowMs: number;
   }): WorkflowRecord {
@@ -224,14 +247,16 @@ export class WorkflowOrchestratorRepository {
     this.db
       .prepare(
         `INSERT INTO wf_definitions(
-           id, org_id, workspace_id, slug, name, version, driver, is_default, shadow_version,
-           status, visibility, definition_json, created_by, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?, ?, ?)`,
+           id, org_id, workspace_id, project_id, slug, name, version, driver, is_default, shadow_version,
+           status, visibility, definition_json, last_verified_run_id, last_verified_at_ms,
+           created_by, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.orgId,
         input.workspaceId,
+        input.projectId ?? null,
         input.slug,
         input.name,
         version,
@@ -239,6 +264,8 @@ export class WorkflowOrchestratorRepository {
         input.status,
         input.visibility,
         JSON.stringify(normalizedDef),
+        input.lastVerifiedRunId ?? null,
+        input.lastVerifiedAtMs ?? null,
         input.createdBy,
         input.nowMs,
         input.nowMs,
@@ -267,10 +294,29 @@ export class WorkflowOrchestratorRepository {
     return row ? this.mapDefRow(row) : undefined;
   }
 
-  listWorkflows(workspaceId: string, opts?: { includeAllVersions?: boolean }): WorkflowRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM wf_definitions WHERE workspace_id = ? ORDER BY slug ASC, is_default DESC, version DESC')
-      .all(workspaceId) as Record<string, unknown>[];
+  listWorkflows(
+    workspaceId: string,
+    opts?: { includeAllVersions?: boolean; projectId?: string; includeGlobal?: boolean },
+  ): WorkflowRecord[] {
+    const rows = opts?.projectId
+      ? opts.includeGlobal
+        ? (this.db
+            .prepare(
+              `SELECT * FROM wf_definitions
+               WHERE workspace_id = ? AND (project_id = ? OR project_id IS NULL)
+               ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, slug ASC, is_default DESC, version DESC`,
+            )
+            .all(workspaceId, opts.projectId, opts.projectId) as Record<string, unknown>[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM wf_definitions
+               WHERE workspace_id = ? AND project_id = ?
+               ORDER BY slug ASC, is_default DESC, version DESC`,
+            )
+            .all(workspaceId, opts.projectId) as Record<string, unknown>[])
+      : (this.db
+          .prepare('SELECT * FROM wf_definitions WHERE workspace_id = ? ORDER BY slug ASC, is_default DESC, version DESC')
+          .all(workspaceId) as Record<string, unknown>[]);
     const mapped = rows.map((r) => this.mapDefRow(r));
     if (opts?.includeAllVersions) return mapped;
     const seen = new Set<string>();
@@ -283,8 +329,28 @@ export class WorkflowOrchestratorRepository {
     return out;
   }
 
-  updateWorkflowStatus(id: string, status: WorkflowDefinitionStatus, nowMs: number): WorkflowRecord | undefined {
-    this.db.prepare('UPDATE wf_definitions SET status = ?, updated_at_ms = ? WHERE id = ?').run(status, nowMs, id);
+  updateWorkflowStatus(
+    id: string,
+    status: WorkflowDefinitionStatus,
+    nowMs: number,
+    verifiedRunId?: string,
+  ): WorkflowRecord | undefined {
+    if (verifiedRunId) {
+      this.db
+        .prepare(
+          'UPDATE wf_definitions SET status = ?, last_verified_run_id = ?, last_verified_at_ms = ?, updated_at_ms = ? WHERE id = ?',
+        )
+        .run(status, verifiedRunId, nowMs, nowMs, id);
+    } else {
+      this.db.prepare('UPDATE wf_definitions SET status = ?, updated_at_ms = ? WHERE id = ?').run(status, nowMs, id);
+    }
+    return this.getWorkflowById(id);
+  }
+
+  markWorkflowVerified(id: string, runId: string, nowMs: number): WorkflowRecord | undefined {
+    this.db
+      .prepare('UPDATE wf_definitions SET last_verified_run_id = ?, last_verified_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+      .run(runId, nowMs, nowMs, id);
     return this.getWorkflowById(id);
   }
 
@@ -307,17 +373,19 @@ export class WorkflowOrchestratorRepository {
     return Number(res.changes) > 0;
   }
 
-  createRun(input: Omit<WorkflowRunRecord, 'id' | 'updatedAtMs'> & { id?: string }): WorkflowRunRecord {
+  createRun(
+    input: Omit<WorkflowRunRecord, 'id' | 'updatedAtMs' | 'isTestRun'> & { id?: string; isTestRun?: boolean },
+  ): WorkflowRunRecord {
     const id = input.id ?? createPrefixedId(ID_PREFIXES.workflowRun, input.startedAtMs);
     this.db
       .prepare(
         `INSERT INTO wf_runs(
            id, workspace_id, workflow_id, workflow_slug, workflow_version, project_id, working_dir,
            workspace_run_id, parent_run_id, replay_from_node_id, root_run_id, call_stack_depth,
-           actor_user_id, status, inputs_json, definition_snapshot_json, budget_cap_micros,
+           actor_user_id, is_test_run, status, inputs_json, definition_snapshot_json, budget_cap_micros,
            spent_micros, preview_urls_json, preview_asset_uris_json, pending_gate_node_id, error,
            started_at_ms, finished_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -333,6 +401,7 @@ export class WorkflowOrchestratorRepository {
         input.rootRunId || id,
         input.callStackDepth,
         input.actorUserId,
+        input.isTestRun ? 1 : 0,
         input.status,
         JSON.stringify(input.inputs ?? {}),
         JSON.stringify(input.definitionSnapshot),
@@ -356,18 +425,35 @@ export class WorkflowOrchestratorRepository {
     return row ? this.mapRunRow(row) : undefined;
   }
 
-  listRuns(workspaceId: string, opts?: { workflowSlug?: string; limit?: number }): WorkflowRunRecord[] {
+  listRuns(workspaceId: string, opts?: { workflowSlug?: string; projectId?: string; limit?: number }): WorkflowRunRecord[] {
     const limit = opts?.limit ?? 30;
-    const rows = opts?.workflowSlug
-      ? (this.db
-          .prepare(
-            `SELECT * FROM wf_runs WHERE workspace_id = ? AND workflow_slug = ?
-             ORDER BY started_at_ms DESC LIMIT ?`,
-          )
-          .all(workspaceId, opts.workflowSlug, limit) as Record<string, unknown>[])
-      : (this.db
-          .prepare('SELECT * FROM wf_runs WHERE workspace_id = ? ORDER BY started_at_ms DESC LIMIT ?')
-          .all(workspaceId, limit) as Record<string, unknown>[]);
+    let rows: Record<string, unknown>[];
+    if (opts?.workflowSlug && opts?.projectId) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM wf_runs WHERE workspace_id = ? AND workflow_slug = ? AND project_id = ?
+           ORDER BY started_at_ms DESC LIMIT ?`,
+        )
+        .all(workspaceId, opts.workflowSlug, opts.projectId, limit) as Record<string, unknown>[];
+    } else if (opts?.workflowSlug) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM wf_runs WHERE workspace_id = ? AND workflow_slug = ?
+           ORDER BY started_at_ms DESC LIMIT ?`,
+        )
+        .all(workspaceId, opts.workflowSlug, limit) as Record<string, unknown>[];
+    } else if (opts?.projectId) {
+      rows = this.db
+        .prepare(
+          `SELECT * FROM wf_runs WHERE workspace_id = ? AND project_id = ?
+           ORDER BY started_at_ms DESC LIMIT ?`,
+        )
+        .all(workspaceId, opts.projectId, limit) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare('SELECT * FROM wf_runs WHERE workspace_id = ? ORDER BY started_at_ms DESC LIMIT ?')
+        .all(workspaceId, limit) as Record<string, unknown>[];
+    }
     return rows.map((r) => this.mapRunRow(r));
   }
 
@@ -421,9 +507,9 @@ export class WorkflowOrchestratorRepository {
     this.db
       .prepare(
         `INSERT INTO wf_step_runs(
-           id, run_id, node_id, node_type, attempt, status, reused_from_step_id,
+           id, run_id, node_id, node_type, attempt, status, session_id, reused_from_step_id,
            input_json, output_json, error, preview_asset_uris_json, cost_micros, started_at_ms, finished_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -432,6 +518,7 @@ export class WorkflowOrchestratorRepository {
         input.nodeType,
         input.attempt,
         input.status,
+        input.sessionId ?? null,
         input.reusedFromStepId ?? null,
         input.input !== undefined ? JSON.stringify(input.input) : null,
         input.output !== undefined ? JSON.stringify(input.output) : null,
@@ -449,6 +536,7 @@ export class WorkflowOrchestratorRepository {
     stepId: string,
     patch: {
       status?: WorkflowStepStatus;
+      sessionId?: string | null;
       output?: unknown;
       error?: string | null;
       previewAssetUris?: string[];
@@ -464,11 +552,12 @@ export class WorkflowOrchestratorRepository {
     this.db
       .prepare(
         `UPDATE wf_step_runs SET
-           status = ?, output_json = ?, error = ?, preview_asset_uris_json = ?, cost_micros = ?, finished_at_ms = ?
+           status = ?, session_id = ?, output_json = ?, error = ?, preview_asset_uris_json = ?, cost_micros = ?, finished_at_ms = ?
          WHERE id = ?`,
       )
       .run(
         patch.status ?? cur.status,
+        patch.sessionId === null ? null : (patch.sessionId ?? cur.sessionId ?? null),
         patch.output !== undefined ? JSON.stringify(patch.output) : (cur.output !== undefined ? JSON.stringify(cur.output) : null),
         patch.error === null ? null : (patch.error ?? cur.error ?? null),
         JSON.stringify(patch.previewAssetUris ?? cur.previewAssetUris),
