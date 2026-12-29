@@ -38,6 +38,8 @@ export const ID_PREFIXES = {
   mcpServer: 'mcp_',
   projectAsset: 'ast_',
   contextEntry: 'ctx_',
+  orcaReport: 'rpt_',
+  orcaSavedTeam: 'stm_',
 } as const;
 
 export type IdEntity = keyof typeof ID_PREFIXES;

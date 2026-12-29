@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ID_PREFIXES, createPrefixedId, type RequestContext } from '@rakko/contracts';
+import {
+  ID_PREFIXES,
+  ORCA_LEAD_TOOL_NAMES,
+  ORCA_WORKER_TOOL_NAMES,
+  createPrefixedId,
+  type RequestContext,
+} from '@rakko/contracts';
 import { HttpRpcTransport } from '@rakko/service-kit';
 import {
   AgentStartupStoppedError,
@@ -366,11 +372,17 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
     const ctx = makeCtx();
 
     try {
-      // Verify Pi bridge extension exposes image input, before_agent_start, and ask_user_question_async
+      // Verify Pi bridge extension exposes image input, before_agent_start, ask_user_question_async, and CT-02 Orca tools
       const bridgeSrc = buildPiBridgeExtensionSource('standard');
       expect(bridgeSrc).toContain('input: ["text", "image"]');
       expect(bridgeSrc).toContain('before_agent_start');
       expect(bridgeSrc).toContain('ask_user_question_async');
+      for (const toolName of ORCA_LEAD_TOOL_NAMES) {
+        expect(bridgeSrc).toContain(`"${toolName}"`);
+      }
+      for (const toolName of ORCA_WORKER_TOOL_NAMES) {
+        expect(bridgeSrc).toContain(`"${toolName}"`);
+      }
 
       const s = await svc1.createSession(ctx, {
         title: 'Stage A1 Session',

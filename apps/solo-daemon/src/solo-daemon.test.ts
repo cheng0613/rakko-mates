@@ -586,4 +586,108 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Stage B1 (CT-01 / CT-02 / CT-10): enforces Host Authority on /api/orca/* endpoints and hard-blocks Orca Worker memory writes via /api/km/*', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b1-daemon-'));
+    const workDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const daemon = await createSoloDaemon({ dataDir: path.join(tmpDir, 'data'), port: 0, sandboxPort: 0 });
+    const ctx = daemon.db.createRequestContext('tr_b1_e2e');
+    try {
+      const leadSes = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Orca Lead Session',
+        harness: 'pi',
+        workingDir: workDir,
+      });
+      const leadTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: leadSes.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      // 1. Lead starts team & creates 1 Pi worker via /api/orca/lead/*
+      const startRes = await fetch(`${daemon.baseUrl}/api/orca/lead/start_team`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': leadTok },
+        body: JSON.stringify({ title: 'Pi Squad' }),
+      });
+      expect(startRes.status).toBe(200);
+      const startJson = (await startRes.json()) as { ok: boolean; result: { team: { id: string } } };
+      expect(startJson.ok).toBe(true);
+      expect(startJson.result.team.id).toMatch(/^tm_/);
+
+      const createRes = await fetch(`${daemon.baseUrl}/api/orca/lead/create_workers`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': leadTok },
+        body: JSON.stringify({
+          workers: [{ role: 'developer', label: 'dev-pi', harness: 'pi', worktreeMode: 'shared_root' }],
+        }),
+      });
+      expect(createRes.status).toBe(200);
+      const createJson = (await createRes.json()) as {
+        ok: boolean;
+        result: { created: Array<{ worker: { id: string; sessionId: string } }> };
+      };
+      const worker = createJson.result.created[0]!.worker;
+
+      const workerTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: worker.sessionId, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      // 2. CT-10: Orca Worker attempting to write long-term memory MUST be hard-blocked with 403 MEMORY_WRITE_FORBIDDEN_FOR_WORKER
+      const memWriteRes = await fetch(`${daemon.baseUrl}/api/km/memory/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({
+          scope: 'project',
+          type: 'project',
+          name: 'worker-attempt',
+          title: 'Illegal Write',
+          description: 'Should be blocked',
+          body: 'Workers are read-only for long-term memory.',
+        }),
+      });
+      expect(memWriteRes.status).toBe(403);
+      const memWriteJson = (await memWriteRes.json()) as { ok: boolean; error: { code: string } };
+      expect(memWriteJson.error.code).toBe('MEMORY_WRITE_FORBIDDEN_FOR_WORKER');
+
+      // Worker CAN still read/search long-term memory
+      const memSearchRes = await fetch(`${daemon.baseUrl}/api/km/memory/search`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ query: 'anything' }),
+      });
+      expect(memSearchRes.status).toBe(200);
+
+      // 3. CT-01: Worker calling Lead-only /api/orca/lead/start_team MUST be rejected with 403
+      const escalatedRes = await fetch(`${daemon.baseUrl}/api/orca/lead/start_team`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ title: 'Rogue Team' }),
+      });
+      expect(escalatedRes.status).toBe(403);
+
+      // 4. CT-01: Worker spoofing workerId on /api/orca/worker/send-to-lead MUST be rejected with 403
+      const spoofRes = await fetch(`${daemon.baseUrl}/api/orca/worker/send-to-lead`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ workerId: 'wrk_spoofed', message: 'Fake report' }),
+      });
+      expect(spoofRes.status).toBe(403);
+
+      // 5. Legitimate Worker report via /api/orca/worker/send-to-lead succeeds and produces rpt_ report
+      const reportRes = await fetch(`${daemon.baseUrl}/api/orca/worker/send-to-lead`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ message: 'Task completed cleanly.', statusHint: 'in_review' }),
+      });
+      expect(reportRes.status).toBe(200);
+      const reportJson = (await reportRes.json()) as { ok: boolean; result: { reportId: string; reportFulfilled: boolean } };
+      expect(reportJson.ok).toBe(true);
+      expect(reportJson.result.reportId).toMatch(/^rpt_/);
+      expect(reportJson.result.reportFulfilled).toBe(true);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
