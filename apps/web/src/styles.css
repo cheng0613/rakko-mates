@@ -2510,6 +2510,16 @@
   display: flex;
   flex-direction: column;
 }
+.rk-popover.rk-popover-anchored {
+  position: fixed;
+  bottom: auto;
+  right: auto;
+  z-index: 85;
+  overflow-y: auto;
+}
+.rk-popover.rk-popover-anchored.rk-model-popover {
+  overflow: hidden;
+}
 .rk-at-menu {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -2767,6 +2777,7 @@
 }
 .rk-mp-footer {
   height: 40px;
+  flex-shrink: 0;
   border-top: 1px solid var(--border-subtle);
   padding: 0 14px;
   display: flex;
