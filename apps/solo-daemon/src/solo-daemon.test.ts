@@ -904,6 +904,69 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       expect(wikiRes.status).toBe(200);
       const readWiki = await daemon.knowledgeMemory.wikiRead(ctx, { projectId: proj.id, path: 'wiki/workflows.md' });
       expect(readWiki.content).toContain('@li-reviewer');
+
+      // 6. B2.6: Copilot lists reusable workflows & real capabilities; Wiki history/diff/context locate & gate evidence work end-to-end
+      await daemon.workflowOrchestrator.saveWorkflow(ctx, {
+        projectId: proj.id,
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'reusable-check', name: '通用校验子流', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 300, maxBudgetUsd: 2, maxCallDepth: 3, maxSteps: 10 },
+          inputs: {},
+          nodes: [{ id: 'ok', type: 'deterministic', config: { kind: 'script', command: 'echo sub-ok' } }],
+          edges: [],
+        },
+      });
+      const cpWfs = await callCp('/workflows/list', {});
+      expect(cpWfs.ok).toBe(true);
+      expect(cpWfs.result.workflows.some((w: any) => w.slug === 'reusable-check')).toBe(true);
+
+      const cpCaps = await callCp('/capabilities/list', {});
+      expect(cpCaps.ok).toBe(true);
+      expect(Array.isArray(cpCaps.result.skills)).toBe(true);
+      expect(Array.isArray(cpCaps.result.plugins)).toBe(true);
+
+      // Update wiki v2 -> check /api/km/wiki/history, /api/km/wiki/diff, /api/km/context/locate
+      await fetch(`${daemon.baseUrl}/api/km/wiki/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({
+          path: 'wiki/workflows.md',
+          content: '# SOP 规范 v2\n新增 reusable-check 子流程与 @li-reviewer 审批。',
+          logSummary: 'Upgrade workflow wiki to v2',
+        }),
+      });
+      const histRes = await fetch(`${daemon.baseUrl}/api/km/wiki/history`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({ path: 'wiki/workflows.md' }),
+      }).then((r) => r.json()) as { ok: boolean; result: Array<{ version: number }> };
+      expect(histRes.ok).toBe(true);
+      expect(histRes.result.map((r) => r.version)).toEqual([2, 1]);
+
+      const diffRes = await fetch(`${daemon.baseUrl}/api/km/wiki/diff`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({ path: 'wiki/workflows.md', fromVersion: 1, toVersion: 2 }),
+      }).then((r) => r.json()) as { ok: boolean; result: { unifiedText: string } };
+      expect(diffRes.ok).toBe(true);
+      expect(diffRes.result.unifiedText).toContain('+新增 reusable-check');
+
+      const locateRes = await fetch(`${daemon.baseUrl}/api/km/context/locate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({ query: 'reusable-check', includeHistory: true }),
+      }).then((r) => r.json()) as { ok: boolean; result: { hits: Array<{ coordinate: string }> } };
+      expect(locateRes.ok).toBe(true);
+      expect(locateRes.result.hits.some((h) => h.coordinate === 'wiki://wiki/workflows.md@v2')).toBe(true);
+
+      // Gate review evidence works for paused test run
+      const evidence = await daemon.workflowOrchestrator.getGateReviewEvidence(ctx, { runId: testRes.result.runId });
+      expect(evidence.runId).toBe(testRes.result.runId);
+      expect(evidence.nodeId).toBe('li_gate');
     } finally {
       await daemon.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -489,18 +489,73 @@ export default function (pi: ExtensionAPI) {
       "/context/list",
     );
 
-    // Stage B2.5: Project LLM Wiki tools (shared across all project agents & SOP nodes)
+    // Stage B2.5 / B2.6: Project LLM Wiki & Versioned Context Engineering tools (shared across all project agents & SOP nodes)
     registerKmTool(
       "wiki_read",
       "Read Project Wiki Page",
-      "Read a Markdown page from the shared Project LLM Wiki (e.g. wiki/index.md, wiki/architecture.md).",
-      "wiki_read(path): read a shared project wiki page.",
+      "Read a Markdown page from the shared Project LLM Wiki (e.g. wiki/index.md, wiki/architecture.md). Pass optional version to read an immutable historical revision.",
+      "wiki_read(path, version?): read a shared project wiki page (optionally at a historical version).",
       {
         type: "object",
-        properties: { path: { type: "string" } },
+        properties: {
+          path: { type: "string" },
+          version: { type: "number" },
+        },
         required: ["path"],
       },
       "/wiki/read",
+    );
+
+    registerKmTool(
+      "wiki_history",
+      "List Project Wiki History",
+      "List immutable revision history for a specific wiki page (or across the whole project) with run/node provenance.",
+      "wiki_history(path?, limit?): inspect version history of project wiki pages.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          limit: { type: "number" },
+        },
+      },
+      "/wiki/history",
+    );
+
+    registerKmTool(
+      "wiki_diff",
+      "Diff Project Wiki Versions",
+      "Compute a line-level unified diff between two immutable versions of a project wiki page.",
+      "wiki_diff(path, fromVersion, toVersion): compare two versions of a wiki page.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          fromVersion: { type: "number" },
+          toVersion: { type: "number" },
+        },
+        required: ["path", "fromVersion", "toVersion"],
+      },
+      "/wiki/diff",
+    );
+
+    registerKmTool(
+      "project_context_locate",
+      "Locate Project Context (L0/L1/L2)",
+      "Unified fast search across Project Wiki (with 1-hop [[link]] expansion), raw/ assets, context timeline (WorkLedgers & rework lessons), and optional historical wiki revisions or pinned snapshots.",
+      "project_context_locate(query, asOfSnapshotId?, includeHistory?, expandLinks?, tags?, limit?): locate current or historical project context.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          asOfSnapshotId: { type: "string" },
+          includeHistory: { type: "boolean" },
+          expandLinks: { type: "boolean" },
+          tags: { type: "array", items: { type: "string" } },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      "/context/locate",
     );
 
     registerKmTool(
@@ -946,6 +1001,20 @@ export default function (pi: ExtensionAPI) {
         required: ["slug", "displayName"],
       },
       "/teammates/create",
+    );
+
+    registerCopilotTool(
+      "copilot_list_workflows",
+      "List existing saved/verified SOP workflows available to embed as reusable sub_workflow nodes (Reuse-First).",
+      { type: "object", properties: { verifiedOnly: { type: "boolean" } } },
+      "/workflows/list",
+    );
+
+    registerCopilotTool(
+      "copilot_list_capabilities",
+      "List real installed Skills, approved External MCP Tools, and installed Hosted Apps/Plugins so you can attach accurate capabilityOverlay items to SOP nodes.",
+      { type: "object", properties: {} },
+      "/capabilities/list",
     );
 
     registerCopilotTool(

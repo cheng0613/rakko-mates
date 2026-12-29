@@ -34,6 +34,7 @@ export const WorkflowNodeUiSchema = z.object({
 
 export const WORKFLOW_NODE_TYPES = [
   'teammate_agent',
+  'sub_workflow',
   'orca_team',
   'dify_app',
   'cua_action',
@@ -44,6 +45,39 @@ export const WORKFLOW_NODE_TYPES = [
 
 export const WorkflowNodeTypeSchema = z.enum(WORKFLOW_NODE_TYPES);
 export type WorkflowNodeType = z.infer<typeof WorkflowNodeTypeSchema>;
+
+/** B2.6-B: Node-level capability overlay applied on top of a base Teammate profile. */
+export const WorkflowCapabilityOverlaySchema = z.object({
+  extraSkills: z.array(z.string().min(1)).default([]),
+  disabledSkills: z.array(z.string().min(1)).default([]),
+  extraMcpTools: z.array(z.string().min(1)).default([]),
+  extraPlugins: z.array(z.string().min(1)).default([]),
+  permissionMode: z.enum(['read-only', 'workspace-write', 'full-access']).optional(),
+  worktreeMode: z.enum(['shared_root', 'isolated_worktree', 'cua_sandbox']).optional(),
+  modelGroup: z.string().min(1).optional(),
+  promptAppendix: z.string().optional(),
+});
+export type WorkflowCapabilityOverlay = z.infer<typeof WorkflowCapabilityOverlaySchema>;
+
+/** B2.6-C: SOP-level Context Engineering policy (L0/L1/L2 pinning & auto-snapshots). */
+export const WorkflowContextPolicySchema = z.object({
+  pinnedWikiPaths: z.array(z.string().min(1)).default([]),
+  snapshotMode: z.enum(['live_latest', 'pin_on_run_start']).default('live_latest'),
+  maxContextTokens: z.number().int().positive().default(6000),
+  autoSnapshotOnComplete: z.boolean().default(true),
+});
+export type WorkflowContextPolicy = z.infer<typeof WorkflowContextPolicySchema>;
+
+/** B2.6-C: Node-level Context Engineering policy (Select / Isolate / Write / Compress). */
+export const WorkflowNodeContextConfigSchema = z.object({
+  readWikiPaths: z.array(z.string().min(1)).default([]),
+  upstreamMode: z.enum(['full', 'summary_and_assets', 'selected_nodes']).default('full'),
+  upstreamNodeIds: z.array(z.string().min(1)).default([]),
+  injectReworkLessons: z.boolean().default(true),
+  writeWikiPath: z.string().min(1).optional(),
+  maxContextTokens: z.number().int().positive().optional(),
+});
+export type WorkflowNodeContextConfig = z.infer<typeof WorkflowNodeContextConfigSchema>;
 
 export const WorkflowNodeSchema = z.object({
   id: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/, 'Invalid node id'),
@@ -73,6 +107,7 @@ export const WorkflowDslV1Schema = z.object({
   }),
   triggers: z.array(WorkflowTriggerSchema).default([{ type: 'manual' }]),
   limits: WorkflowLimitsSchema.default({}),
+  contextPolicy: WorkflowContextPolicySchema.optional(),
   inputs: z.record(WorkflowInputSpecSchema).default({}),
   nodes: z.array(WorkflowNodeSchema).min(1),
   edges: z.array(WorkflowEdgeSchema).default([]),
@@ -155,6 +190,7 @@ export const WorkflowStepRunRecordSchema = z.object({
   attempt: z.number().int().positive(),
   status: WorkflowStepStatusSchema,
   sessionId: z.string().min(1).optional(),
+  childRunId: z.string().min(1).optional(),
   reusedFromStepId: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
@@ -177,6 +213,7 @@ export const WorkflowRunRecordSchema = z.object({
   workspaceRunId: z.string().optional(),
   parentRunId: z.string().optional(),
   replayFromNodeId: z.string().optional(),
+  contextSnapshotId: z.string().optional(),
   rootRunId: z.string().min(1),
   callStackDepth: z.number().int().nonnegative(),
   actorUserId: z.string().min(1),
@@ -195,3 +232,28 @@ export const WorkflowRunRecordSchema = z.object({
   updatedAtMs: z.number().int(),
 });
 export type WorkflowRunRecord = z.infer<typeof WorkflowRunRecordSchema>;
+
+/** B2.6-A: Same-screen Human Gate review evidence bundle (Git diff, previews, assets, wiki diffs). */
+export const WorkflowGateWikiChangeSchema = z.object({
+  path: z.string().min(1),
+  title: z.string().min(1),
+  version: z.number().int().positive(),
+  summary: z.string(),
+  diffPreview: z.string().optional(),
+});
+export type WorkflowGateWikiChange = z.infer<typeof WorkflowGateWikiChangeSchema>;
+
+export const WorkflowGateEvidenceSchema = z.object({
+  runId: z.string().min(1),
+  nodeId: z.string().min(1),
+  workingDir: z.string().min(1),
+  gitBranch: z.string().optional(),
+  gitDiff: z.string().default(''),
+  changedFiles: z.array(z.string()).default([]),
+  previewUrls: z.array(z.string()).default([]),
+  previewAssetUris: z.array(z.string()).default([]),
+  wikiChanges: z.array(WorkflowGateWikiChangeSchema).default([]),
+  childRunId: z.string().optional(),
+  collectedAtMs: z.number().int(),
+});
+export type WorkflowGateEvidence = z.infer<typeof WorkflowGateEvidenceSchema>;

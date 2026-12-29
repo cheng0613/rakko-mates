@@ -295,6 +295,7 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
                 worktreeMode: 'shared_root',
                 boundSkills: [],
                 allowedMcpTools: '*',
+                boundPlugins: [],
                 cuaEnabled: false,
                 readProjectMemory: true,
                 writeProjectMemory: false,
@@ -390,6 +391,192 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
       expect(saved.workflow.projectId).toBe(projectId);
       expect(saved.workflow.lastVerifiedRunId).toBe(passed.run.id);
       expect((await svc.listWorkflows(ctx, { projectId })).map((w) => w.slug)).toEqual(['verified-delivery']);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('B2.6: runs sub_workflow with child human_gate passthrough, cycle guard, single-node Pin Mock, async stream, and context snapshots', async () => {
+    const repo = new WorkflowOrchestratorRepository(':memory:');
+    const streamTopics: Array<{ runId: string; topic: string }> = [];
+    const snapshotsCreated: string[] = [];
+    const wikiWrites: Array<{ path: string; content: string }> = [];
+    const capturedPrompts: string[] = [];
+
+    const svc = createWorkflowOrchestratorService({
+      repository: repo,
+      onRunStreamEvent: (runId, topic) => streamTopics.push({ runId, topic }),
+      runtime: {
+        createContextSnapshot: async (_ctx, input) => {
+          const id = `csn_${snapshotsCreated.length + 1}`;
+          snapshotsCreated.push(`${id}:${input.label}`);
+          return { id };
+        },
+        resolveNodeContextBlock: async (_ctx, input) =>
+          `[Pinned Wiki ${input.contextSnapshotId ?? 'live'}: ${[...input.pinnedWikiPaths, ...input.readWikiPaths].join(',')}]`,
+        writeWikiFromNode: async (_ctx, input) => {
+          wikiWrites.push({ path: input.path, content: input.content });
+          return { path: input.path, version: 1 };
+        },
+        runAgentNode: async (_ctx, input) => {
+          capturedPrompts.push(input.prompt);
+          return {
+            text: `agent-out:${input.nodeId}:${input.capabilityOverlay?.extraSkills.join('+') ?? ''}`,
+            sessionId: `ses_${input.nodeId}`,
+            costMicros: 2_500,
+          };
+        },
+      },
+    });
+    const ctx = makeCtx();
+    const projectId = 'prj_b26';
+
+    try {
+      // 1. Save a reusable child SOP with a human_gate inside
+      await svc.saveWorkflow(ctx, {
+        projectId,
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'qa-sub-sop', name: 'QA 子流程', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 600, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 10 },
+          inputs: { target: { type: 'string', default: 'auth' } },
+          nodes: [
+            {
+              id: 'qa_agent',
+              type: 'teammate_agent',
+              label: 'QA 验证',
+              config: {
+                prompt: 'Verify {{ inputs.target }}',
+                capabilityOverlay: { extraSkills: ['qa-skill'], extraMcpTools: ['jira.read'], extraPlugins: ['app_qa'] },
+                contextConfig: { readWikiPaths: ['wiki/qa.md'], writeWikiPath: 'wiki/qa-report.md' },
+              },
+            },
+            {
+              id: 'qa_gate',
+              type: 'human_gate',
+              label: 'QA 签字',
+              config: { mode: 'approve_reject', approverRoles: ['owner'] },
+            },
+          ],
+          edges: [{ from: 'qa_agent', to: 'qa_gate' }],
+        },
+      });
+
+      // 2. Save parent SOP embedding qa-sub-sop + pin_on_run_start contextPolicy
+      await svc.saveWorkflow(ctx, {
+        projectId,
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'master-release', name: '主发布 SOP', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 600, maxBudgetUsd: 10, maxCallDepth: 3, maxSteps: 20 },
+          contextPolicy: {
+            pinnedWikiPaths: ['wiki/arch.md'],
+            snapshotMode: 'pin_on_run_start',
+            maxContextTokens: 6000,
+            autoSnapshotOnComplete: true,
+          },
+          inputs: { feature: { type: 'string', default: 'sso' } },
+          nodes: [
+            {
+              id: 'call_qa',
+              type: 'sub_workflow',
+              label: '调用 QA 子流程',
+              config: {
+                workflowSlug: 'qa-sub-sop',
+                inputMapping: { target: '{{ inputs.feature }}' },
+              },
+            },
+            {
+              id: 'finish_note',
+              type: 'control',
+              label: '收尾汇总',
+              config: { kind: 'pass', inputs: '{{ nodes.call_qa.output.text }}' },
+            },
+          ],
+          edges: [{ from: 'call_qa', to: 'finish_note' }],
+        },
+      });
+
+      // 3. Static cycle rejection when child tries to call parent
+      await expect(
+        svc.saveWorkflow(ctx, {
+          projectId,
+          definition: {
+            apiVersion: 'rakko.dev/v1',
+            kind: 'Workflow',
+            metadata: { slug: 'qa-sub-sop', name: 'Cyclic', version: 2, visibility: 'workspace' },
+            triggers: [{ type: 'manual' }],
+            limits: { maxDurationSec: 600, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 10 },
+            inputs: {},
+            nodes: [{ id: 'bad', type: 'sub_workflow', config: { workflowSlug: 'master-release' } }],
+            edges: [],
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'DAG_CYCLE_DETECTED' });
+
+      // 4. Start parent run -> pauses cleanly at child's human_gate!
+      const pausedParent = await svc.startRun(ctx, { slugOrId: 'master-release', projectId });
+      expect(pausedParent.run.status).toBe('waiting_human');
+      expect(pausedParent.run.pendingGateNodeId).toBe('call_qa');
+      expect(pausedParent.run.contextSnapshotId).toBe('csn_1');
+      const subStep = pausedParent.steps.find((s) => s.nodeId === 'call_qa');
+      expect(subStep?.childRunId).toBeTruthy();
+      expect(capturedPrompts[0]).toContain('[Pinned Wiki csn_1: wiki/qa.md]');
+      expect(capturedPrompts[0]).toContain('Verify sso');
+      expect(wikiWrites).toHaveLength(1);
+      expect(wikiWrites[0]?.path).toBe('wiki/qa-report.md');
+
+      // 5. Transparent approval directly on parent run -> resolves child gate & auto-completes parent downstream!
+      const finishedParent = await svc.resolveHumanGate(ctx, {
+        runId: pausedParent.run.id,
+        decision: 'approve',
+        comment: 'LGTM',
+      });
+      expect(finishedParent.run.status).toBe('succeeded');
+      expect(finishedParent.run.spentMicros).toBe(2_500);
+      expect(finishedParent.steps.some((s) => s.nodeId === 'finish_note' && s.status === 'succeeded')).toBe(true);
+      expect(snapshotsCreated.length).toBeGreaterThanOrEqual(2); // pin_on_run_start + autoSnapshotOnComplete
+      expect(streamTopics.some((e) => e.topic === 'workflow.step.updated')).toBe(true);
+
+      // 6. Single-node isolated execution with Pin Mock upstream output ($0 upstream cost)
+      const single = await svc.runSingleNode(ctx, {
+        slugOrId: 'master-release',
+        nodeId: 'finish_note',
+        pinnedOutputs: { call_qa: { text: 'mocked-qa-ok' } },
+        projectId,
+      });
+      expect(single.step.status).toBe('succeeded');
+      expect((single.step.output as { mergedInputs?: string }).mergedInputs).toBe('mocked-qa-ok');
+      expect(single.steps.find((s) => s.nodeId === 'call_qa')?.reusedFromStepId).toBe('pin_mock');
+
+      // 7. Non-blocking async test run returns immediately while driving in background
+      const asyncRun = await svc.startTestRun(ctx, {
+        slugOrId: 'master-release',
+        pinnedOutputs: { call_qa: { text: 'mocked-fast' } },
+        async: true,
+        projectId,
+      });
+      expect(['running', 'succeeded']).toContain(asyncRun.run.status);
+      await new Promise((r) => setTimeout(r, 80));
+      const settled = await svc.getRun(ctx, { runId: asyncRun.run.id });
+      expect(settled.run.status).toBe('succeeded');
+
+      // 8. Version listing & rollback
+      await svc.saveWorkflow(ctx, {
+        projectId,
+        definition: { ...pausedParent.run.definitionSnapshot, metadata: { slug: 'master-release', name: '主发布 v2', version: 2, visibility: 'workspace' } },
+      });
+      const versions = await svc.listWorkflowVersions(ctx, { slug: 'master-release' });
+      expect(versions.map((v) => v.version)).toEqual([2, 1]);
+      const rolled = await svc.rollbackWorkflowVersion(ctx, { slug: 'master-release', version: 1 });
+      expect(rolled.workflow.version).toBe(1);
+      expect(rolled.workflow.isDefault).toBe(true);
     } finally {
       repo.close();
     }

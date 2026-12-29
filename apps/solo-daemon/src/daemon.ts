@@ -86,7 +86,9 @@ import {
 } from '@rakko/service-orca-coordinator';
 import {
   WorkflowOrchestratorRepository,
+  computeAutoLayoutPositions,
   createWorkflowOrchestratorService,
+  mergeCapabilityOverlay,
   registerWorkflowOrchestratorEndpoints,
   type WorkflowOrchestratorService,
 } from '@rakko/service-workflow-orchestrator';
@@ -410,7 +412,12 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       ttlMs: 30_000,
     });
     return executeAppBridgeMethod(
-      { appHosting, modelGateway },
+      {
+        appHosting,
+        modelGateway,
+        knowledgeMemory,
+        ...(workflowOrchestratorRef ? { workflowOrchestrator: workflowOrchestratorRef } : {}),
+      },
       ctx,
       payload,
       input.method,
@@ -607,21 +614,42 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       const teammate = session.teammateSlug
         ? await identityTeam.getTeammate(ctx, { slugOrId: session.teammateSlug }).catch(() => null)
         : null;
+      const mergedCaps =
+        teammate || session.capabilityOverlay
+          ? mergeCapabilityOverlay(
+              teammate
+                ? {
+                    boundSkills: teammate.boundSkills,
+                    allowedMcpTools: teammate.allowedMcpTools,
+                    boundPlugins: teammate.boundPlugins,
+                    permissionMode: teammate.permissionMode,
+                    worktreeMode: teammate.worktreeMode,
+                    primaryRoute: teammate.modelPolicy.primaryRoute,
+                  }
+                : null,
+              session.capabilityOverlay ?? null,
+            )
+          : null;
       const kmAppendix = await knowledgeMemory.buildPromptEcosystemAppendix(ctx, {
         workingDir: session.workingDir,
         ...(projectId ? { projectId } : {}),
-        ...(teammate?.boundSkills && teammate.boundSkills.length > 0 ? { boundSkills: teammate.boundSkills } : {}),
-        ...(teammate ? { allowedMcpTools: teammate.allowedMcpTools } : {}),
+        ...(mergedCaps && mergedCaps.effectiveSkills.length > 0 ? { boundSkills: mergedCaps.effectiveSkills } : {}),
+        ...(mergedCaps ? { allowedMcpTools: mergedCaps.effectiveMcpTools } : {}),
+        ...(mergedCaps && mergedCaps.effectivePlugins.length > 0 ? { boundPlugins: mergedCaps.effectivePlugins } : {}),
+        ...(session.contextSnapshotId ? { contextSnapshotId: session.contextSnapshotId } : {}),
         ...(teammate ? { readProjectMemory: teammate.readProjectMemory } : {}),
         ...(teammate?.dedicatedMemoryScope ? { teammateId: teammate.dedicatedMemoryScope } : {}),
       });
       const orcaAppendix = orcaCoordinatorRef?.getPromptAppendixForSession(session.id) ?? '';
       const teammateAppendix =
-        teammate && teammate.personaPrompt.trim()
+        teammate || mergedCaps?.promptAppendix
           ? [
-              `[Active Teammate Identity: ${teammate.displayName} (@${teammate.slug}, role=${teammate.roleCategory})]`,
-              teammate.personaPrompt.trim(),
-              teammate.wikiWritePaths.length > 0
+              teammate
+                ? `[Active Teammate Identity: ${teammate.displayName} (@${teammate.slug}, role=${teammate.roleCategory})]`
+                : '',
+              teammate?.personaPrompt.trim() ?? '',
+              mergedCaps?.promptAppendix ? `[Node-Specific Instructions]\n${mergedCaps.promptAppendix}` : '',
+              teammate && teammate.wikiWritePaths.length > 0
                 ? `Allowed Project Wiki write paths: ${teammate.wikiWritePaths.join(', ')}`
                 : '',
             ]
@@ -642,12 +670,12 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           '[Rakko Flow Copilot — System SOP Architect]',
           'You are the built-in Flow Copilot embedded on the right side of the SOP Canvas.',
           'Core rules:',
-          '1. REUSE FIRST: Before designing nodes or creating any teammate, ALWAYS call copilot_list_teammates(...) to check existing AI and Human teammates.',
-          '2. Every functional node in the SOP is a teammate: use type="teammate_agent" with config.teammateSlug for AI teammates (set config.contextMode="resume_on_rework" when reworkable), and type="human_gate" with config.approverTeammateSlugs=[slug] for Human approval teammates.',
+          '1. REUSE FIRST: Before designing nodes or creating any teammate, ALWAYS call copilot_list_teammates(...) AND copilot_list_workflows(...) to reuse existing AI/Human teammates and verified sub-workflows.',
+          '2. Every functional node is a teammate or reusable sub-workflow: use type="teammate_agent" (with config.teammateSlug, config.contextMode="resume_on_rework", and optional config.capabilityOverlay.{extraSkills,extraMcpTools,extraPlugins} from copilot_list_capabilities), type="sub_workflow" (with config.workflowSlug) to embed completed SOPs, and type="human_gate" (with config.approverTeammateSlugs=[slug]) for Human approvers.',
           '3. If a required capability/approver has NO matching teammate, call copilot_create_teammate(...) to create and bind it to the current project, then reference its slug in the SOP.',
-          '4. Call copilot_apply_workflow_draft({ summary, dsl, reusedTeammateSlugs, createdTeammateSlugs }) to push a valid WorkflowDslV1 (apiVersion="rakko.dev/v1", kind="Workflow", metadata.slug lowercase-hyphen) directly onto the user canvas.',
+          '4. Call copilot_apply_workflow_draft({ summary, dsl, reusedTeammateSlugs, createdTeammateSlugs }) to push a valid WorkflowDslV1 (apiVersion="rakko.dev/v1", kind="Workflow", metadata.slug lowercase-hyphen, optional contextPolicy) directly onto the user canvas.',
           '5. When the user wants to test the flow, call copilot_trigger_test_run(...) and inspect any failed step to help fix it before saving/publishing.',
-          '6. Keep project docs synced in the shared Project LLM Wiki using wiki_read / wiki_write when appropriate.',
+          '6. Keep project docs synced in the shared Project LLM Wiki using project_context_locate / wiki_read / wiki_write when appropriate.',
           allTms.length > 0
             ? `Available Teammates (${allTms.length}): ${allTms
                 .slice(0, 20)
@@ -655,7 +683,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                 .join('; ')}`
             : 'Available Teammates: none yet — create teammates via copilot_create_teammate as needed.',
           projWfs.length > 0
-            ? `Existing Workflows: ${projWfs.slice(0, 10).map((w) => `${w.slug} (v${w.version}, ${w.status})`).join(', ')}`
+            ? `Reusable Workflows (${projWfs.length}): ${projWfs.slice(0, 12).map((w) => `${w.slug} (v${w.version}, ${w.status}${w.lastVerifiedRunId ? ', verified' : ''})`).join(', ')}`
             : '',
         ]
           .filter(Boolean)
@@ -811,13 +839,30 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       resolveTeammate: async (ctx, slug) => identityTeam.getTeammate(ctx, { slugOrId: slug }).catch(() => null),
       resolveTeamBlueprint: async (ctx, slug) => identityTeam.getTeamBlueprint(ctx, { slugOrId: slug }).catch(() => null),
       runAgentNode: async (ctx, input) => {
+        const mergedCaps = mergeCapabilityOverlay(
+          input.teammate
+            ? {
+                boundSkills: input.teammate.boundSkills,
+                allowedMcpTools: input.teammate.allowedMcpTools,
+                boundPlugins: input.teammate.boundPlugins,
+                permissionMode: input.teammate.permissionMode,
+                worktreeMode: input.teammate.worktreeMode,
+                primaryRoute: input.teammate.modelPolicy.primaryRoute,
+              }
+            : null,
+          input.capabilityOverlay ?? null,
+        );
         const routes = [
-          input.modelGroup ?? input.teammate?.modelPolicy.primaryRoute ?? 'standard',
+          input.modelGroup ?? mergedCaps.effectiveModelGroup,
           ...(input.teammate?.modelPolicy.fallbackRoutes ?? []),
         ];
-        const persona = input.teammate?.personaPrompt
-          ? `[Teammate: ${input.teammate.displayName} (${input.teammate.slug})]\n${input.teammate.personaPrompt}\n\n`
-          : '';
+        const personaParts = [
+          input.teammate?.personaPrompt
+            ? `[Teammate: ${input.teammate.displayName} (${input.teammate.slug})]\n${input.teammate.personaPrompt}`
+            : '',
+          mergedCaps.promptAppendix ? `[Node Overlay Instructions]\n${mergedCaps.promptAppendix}` : '',
+        ].filter(Boolean);
+        const persona = personaParts.length > 0 ? `${personaParts.join('\n\n')}\n\n` : '';
 
         const sumSessionCostMicros = async (sid: string): Promise<number> => {
           const rows = await modelGateway.queryUsageLedger(ctx, { limit: 200 }).catch(() => []);
@@ -843,16 +888,16 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           }
         }
 
-        // Honor teammate worktreeMode='isolated_worktree' when project/workingDir is a Git repo
+        // Honor merged worktreeMode='isolated_worktree' when project/workingDir is a Git repo
         let effectiveWorkingDir = input.workingDir;
         let worktreeId: string | undefined;
-        if (input.teammate?.worktreeMode === 'isolated_worktree') {
+        if (mergedCaps.effectiveWorktreeMode === 'isolated_worktree') {
           try {
             const prepared = await workspaceNode.prepareWorkspaceRun(ctx, {
               ...(input.projectId ? { projectId: input.projectId } : {}),
               workingDir: input.workingDir,
               useWorktree: true,
-              workerLabel: input.teammate.slug,
+              workerLabel: input.teammate?.slug ?? input.nodeId,
               teamShortId: input.runId.slice(-6).toLowerCase(),
             });
             effectiveWorkingDir = prepared.workingDir;
@@ -872,12 +917,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               ...(input.teammate?.modelPolicy.reasoningEffort
                 ? { reasoningEffort: input.teammate.modelPolicy.reasoningEffort }
                 : {}),
-              permissionMode: input.teammate?.permissionMode ?? 'workspace-write',
+              permissionMode: mergedCaps.effectivePermissionMode,
               workingDir: effectiveWorkingDir,
               ...(worktreeId ? { worktreeId } : {}),
               ...(input.projectId ? { projectId: input.projectId } : {}),
               sessionKind: 'workflow_node',
               ...(input.teammate?.slug ? { teammateSlug: input.teammate.slug } : {}),
+              ...(input.capabilityOverlay ? { capabilityOverlay: input.capabilityOverlay } : {}),
+              ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
             });
             const turn = await sessionRuntime.sendTurn(ctx, {
               sessionId: ses.id,
@@ -993,6 +1040,118 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           previewUrl: `${origin}/app/${draft.release.id}/?surface=sidebar`,
           appId: draft.app.id,
           ...(assetUri ? { assetUri } : {}),
+        };
+      },
+      createContextSnapshot: async (ctx, input) => {
+        let gitHeadSha: string | undefined;
+        if (input.workingDir) {
+          try {
+            gitHeadSha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+              cwd: input.workingDir,
+              encoding: 'utf8',
+              windowsHide: true,
+            }).trim();
+          } catch {
+            // Non-git directory
+          }
+        }
+        const snap = await knowledgeMemory.contextSnapshotCreate(ctx, {
+          projectId: input.projectId,
+          label: input.label,
+          ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+          ...(gitHeadSha ? { gitHeadSha } : {}),
+          ...(input.notes ? { notes: input.notes } : {}),
+        });
+        return { id: snap.id };
+      },
+      resolveNodeContextBlock: async (ctx, input) =>
+        knowledgeMemory.resolveNodeContextBlock(ctx, {
+          projectId: input.projectId,
+          readWikiPaths: input.readWikiPaths,
+          pinnedWikiPaths: input.pinnedWikiPaths,
+          ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
+          ...(input.injectReworkLessons !== undefined ? { injectReworkLessons: input.injectReworkLessons } : {}),
+          ...(input.maxContextTokens !== undefined ? { maxContextTokens: input.maxContextTokens } : {}),
+        }),
+      writeWikiFromNode: async (ctx, input) => {
+        let allowedWritePaths: string[] | undefined;
+        if (input.teammateSlug) {
+          const tm = await identityTeam.getTeammate(ctx, { slugOrId: input.teammateSlug }).catch(() => null);
+          allowedWritePaths = tm?.wikiWritePaths;
+        }
+        const res = await knowledgeMemory.wikiWrite(ctx, {
+          projectId: input.projectId,
+          path: input.path,
+          title: input.title,
+          content: input.content,
+          sourceRunId: input.sourceRunId,
+          sourceNodeId: input.sourceNodeId,
+          ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+          ...(allowedWritePaths ? { allowedWritePaths } : {}),
+          logSummary: `SOP 节点 ${input.sourceNodeId} 自动写回 (${input.sourceRunId.slice(-6)})`,
+        });
+        return { path: res.page.path, version: res.page.version };
+      },
+      collectGateEvidence: async (ctx, input) => {
+        let gitDiff = '';
+        let changedFiles: string[] = [];
+        let gitBranch: string | undefined;
+        try {
+          const diffRes = await workspaceNode.getWorktreeDiff(ctx, { path: input.workingDir, maxFileBytes: 48 * 1024 });
+          changedFiles = diffRes.files.map((f) => `${f.status}: ${f.path}`);
+          gitDiff = diffRes.files
+            .map((f) => f.patch ?? `--- ${f.path} (${f.status}, ${f.bytes}B)`)
+            .join('\n')
+            .slice(0, 24_000);
+          gitBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+            cwd: input.workingDir,
+            encoding: 'utf8',
+            windowsHide: true,
+          }).trim();
+        } catch {
+          // Non-git workingDir
+        }
+        const wikiChanges: Array<{ path: string; title: string; version: number; summary: string; diffPreview?: string }> = [];
+        if (input.projectId) {
+          const revs = await knowledgeMemory
+            .listWikiRevisionsForRun(ctx, { projectId: input.projectId, runId: input.runId })
+            .catch(() => []);
+          for (const rev of revs.slice(-8)) {
+            let diffPreview: string | undefined;
+            if (rev.version > 1) {
+              const d = await knowledgeMemory
+                .wikiDiff(ctx, {
+                  projectId: input.projectId,
+                  path: rev.path,
+                  fromVersion: rev.version - 1,
+                  toVersion: rev.version,
+                })
+                .catch(() => null);
+              if (d) diffPreview = d.unifiedText.slice(0, 4000);
+            } else {
+              diffPreview = rev.content.slice(0, 1500);
+            }
+            wikiChanges.push({
+              path: rev.path,
+              title: rev.title,
+              version: rev.version,
+              summary: rev.commitMessage || rev.summary,
+              ...(diffPreview ? { diffPreview } : {}),
+            });
+          }
+        }
+        return {
+          runId: input.runId,
+          nodeId: input.nodeId,
+          workingDir: input.workingDir,
+          ...(gitBranch ? { gitBranch } : {}),
+          gitDiff,
+          changedFiles,
+          previewUrls: input.previewUrls,
+          previewAssetUris: input.previewAssetUris,
+          wikiChanges,
+          ...(input.childRunId ? { childRunId: input.childRunId } : {}),
+          collectedAtMs: Date.now(),
         };
       },
     },
@@ -1729,6 +1888,46 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               result = await knowledgeMemory.wikiRead(ctx, {
                 projectId,
                 path: String(body.path ?? 'wiki/index.md'),
+                ...(typeof body.version === 'number' ? { version: body.version } : {}),
+              });
+              break;
+            case '/api/km/wiki/history':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiHistory(ctx, {
+                projectId,
+                ...(typeof body.path === 'string' && body.path.trim() ? { path: body.path.trim() } : {}),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+              });
+              break;
+            case '/api/km/wiki/diff':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiDiff(ctx, {
+                projectId,
+                path: String(body.path ?? ''),
+                fromVersion: Number(body.fromVersion ?? 1),
+                toVersion: Number(body.toVersion ?? 1),
+              });
+              break;
+            case '/api/km/context/locate':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.projectContextLocate(ctx, {
+                projectId,
+                query: String(body.query ?? ''),
+                ...(typeof body.asOfSnapshotId === 'string' && body.asOfSnapshotId.trim()
+                  ? { asOfSnapshotId: body.asOfSnapshotId.trim() }
+                  : session?.contextSnapshotId
+                    ? { asOfSnapshotId: session.contextSnapshotId }
+                    : {}),
+                ...(typeof body.includeHistory === 'boolean' ? { includeHistory: body.includeHistory } : {}),
+                ...(typeof body.expandLinks === 'boolean' ? { expandLinks: body.expandLinks } : {}),
+                ...(Array.isArray(body.tags) ? { tags: body.tags.map(String) } : {}),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
               });
               break;
             case '/api/km/wiki/write': {
@@ -2100,6 +2299,37 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               result = { teammate: created, boundToProject: Boolean(projectId) };
               break;
             }
+            case '/api/copilot/workflows/list': {
+              const allWfs = await workflowOrchestrator.listWorkflows(ctx, {
+                ...(projectId ? { projectId, includeGlobal: true } : {}),
+              });
+              const filtered = body.verifiedOnly ? allWfs.filter((w) => Boolean(w.lastVerifiedRunId)) : allWfs;
+              result = {
+                workflows: filtered.map((w) => ({
+                  slug: w.slug,
+                  name: w.name,
+                  version: w.version,
+                  status: w.status,
+                  verified: Boolean(w.lastVerifiedRunId),
+                  inputs: Object.keys(w.definition.inputs),
+                  nodeCount: w.definition.nodes.length,
+                })),
+              };
+              break;
+            }
+            case '/api/copilot/capabilities/list': {
+              const [skillsRes, mcpTools, hostedApps] = await Promise.all([
+                knowledgeMemory.listSkills(ctx, { workingDir: session.workingDir }).catch(() => ({ skills: [] })),
+                knowledgeMemory.mcpListTools(ctx, { includeDrifted: false }).catch(() => []),
+                appHosting.listApps(ctx).catch(() => []),
+              ]);
+              result = {
+                skills: skillsRes.skills.map((s) => ({ slug: s.slug, name: s.name, description: s.description })),
+                mcpTools: mcpTools.map((t) => ({ qualifiedName: t.qualifiedName, description: t.shortDescription })),
+                plugins: hostedApps.map((a) => ({ slug: a.slug, name: a.name, status: a.status })),
+              };
+              break;
+            }
             case '/api/copilot/workflow/get': {
               const saved = await workflowOrchestrator.listWorkflows(ctx, {
                 ...(projectId ? { projectId, includeGlobal: true } : {}),
@@ -2126,22 +2356,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             case '/api/copilot/workflow/apply-draft': {
               const parsed = WorkflowDslV1Schema.parse(body.dsl);
               const validated = await workflowOrchestrator.validateWorkflow(ctx, { definition: parsed });
-              // Auto-assign clean layered coordinates to any node missing ui layout
-              const depth = new Map<string, number>();
-              for (const nodeId of validated.topoOrder) {
-                const parents = parsed.edges.filter((e) => e.to === nodeId && !e.condition?.startsWith('loop:'));
-                const d = parents.length === 0 ? 0 : Math.max(...parents.map((p) => (depth.get(p.from) ?? 0) + 1));
-                depth.set(nodeId, d);
-              }
-              const rowPerCol = new Map<number, number>();
+              const autoPos = computeAutoLayoutPositions(validated.definition, {
+                startX: 80,
+                startY: 120,
+                xGap: 280,
+                yGap: 145,
+              });
               const laidOut: WorkflowDslV1 = {
                 ...validated.definition,
                 nodes: validated.definition.nodes.map((n) => {
                   if (n.ui && Number.isFinite(n.ui.x) && Number.isFinite(n.ui.y)) return n;
-                  const col = depth.get(n.id) ?? 0;
-                  const row = rowPerCol.get(col) ?? 0;
-                  rowPerCol.set(col, row + 1);
-                  return { ...n, ui: { x: 80 + col * 300, y: 120 + row * 150 } };
+                  const pos = autoPos[n.id] ?? { x: 80, y: 120 };
+                  return { ...n, ui: { x: pos.x, y: pos.y } };
                 }),
               };
               copilotDraftBySession.set(session.id, laidOut);
@@ -2228,6 +2454,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       handleAppBridgeHttp(req, res, url, {
         appHosting,
         modelGateway,
+        knowledgeMemory,
+        workflowOrchestrator,
         sandboxOrigin: sandboxHandle.origin,
       })
     ) {
