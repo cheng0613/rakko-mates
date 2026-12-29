@@ -2356,12 +2356,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             case '/api/copilot/workflow/apply-draft': {
               const parsed = WorkflowDslV1Schema.parse(body.dsl);
               const validated = await workflowOrchestrator.validateWorkflow(ctx, { definition: parsed });
-              const autoPos = computeAutoLayoutPositions(validated.definition, {
-                startX: 80,
-                startY: 120,
-                xGap: 280,
-                yGap: 145,
-              });
+              const autoPos = computeAutoLayoutPositions(validated.definition);
               const laidOut: WorkflowDslV1 = {
                 ...validated.definition,
                 nodes: validated.definition.nodes.map((n) => {

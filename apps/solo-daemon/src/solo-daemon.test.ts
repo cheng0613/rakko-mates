@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { ID_PREFIXES, createPrefixedId, type ServerWsFrame } from '@rakko/contracts';
 import type { ProviderRouteSpec } from '@rakko/service-model-gateway';
 import { createSoloDaemon } from './daemon.js';
+import { executeAppBridgeMethod } from './app-sandbox-server.js';
 
 function openWs(url: string, headers?: Record<string, string>): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
@@ -967,6 +968,55 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       const evidence = await daemon.workflowOrchestrator.getGateReviewEvidence(ctx, { runId: testRes.result.runId });
       expect(evidence.runId).toBe(testRes.result.runId);
       expect(evidence.nodeId).toBe('li_gate');
+
+      // Review #3: Mounted readonly workspace KB slug works through app-bridge kb/search
+      const wsKb = await daemon.knowledgeMemory.kbCreate(ctx, {
+        ownerKind: 'workspace',
+        ownerId: ctx.workspaceId,
+        slug: 'company-docs',
+        title: 'Company Docs',
+      });
+      await daemon.knowledgeMemory.kbUploadDoc(ctx, {
+        kbId: wsKb.id,
+        sourceName: 'runbook.md',
+        content: 'Escalation policy: rotate_signing_key every 90 days.',
+      });
+      const kbBridgeRes = (await executeAppBridgeMethod(
+        {
+          appHosting: daemon.appHosting,
+          modelGateway: daemon.modelGateway,
+          knowledgeMemory: daemon.knowledgeMemory,
+          workflowOrchestrator: daemon.workflowOrchestrator,
+        },
+        ctx,
+        {
+          tokenId: 'cap_kb_test',
+          appId: 'app_kb_test',
+          releaseId: 'apr_kb_test',
+          orgId: ctx.orgId,
+          workspaceId: ctx.workspaceId,
+          userId: ctx.actorUserId,
+          surface: 'sidebar',
+          approvedCapabilities: {
+            knowledgeBase: {
+              mode: 'mounted',
+              maxMb: 10,
+              allowRuntimeUpload: false,
+              mountedReadonlyKbSlugs: ['company-docs'],
+            },
+            workflows: [],
+            mcpTools: [],
+            networkDomains: [],
+          },
+          issuedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+        'kb/search',
+        { kb: 'company-docs', query: 'rotate_signing_key' },
+      )) as { hits: Array<{ content?: string; wrappedXml: string }>; promptBlock: string };
+      expect(kbBridgeRes.hits.length).toBeGreaterThanOrEqual(1);
+      expect(kbBridgeRes.hits[0]?.wrappedXml).toContain('rotate_signing_key');
+      expect(kbBridgeRes.promptBlock).toContain('trusted="false"');
     } finally {
       await daemon.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

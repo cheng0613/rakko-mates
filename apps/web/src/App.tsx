@@ -231,6 +231,7 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [mainView, setMainView] = useState<'session' | 'workflows' | 'project_wiki' | 'apps'>('session');
   const [workflowWorkbenchTab, setWorkflowWorkbenchTab] = useState<WorkflowWorkbenchTab>('designer');
+  const [workflowTargetRunId, setWorkflowTargetRunId] = useState<string>('');
   const [waitingWfRuns, setWaitingWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [appWorkbenchTab, setAppWorkbenchTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [sandboxOrigin, setSandboxOrigin] = useState('');
@@ -1482,6 +1483,7 @@ export function App() {
             },
           );
           showToast(`已通过 @${matchedWf.slug} 启动 SOP 运行 ${started.run.id.slice(-8)}（可切至流程画布追踪）`);
+          setWorkflowTargetRunId(started.run.id);
           setMainView('workflows');
           setWorkflowWorkbenchTab('runs');
           return;
@@ -3116,6 +3118,7 @@ export function App() {
                 : {})}
             activeTabOverride={workflowWorkbenchTab}
             onTabChange={setWorkflowWorkbenchTab}
+            {...(workflowTargetRunId ? { initialRunId: workflowTargetRunId } : {})}
             modelGroups={routes.map((r) => r.group)}
             invokeRpc={invokeAppRpc}
             subscribeWorkflowRun={subscribeChildWorkflowRun}

@@ -466,13 +466,14 @@ export async function executeAppBridgeMethod(
       return { hits: [], promptBlock: '' };
     }
     const limit = typeof body.limit === 'number' ? Math.min(20, Math.max(1, body.limit)) : 8;
-    const ownerKind = kbTarget === 'workspace' ? 'workspace' : 'hosted_app';
-    const ownerId = kbTarget === 'workspace' ? ctx.workspaceId : payload.appId;
+    const isDedicated = kbTarget === 'dedicated';
+    const ownerKind = isDedicated ? 'hosted_app' : 'workspace';
+    const ownerId = isDedicated ? payload.appId : ctx.workspaceId;
     return deps.knowledgeMemory.kbSearch(ctx, {
       query,
       ownerKind,
       ownerId,
-      ...(kbTarget !== 'dedicated' && kbTarget !== 'workspace' ? { kbSlug: kbTarget } : {}),
+      ...(isDedicated || kbTarget === 'workspace' ? {} : { kbSlug: kbTarget }),
       limit,
     });
   }

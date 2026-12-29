@@ -478,9 +478,9 @@ export class ModelGatewayRepository {
     const rows = (
       workspaceId
         ? this.db
-            .prepare('SELECT * FROM mg_providers WHERE workspace_id = ? ORDER BY updated_at_ms DESC')
+            .prepare('SELECT * FROM mg_providers WHERE workspace_id = ? ORDER BY updated_at_ms DESC, rowid DESC')
             .all(workspaceId)
-        : this.db.prepare('SELECT * FROM mg_providers ORDER BY updated_at_ms DESC').all()
+        : this.db.prepare('SELECT * FROM mg_providers ORDER BY updated_at_ms DESC, rowid DESC').all()
     ) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),

@@ -407,7 +407,12 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
     if (!secretCipher) return;
     const stored = repository.listProviderConfigs();
     // Apply older first so most recently saved has highest priority; keep fallback chain!
-    for (const p of [...stored].reverse()) {
+    // Apply global 'all' fallbacks first, then group-specific overrides so 'all' never hijacks a specific group
+    const ordered = [
+      ...[...stored].reverse().filter((p) => p.modelGroup === 'all'),
+      ...[...stored].reverse().filter((p) => p.modelGroup !== 'all'),
+    ];
+    for (const p of ordered) {
       try {
         const apiKey = p.encryptedApiKey ? secretCipher.decrypt(p.encryptedApiKey) : undefined;
         const spec: ProviderRouteSpec = {
