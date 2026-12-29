@@ -1,6 +1,7 @@
 # `rakko-mates` UI 设计宪法（DESIGN.md）
 
-> **定位**：向 `makecindy/cindy` 看齐的极简、专业、任务导向界面规范。所有修改 `packages/design-system`、`packages/ui-*`、`apps/web` 与 `apps/standalone-shell` 的开发者及 AI 会话，动手前必须先读本文件。  
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-28` · **状态**：`Active`（含 Cindy 风格双主题语义 Token 与 Size Token 正本）  
+> **定位**：向 `makecindy/cindy` 看齐的极简、专业、任务导向界面规范。所有修改 `packages/design-system`、`packages/ui-*`、`apps/web`、`apps/desktop` 与 `apps/standalone-shell` 的开发者及 AI 会话，动手前必须先读本文件。  
 > **关联架构**：[docs/specs/06-web-workbench-ux.md](../specs/06-web-workbench-ux.md)
 
 ---

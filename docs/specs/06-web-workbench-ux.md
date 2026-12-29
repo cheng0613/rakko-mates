@@ -1,6 +1,7 @@
 # 方案 6：Web 工作台信息架构、Cindy 风格设计系统与独立 UI 模块规范（L2 Technical Spec）
 
-> **所属模块**：`apps/web`（总壳）+ `apps/standalone-shell`（单模块独立应用壳）+ `packages/design-system` + 各模块独立 UI 包 `packages/ui-*`  
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：按 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) 纳入 `apps/desktop` 薄桌面壳与双模工作区（本地目录 / 云端 Git 仓库 + 执行驱动胶囊切换）交互规范  
+> **所属模块**：`apps/web`（总壳）+ `apps/desktop`（原生桌面薄壳）+ `apps/standalone-shell`（单模块独立应用壳）+ `packages/design-system` + 各模块独立 UI 包 `packages/ui-*`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：`01` ~ `05`、`07`、`08`
 
 ---

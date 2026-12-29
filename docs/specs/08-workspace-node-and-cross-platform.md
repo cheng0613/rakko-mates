@@ -1,13 +1,27 @@
-# 方案 8：执行节点、工作区（Git/PTY）与跨平台详细设计（L2 Technical Spec）
+# 方案 8：执行节点、双模工作区（Git/容器沙箱/PTY）与跨平台详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **关联决策**：[ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)  
 > **所属服务**：`services/workspace-node` + `apps/node-agent`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[01-orca-collaboration.md](./01-orca-collaboration.md)、[04-cua-runtime.md](./04-cua-runtime.md)、[07-open-source-landscape-and-modular-services.md](./07-open-source-landscape-and-modular-services.md)、[10-security-and-operations.md](./10-security-and-operations.md)
 
 ---
 
-## 1. 服务职责与四类执行节点（含同网段直连与成员共享）
+## 1. 服务职责、双模工作区模型与四类执行节点
 
-Control Plane 绝不假设代码仓、子进程、PTY 终端或桌面环境一定在控制面本机。`services/workspace-node` 统一封装所有物理执行面操作，通过 `NodeExecutor` 抽象路由到四类连通形态：
+Control Plane 绝不假设代码仓、子进程、PTY 终端或桌面环境一定在控制面本机。`services/workspace-node` 统一封装所有物理执行面操作，**从 Stage A 起正式解耦「项目代码来源（`ProjectSourceKind`）」与「执行工作区驱动（`WorkspaceDriverKind`）」**，支撑本地 Agent Desktop 与云端 LoopForge 式 SOP 编排同构共存：
+
+| 维度 | 取值枚举 | 语义与适用场景 |
+| --- | --- | --- |
+| **项目来源（`sourceKind`）** | `local_dir` | 本机文件夹或本地 Git 仓库（Desktop 默认） |
+| | `git_repo` | 云端 GitHub / GitLab 仓库（记录 `repoUrl`、`defaultBranch`、`gitProviderId`，复用于隔离拉仓、推送与提 PR） |
+| **执行驱动（`workspaceDriver`）** | `local_worktree` | 本机目录 / Git Worktree 隔离（毫秒级创建、直接联动本机工具链） |
+| | `docker_sandbox` | 本地或云端 Docker 隔离容器沙箱（自动挂载/克隆仓库、独立运行依赖与测试、完结可回收；与 LoopForge 多分支 SOP 编排天然同构） |
+| | `cloud_runner` *(Stage D)* | 团队云端 Runner 容器池（经 `apps/node-agent` 调度） |
+| | `ssh` *(Stage D 可选)* | 个人/运维远端 Linux 开发机（不作为 SOP 主模型，仅作可选执行节点） |
+
+> **沙箱内外分层审批（借鉴 LoopForge）**：当会话运行在 `local_worktree` 隔离目录或 `docker_sandbox` 隔离容器内时，沙箱内的本地文件读写与测试命令可按档位流畅放行；所有越出沙箱边界的外部写入动作（`git push`、创建 PR、外部 MCP 写操作、访问宿主敏感路径）强制触发审批门禁。
+
+通过 `NodeExecutor` / `WorkspaceDriver` 抽象，底层连通形态覆盖四类节点：
 
 | 节点类型（`kind`） | 适用场景 | 连通方式 | 典型能力 |
 | --- | --- | --- | --- |
@@ -130,7 +144,7 @@ Control Plane 绝不假设代码仓、子进程、PTY 终端或桌面环境一�
 - `wn_nodes`（节点注册、三档所有权、公钥、LAN/WSS 端点、能力快照、心跳时间、状态）
 - `wn_node_pairings`（一次性配对码哈希与过期时间）
 - `wn_share_grants`（`member_shared` 成员间 Harness 共享授权：受邀人/工作区、允许 Harness 白名单、客座隔离模式、并发上限、有效期、吊销时间）
-- `wn_projects`（工作区项目根路径、Git 主仓标识、默认分支）
+- `wn_projects`（工作区项目：支持 `source_kind: 'local_dir' | 'git_repo'`、`node_id`、`root_path`、`repo_url`、`git_provider_id`、`default_driver`、`is_git`、`default_branch`）
 - `wn_worktrees`（`id`, `project_id`, `node_id`, `owner_worker_id`, `branch`, `base_commit_sha`, `path`, `status`, `diff_stat_json`）
 - `wn_pty_sessions`（活跃终端元数据与所属节点）
 

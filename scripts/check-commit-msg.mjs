@@ -56,6 +56,7 @@ export const ALLOWED_SCOPES = new Set([
   'api-gateway',
   'node-agent',
   'web',
+  'desktop',
   'standalone-shell',
   // Engineering, runtimes & docs
   'runtime-pi',

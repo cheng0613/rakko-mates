@@ -1,5 +1,6 @@
 # 方案 5：应用插件托管与分发市场详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：同步 Module 2.5 已落地的 App Spaces、GitHub/GitLab 自动建仓与实时草稿推送、`rakko_app_forge`（`app_validate_manifest` / `app_pack_draft`），并增补 Stage A 收口项（聊天气泡内嵌预览卡、`rakko.ai.stream` SSE 流式桥接与独立分享态访客 BYOK 弹窗）  
 > **所属服务**：`services/app-hosting` + `services/knowledge-memory`（应用知识库）+ `packages/contracts`（App Manifest Schema）+ `packages/state-machines`（权限增量比对）  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[02-workflow-and-teams.md](./02-workflow-and-teams.md)、[03-pi-harness-and-proxy.md](./03-pi-harness-and-proxy.md)
 
