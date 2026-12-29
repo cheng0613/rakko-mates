@@ -40,6 +40,12 @@ interface SessionSubEntry {
   onEvent: (event: StreamEventMessage) => void;
 }
 
+interface OrcaTeamSubEntry {
+  subscriptionId: string;
+  teamId: string;
+  onEvent: (event: StreamEventMessage) => void;
+}
+
 interface PtySubEntry {
   onData: (text: string) => void;
   onExit?: (exitCode: number) => void;
@@ -90,6 +96,7 @@ export class RakkoWsClient {
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
   private readonly sessionSubs = new Map<string, SessionSubEntry>();
+  private readonly orcaTeamSubs = new Map<string, OrcaTeamSubEntry>();
   private readonly seenSeqBySub = new Map<string, Set<number>>();
   private readonly ptySubs = new Map<string, PtySubEntry>();
 
@@ -145,6 +152,13 @@ export class RakkoWsClient {
             type: 'stream.subscribe',
             subscriptionId: sub.subscriptionId,
             channel: { kind: 'session', sessionId: sub.sessionId, afterSeq: sub.lastAppliedSeq },
+          });
+        }
+        for (const tsub of this.orcaTeamSubs.values()) {
+          this.sendFrame({
+            type: 'stream.subscribe',
+            subscriptionId: tsub.subscriptionId,
+            channel: { kind: 'orca_team', teamId: tsub.teamId },
           });
         }
         if (!settled) {
@@ -227,6 +241,16 @@ export class RakkoWsClient {
     }
 
     if (frame.type === 'stream.event') {
+      const tsub = this.orcaTeamSubs.get(frame.subscriptionId);
+      if (tsub) {
+        tsub.onEvent({
+          subscriptionId: frame.subscriptionId,
+          topic: frame.topic,
+          ...(frame.seq !== undefined ? { seq: frame.seq } : {}),
+          data: frame.data,
+        });
+        return;
+      }
       const sub = this.sessionSubs.get(frame.subscriptionId);
       if (!sub) return;
       if (frame.seq !== undefined) {
@@ -324,6 +348,24 @@ export class RakkoWsClient {
     return () => {
       this.sessionSubs.delete(subscriptionId);
       this.seenSeqBySub.delete(subscriptionId);
+      if (this.ws && this.ws.readyState === WS_OPEN) {
+        this.sendFrame({ type: 'stream.unsubscribe', subscriptionId });
+      }
+    };
+  }
+
+  subscribeOrcaTeam(teamId: string, onEvent: (event: StreamEventMessage) => void): () => void {
+    const subscriptionId = `sub_orca_${this.nextSubId++}`;
+    this.orcaTeamSubs.set(subscriptionId, { subscriptionId, teamId, onEvent });
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.sendFrame({
+        type: 'stream.subscribe',
+        subscriptionId,
+        channel: { kind: 'orca_team', teamId },
+      });
+    }
+    return () => {
+      this.orcaTeamSubs.delete(subscriptionId);
       if (this.ws && this.ws.readyState === WS_OPEN) {
         this.sendFrame({ type: 'stream.unsubscribe', subscriptionId });
       }

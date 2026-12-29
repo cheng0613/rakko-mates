@@ -2,6 +2,7 @@ import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { WorkflowDslV1Schema, type AppCapabilities } from '@rakko/contracts';
 import {
+  CapturedTextBuffer,
   acceptWorkerDispatch,
   archiveWorker,
   cancelQueuedMessage,
@@ -12,10 +13,12 @@ import {
   diffAppCapabilities,
   guardNestedCall,
   hibernateWorker,
+  holdQueuedMessage,
   markWorkerReady,
   mergeQueuedMessages,
   moveQueuedMessage,
   recordWorkerReport,
+  releaseQueuedMessage,
   settleWorkerTurn,
   updateQueuedMessage,
   validateTaskDag,
@@ -146,6 +149,28 @@ describe('@rakko/state-machines', () => {
     expect(popped.remainingQueueNote).toContain('q1');
 
     expect(() => cancelQueuedMessage(popped.state, 'q3')).toThrow(/already dispatched/);
+
+    // B1 Cindy hold/release: hold h1 so h2 bypasses it, then release h1 in place
+    let hq: OrcaQueueState = {
+      version: 1,
+      items: [
+        { id: 'h1', direction: 'lead_to_worker', content: 'hold me', status: 'pending', priority: 0 },
+        { id: 'h2', direction: 'lead_to_worker', content: 'run me', status: 'pending', priority: 0 },
+      ],
+    };
+    hq = holdQueuedMessage(hq, 'h1', 1);
+    const bypass = dequeueNextPending(hq);
+    expect(bypass.dispatched?.id).toBe('h2');
+    expect(bypass.remainingQueueNote).toContain('h1');
+    const released = releaseQueuedMessage(bypass.state, 'h1');
+    expect(dequeueNextPending(released).dispatched?.id).toBe('h1');
+
+    // CapturedTextBuffer preserves UTF-16 surrogate pairs on truncation
+    const cap = new CapturedTextBuffer(5);
+    cap.append('A🚀B🚀C');
+    expect(cap.wasTruncated()).toBe(true);
+    expect(cap.getText().length).toBeLessThanOrEqual(5);
+    expect(cap.getText().charCodeAt(0) < 0xdc00 || cap.getText().charCodeAt(0) > 0xdfff).toBe(true);
   });
 
   it('guards workflow graph cycles, call depth <= 3 and budget caps (WT-05)', () => {

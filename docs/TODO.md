@@ -71,8 +71,8 @@
 - [x] **B0-05 · 前端项目资产视图**：在 `EcosystemPanel` 增设「项目资产」子页（文件上传与静态资源列表/`asset://` 复制、轻量 KB 检索与版本热更新、项目会话上下文时间线）
 
 ### B1 · Cindy 对齐版 Orca 多 Agent 协同（Pi 优先）
-- [ ] **B1-01 · `services/orca-coordinator` 核心引擎（Cindy 对齐子集）**：连接级 `mcp_binding_token` 宿主鉴权与双侧 MCP（Lead：`start_team / create_workers / list_workers / send_to_worker / interrupt_worker / 队列原子操作含 hold & release / switch_focus / set_worker_runtime / idle_worker / archive_worker / end_team / wait_for_batch / read_report / save_team CRUD`；Worker：`send_to_lead` + 长期记忆只读防线，**CT-01 ~ CT-06、CT-08 ~ CT-10、SVC-06**）；先以 Pi Lead + Pi Workers 跑通，Task Board DAG / 多人 Control Lease 视实战按需追加
-- [ ] **B1-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/hold/Steer、Worktree Diff 批注合流、全局顶部铃铛待办聚合（**UX-02、UX-03**）
+- [x] **B1-01 · `services/orca-coordinator` 核心引擎（Cindy 对齐子集）**：连接级 `mcp_binding_token` 宿主鉴权与双侧 MCP（Lead：`start_team / create_workers / list_workers / send_to_worker / interrupt_worker / 队列原子操作含 hold & release / switch_focus / set_worker_runtime / idle_worker / archive_worker / end_team / wait_for_batch / read_report / save_team CRUD`；Worker：`send_to_lead` + 长期记忆只读防线，**CT-01 ~ CT-06、CT-08 ~ CT-10、SVC-06**）；先以 Pi Lead + Pi Workers 跑通，Task Board DAG / 多人 Control Lease 视实战按需追加
+- [x] **B1-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/hold/Steer、Worktree Diff 批注合流、全局顶部铃铛待办聚合（**UX-02、UX-03**）
 
 ### B2 · LoopForge 风格自有 SOP 编排引擎（`services/workflow-orchestrator`）
 - [ ] **B2-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：

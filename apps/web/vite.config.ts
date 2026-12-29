@@ -8,6 +8,7 @@ export default defineConfig({
       '@rakko/contracts',
       '@rakko/design-system',
       '@rakko/ui-host-sdk',
+      '@rakko/ui-orca',
       '@rakko/ui-session',
       '@rakko/ui-app-hosting',
     ],

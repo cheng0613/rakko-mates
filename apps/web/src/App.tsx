@@ -12,6 +12,9 @@ import {
   microsToUsd,
   type AttentionInboxItem,
   type HostedAppInstallSummary,
+  type OrcaSavedTeamRecord,
+  type OrcaTeamRecord,
+  type OrcaWorkerRecord,
   type PermissionMode,
   type ProjectSourceKind,
   type QueuedTurnRecord,
@@ -32,6 +35,7 @@ import {
   type WsConnectionState,
 } from '@rakko/ui-host-sdk';
 import { AppHostingWorkbench, HostedAppSidePanelRunner } from '@rakko/ui-app-hosting';
+import { OrcaSplitView } from '@rakko/ui-orca';
 import {
   SessionWorkbench,
   type AsyncQuestionItem,
@@ -142,7 +146,7 @@ interface LiveRunState {
   activeTools: Array<{ toolCallId: string; toolName: string; startedAtMs: number }>;
 }
 
-type InspectorTabId = 'launcher' | 'inbox' | 'gateway' | 'ecosystem' | 'files' | 'diff' | 'terminal';
+type InspectorTabId = 'launcher' | 'orca' | 'inbox' | 'gateway' | 'ecosystem' | 'files' | 'diff' | 'terminal';
 type RightPanelTabId = InspectorTabId | `app:${string}`;
 
 interface OpenRightTab {
@@ -330,8 +334,14 @@ export function App() {
   const [diffSummary, setDiffSummary] = useState<DiffSummary | null>(null);
   const [diffNotice, setDiffNotice] = useState('');
 
+  // Stage B1: Orca multi-agent collaboration state
+  const [orcaTeam, setOrcaTeam] = useState<OrcaTeamRecord | null>(null);
+  const [orcaWorkers, setOrcaWorkers] = useState<OrcaWorkerRecord[]>([]);
+  const [orcaSavedTeams, setOrcaSavedTeams] = useState<OrcaSavedTeamRecord[]>([]);
+
   const clientRef = useRef<RakkoWsClient | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
+  const unsubOrcaTeamRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -433,6 +443,7 @@ export function App() {
       if (tabId !== 'launcher') {
         const isApp = tabId.startsWith('app:');
         const defaultLabels: Record<Exclude<InspectorTabId, 'launcher'>, string> = {
+          orca: 'Orca 协同',
           inbox: '审批与通知',
           gateway: '模型与账本',
           ecosystem: '记忆与生态',
@@ -442,8 +453,8 @@ export function App() {
         };
         const label = customLabel ?? (isApp ? '托管应用' : defaultLabels[tabId as Exclude<InspectorTabId, 'launcher'>]);
         setRpOpenTabs((prev) => (prev.some((t) => t.id === tabId) ? prev : [...prev, { id: tabId, label, isApp }]));
-        if (isApp) {
-          setRpWidth((prev) => Math.max(prev, Math.min(480, getRightPanelMaxAllowed())));
+        if (isApp || tabId === 'orca') {
+          setRpWidth((prev) => Math.max(prev, Math.min(tabId === 'orca' ? 540 : 480, getRightPanelMaxAllowed())));
         }
       }
       if (window.innerWidth < 1020 && !sbMini) {
@@ -724,12 +735,31 @@ export function App() {
     }
   };
 
+  const refreshOrcaState = useCallback(async (client: RakkoWsClient, leadSid: string) => {
+    const [teamBundle, saved] = await Promise.all([
+      leadSid
+        ? client
+            .rpc<{ team: OrcaTeamRecord; workers: OrcaWorkerRecord[] } | null>(
+              'orca-coordinator.getTeamByLeadSession',
+              { leadSessionId: leadSid },
+            )
+            .catch(() => null)
+        : Promise.resolve(null),
+      client.rpc<OrcaSavedTeamRecord[]>('orca-coordinator.listSavedTeams').catch(() => []),
+    ]);
+    setOrcaTeam(teamBundle?.team ?? null);
+    setOrcaWorkers(teamBundle?.workers ?? []);
+    setOrcaSavedTeams(saved);
+  }, []);
+
   const refreshSessionStats = async (client: RakkoWsClient, sid: string) => {
     if (!sid) {
       setSessionStats(null);
       setWorkLedger(null);
       setQueuedTurns([]);
       setCheckpoints([]);
+      setOrcaTeam(null);
+      setOrcaWorkers([]);
       return;
     }
     const [stats, ledgerRes, queueRes, cpRes] = await Promise.all([
@@ -742,6 +772,7 @@ export function App() {
     setWorkLedger(ledgerRes);
     setQueuedTurns(queueRes);
     setCheckpoints(cpRes);
+    void refreshOrcaState(client, sid);
   };
 
   const subscribeToSession = (client: RakkoWsClient, sessionId: string) => {
@@ -793,6 +824,15 @@ export function App() {
           setActiveTools((prev) => [...prev, { toolCallId: chunk.toolCallId ?? '', toolName: chunk.toolName! }]);
         } else if (chunk.type === 'tool.call.completed') {
           setActiveTools((prev) => prev.filter((t) => t.toolCallId !== chunk.toolCallId));
+          if (
+            chunk.toolName === 'start_team' ||
+            chunk.toolName === 'create_workers' ||
+            chunk.toolName === 'send_to_worker' ||
+            chunk.toolName === 'archive_worker' ||
+            chunk.toolName === 'end_team'
+          ) {
+            void refreshOrcaState(client, sessionId);
+          }
         } else if (chunk.type === 'turn.completed' || chunk.type === 'turn.interrupted' || chunk.type === 'turn.failed') {
           setIsStreaming(false);
           setStreamingText('');
@@ -923,10 +963,27 @@ export function App() {
     }
     return () => {
       unsubRef.current?.();
+      unsubOrcaTeamRef.current?.();
       clientRef.current?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Subscribe to realtime Orca team stream events whenever an active team is bound to the current session
+  useEffect(() => {
+    unsubOrcaTeamRef.current?.();
+    unsubOrcaTeamRef.current = null;
+    const client = clientRef.current;
+    if (!client || wsState !== 'connected' || !orcaTeam || orcaTeam.status !== 'active') return;
+    const leadSid = activeSessionId;
+    unsubOrcaTeamRef.current = client.subscribeOrcaTeam(orcaTeam.id, () => {
+      void refreshOrcaState(client, leadSid);
+    });
+    return () => {
+      unsubOrcaTeamRef.current?.();
+      unsubOrcaTeamRef.current = null;
+    };
+  }, [wsState, orcaTeam?.id, orcaTeam?.status, activeSessionId, refreshOrcaState]);
 
   const inboxItems: AttentionInboxItem[] = useMemo(() => {
     const items: AttentionInboxItem[] = [];
@@ -941,10 +998,23 @@ export function App() {
         createdAtMs: Date.now(),
       });
     }
+    for (const w of orcaWorkers) {
+      if (w.status === 'error') {
+        items.push({
+          id: `orca_err_${w.id}`,
+          priority: 'P1',
+          kind: 'worker_error',
+          title: `Orca Worker 异常：${w.label} (${w.lastError ?? '执行失败'})`,
+          sourceModule: 'orca-coordinator',
+          targetRoute: `/orca/${w.teamId}`,
+          createdAtMs: w.updatedAtMs,
+        });
+      }
+    }
     for (const q of questions) {
       items.push({
         id: q.id,
-        priority: 'P1',
+        priority: 'P2',
         kind: 'async_question',
         title: `等待回复：${q.prompt}`,
         sourceModule: 'session-runtime',
@@ -952,8 +1022,9 @@ export function App() {
         createdAtMs: Date.now(),
       });
     }
-    return items;
-  }, [approvals, questions]);
+    const prioOrder: Record<AttentionInboxItem['priority'], number> = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4 };
+    return items.sort((x, y) => prioOrder[x.priority] - prioOrder[y.priority]);
+  }, [approvals, orcaWorkers, questions]);
 
   const bridge: HostShellBridge = useMemo(
     () => ({
@@ -961,7 +1032,15 @@ export function App() {
       getTheme: () => theme,
       setTheme: (next) => setTheme(next),
       openRightSidebar: (tabId) => {
-        if (tabId === 'inbox' || tabId === 'gateway' || tabId === 'files' || tabId === 'diff' || tabId === 'terminal') {
+        if (
+          tabId === 'orca' ||
+          tabId === 'inbox' ||
+          tabId === 'gateway' ||
+          tabId === 'ecosystem' ||
+          tabId === 'files' ||
+          tabId === 'diff' ||
+          tabId === 'terminal'
+        ) {
           openRightTab(tabId);
         }
       },
@@ -992,6 +1071,8 @@ export function App() {
     setWorkLedger(null);
     setQueuedTurns([]);
     setCheckpoints([]);
+    setOrcaTeam(null);
+    setOrcaWorkers([]);
   };
 
   const handleSelectSession = (sid: string) => {
@@ -2509,14 +2590,20 @@ export function App() {
           <div className="rk-topbar-right">
             <button
               type="button"
-              className="rk-icon-btn"
-              title="Orca 多 Agent 分屏编排（Module 3 预留）"
-              onClick={() => openRightTab('launcher')}
+              className={`rk-icon-btn${rpOpen && rpActiveTab === 'orca' ? ' active' : ''}`}
+              title="Orca 多 Agent 协同分屏"
+              aria-label="Orca 多 Agent 协同分屏"
+              onClick={() => openRightTab('orca')}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
                 <rect x="3" y="4" width="18" height="16" rx="2" />
                 <path d="M12 4v16" />
               </svg>
+              {orcaTeam?.status === 'active' && (
+                <span className="rk-orca-badge tabular-nums">
+                  {orcaWorkers.filter((w) => w.status !== 'archived').length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -2756,6 +2843,27 @@ export function App() {
                     </button>
                   ))}
 
+                  <button type="button" className="rk-launcher-item" onClick={() => openRightTab('orca')}>
+                    <div className="rk-launcher-ic">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <path d="M12 4v16" />
+                      </svg>
+                    </div>
+                    <div className="rk-launcher-info">
+                      <div className="rk-launcher-name">Orca 多 Agent 协同</div>
+                      <div className="rk-launcher-desc">Pi 主内核 Lead 派单、多 Worker 独立 Worktree 与双向队列</div>
+                    </div>
+                    <div className="rk-launcher-right">
+                      {orcaTeam?.status === 'active' && (
+                        <span className="rk-pill-ok tabular-nums">
+                          {orcaWorkers.filter((w) => w.status !== 'archived').length} Worker
+                        </span>
+                      )}
+                      {rightChevronSvg}
+                    </div>
+                  </button>
+
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('files')}>
                     <div className="rk-launcher-ic">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
@@ -2866,9 +2974,40 @@ export function App() {
                   setAppWorkbenchTab('manage');
                 }}
               />
+            ) : rpActiveTab === 'orca' ? (
+              <OrcaSplitView
+                connected={wsState === 'connected'}
+                leadSessionId={activeSessionId}
+                workingDir={currentWorkingDir}
+                {...(activeSession?.projectId
+                  ? { projectId: activeSession.projectId }
+                  : activeProject?.id
+                    ? { projectId: activeProject.id }
+                    : {})}
+                team={orcaTeam}
+                workers={orcaWorkers}
+                savedTeams={orcaSavedTeams}
+                modelGroups={routes.map((r) => r.group)}
+                invokeOrcaRpc={async (method, params) => {
+                  if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
+                  return await clientRef.current.rpc(`orca-coordinator.${method}`, params);
+                }}
+                subscribeSession={(sid, afterSeq, onEv) => {
+                  if (!clientRef.current) return () => {};
+                  return clientRef.current.subscribeSession(sid, afterSeq, onEv);
+                }}
+                onTeamChanged={() => {
+                  if (clientRef.current) void refreshOrcaState(clientRef.current, activeSessionId);
+                }}
+                onOpenWorkerDiff={(dir) => {
+                  openRightTab('diff');
+                  void refreshDiff(dir);
+                }}
+                onOpenWorkerSession={(sid) => handleSelectSession(sid)}
+              />
             ) : rpActiveTab === 'inbox' ? (
               <div className="rk-rp-stack">
-                <div className="rk-section-label">待处理审批与提问 ({inboxItems.length})</div>
+                <div className="rk-section-label">5 级注意力收件箱 · 待处理 ({inboxItems.length})</div>
                 {approvals.map((apr) => (
                   <div key={apr.id} className="rk-flat-card">
                     <div className="rk-approval-head">
@@ -2890,6 +3029,51 @@ export function App() {
                         onClick={() => void handleResolveApproval(apr.id, 'denied')}
                       >
                         拒绝
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {orcaWorkers
+                  .filter((w) => w.status === 'error')
+                  .map((w) => (
+                    <div key={`err-${w.id}`} className="rk-flat-card">
+                      <div className="rk-approval-head">
+                        <span className="rk-pill-warn">P1 · Orca Worker 异常</span>
+                        <span className="font-mono" style={{ fontSize: 12 }}>{w.label}</span>
+                      </div>
+                      <div style={{ fontSize: 12.5 }}>{w.lastError ?? 'Worker 执行失败，请检查并重试'}</div>
+                      <div className="rk-capsules">
+                        <button
+                          type="button"
+                          className="rk-btn-solid"
+                          onClick={() => {
+                            if (clientRef.current && orcaTeam) {
+                              void clientRef.current
+                                .rpc('orca-coordinator.switchFocus', { teamId: orcaTeam.id, workerRef: w.id })
+                                .catch(() => {});
+                            }
+                            openRightTab('orca');
+                          }}
+                        >
+                          查看 Worker
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                {questions.map((q) => (
+                  <div key={q.id} className="rk-flat-card">
+                    <div className="rk-approval-head">
+                      <span className="rk-pill">P2 · 异步提问</span>
+                      <span className="font-mono" style={{ fontSize: 11 }}>{q.sessionId}</span>
+                    </div>
+                    <div style={{ fontSize: 12.5 }}>{q.prompt}</div>
+                    <div className="rk-capsules">
+                      <button
+                        type="button"
+                        className="rk-btn-outline"
+                        onClick={() => handleSelectSession(q.sessionId)}
+                      >
+                        跳转会话回复
                       </button>
                     </div>
                   </div>
@@ -3690,6 +3874,17 @@ export function App() {
               >
                 <span>打开应用托管与分发市场</span>
                 <span className="font-mono">Apps</span>
+              </button>
+              <button
+                type="button"
+                className="rk-cmd-item"
+                onClick={() => {
+                  openRightTab('orca');
+                  setCmdOpen(false);
+                }}
+              >
+                <span>打开 Orca 多 Agent 协同分屏</span>
+                <span className="font-mono">Orca</span>
               </button>
               <button
                 type="button"

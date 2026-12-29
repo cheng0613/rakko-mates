@@ -88,6 +88,8 @@ export interface RuntimeSessionBindings {
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
   kmEndpointUrl?: string;
+  orcaEndpointUrl?: string;
+  orcaRole?: 'lead' | 'worker';
   dockerSandbox?: DockerSandboxExecConfig;
 }
 
@@ -183,6 +185,7 @@ export interface SessionRuntimeService {
   updateSession(ctx: RequestContext, input: UpdateSessionInput): Promise<SessionRecord>;
   deleteSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ deleted: boolean }>;
   listSessions(ctx: RequestContext, input?: { limit?: number }): Promise<SessionRecord[]>;
+  isSessionRunning(sessionId: string): boolean;
   getSessionRunState(ctx: RequestContext, input: { sessionId: string }): Promise<SessionLiveRunState>;
   getSessionStats(ctx: RequestContext, input: { sessionId: string }): Promise<AdapterSessionStats>;
   getWorkLedger(ctx: RequestContext, input: { sessionId: string }): Promise<SessionWorkLedger>;
@@ -433,6 +436,8 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(bindings.forgeEndpointUrl ? { forgeEndpointUrl: bindings.forgeEndpointUrl } : {}),
       ...(bindings.questionEndpointUrl ? { questionEndpointUrl: bindings.questionEndpointUrl } : {}),
       ...(bindings.kmEndpointUrl ? { kmEndpointUrl: bindings.kmEndpointUrl } : {}),
+      ...(bindings.orcaEndpointUrl ? { orcaEndpointUrl: bindings.orcaEndpointUrl } : {}),
+      ...(bindings.orcaRole ? { orcaRole: bindings.orcaRole } : {}),
       ...(bindings.dockerSandbox ? { dockerSandbox: bindings.dockerSandbox } : {}),
     });
     activeHandles.set(session.id, {
@@ -607,6 +612,10 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
 
     async listSessions(ctx, input) {
       return repository.listSessions(ctx.workspaceId, input?.limit ?? 50);
+    },
+
+    isSessionRunning(sessionId) {
+      return activeRuns.has(sessionId);
     },
 
     async getSessionRunState(_ctx, input) {

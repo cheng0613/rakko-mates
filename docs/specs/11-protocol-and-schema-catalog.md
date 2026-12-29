@@ -1,6 +1,6 @@
 # 方案 11：统一协议、服务端口与分服务 Schema 目录（L2 Engineering Catalog）
 
-> **文档版本**：`v1.4` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.4 修订**：增补 Stage B0 项目资产中枢（`ast_` / `ctx_` 前缀、`asset://` 协议、`km_project_assets`、`km_project_context_entries` 与轻量 FTS5 知识库 `KnowledgeMemoryPort` 契约，对齐 ADR-0003）  
+> **文档版本**：`v1.5` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.5 修订**：增补 Stage B1 Cindy 对齐版 Pi Orca 协同契约（`rpt_` / `stm_` 前缀、`OrcaCoordinatorPort` 24 Lead + 1 Worker 方法、`orca_reports` / `orca_saved_teams` / `orca_queue_versions` 表，对齐 ADR-0003）  
 > **对应实现包**：`packages/contracts` + `packages/service-kit` + 各 `services/*/src/db`  
 > **定位**：M0 编码落地的**唯一工程契约目录**，汇集全系统 ID 规范、错误码、WS 帧、9 大服务 Port、领域事件主题表与分服务数据库归属清单。
 
@@ -24,7 +24,7 @@
 | `apr_` | Approval | `qst_` | AsyncQuestion | `sag_` | Saga Instance |
 | `squ_` | SessionQueuedTurn | `chk_` | SessionCheckpoint | `mem_` | MemoryEntry |
 | `skl_` | WorkspaceSkill | `mcp_` | ExternalMcpServer | `ast_` | ProjectAsset |
-| `ctx_` | ProjectContextEntry | | | | |
+| `ctx_` | ProjectContextEntry | `rpt_` | OrcaReport | `stm_` | OrcaSavedTeam |
 
 ### 1.2 统一调用上下文（`RequestContext`）
 
@@ -124,7 +124,7 @@ type ServerWsFrame =
 | **`WorkspaceNodePort`** | `workspace-node` | `createPairing`, `registerNode`, `discoverLanPeers`, `listNodes`, `revokeNode`, `createShareGrant`, `revokeShareGrant`, `resolveDelegatedRoute`, `upsertProject`, `listProjects`, `getDriverCapabilities`, `prepareWorkspaceRun`, `createWorktree`, `getWorktreeDiff`, `mergeWorktree`, `removeWorktree`, `createWorkspaceSnapshot`, `restoreWorkspaceSnapshot`, `openPty`, `checkRemoteProcessAlive` |
 | **`CuaSandboxPort`** | `cua-sandbox` | `allocateTarget`, `releaseTarget`, `observe`, `executeAction`, `requestHumanTakeover`, `resumeFromTakeover`, `listTimelineSteps`, `attachNoVnc`, `gcOrphanContainers` |
 | **`SessionRuntimePort`** | `session-runtime` | `createSession`, `getSession`, `listSessions`, `getWorkLedger`, `compactSession`, `sendTurn` *(含多模态 `images`)*, `enqueueTurn`, `listQueuedTurns`, `updateQueuedTurn`, `cancelQueuedTurn`, `promoteQueuedTurnToSteer`, `steerTurn`, `interruptTurn`, `idleReleaseSession`, `closeSession`, `switchHarnessHandover`, `listCheckpoints`, `rewindToCheckpoint`, `appendEvent`, `listEvents`, `searchEvents`, `resolveApproval`, `askAsyncQuestion`, `answerAsyncQuestion`, `listRuntimeVersions`, `setActiveRuntimeVersion`, `rollbackRuntimeVersion` |
-| **`OrcaCoordinatorPort`** | `orca-coordinator` | `startTeam`, `endTeam`, `createWorkers`, `listWorkers`, `updateWorker`, `idleWorker`, `archiveWorker`, `sendToWorker`, `waitForBatch`, `sendToLead`, `boardCreateTasks`, `boardUpdateTask`, `boardListTasks`, `queueGet/Update/Merge/Cancel/Move/Steer`, `recordHumanIntervention` |
+| **`OrcaCoordinatorPort`** | `orca-coordinator` | `startTeam`, `getTeam`, `getTeamByLeadSession`, `listTeams`, `endTeam`, `createWorkers`, `listWorkers`, `switchFocus`, `updateWorker`, `setWorkerRuntime`, `idleWorker`, `archiveWorker`, `sendToWorker`, `interruptWorker`, `waitForBatch`, `readReport`, `sendToLead`, `boardCreateTasks/UpdateTask/ListTasks`, `queueGet/Update/Merge/Cancel/Move/Hold/Release/Steer`, `setWorkerQueuePaused`, `recordHumanIntervention`, `listSavedTeams/saveTeam/deleteSavedTeam` |
 | **`WorkflowOrchestratorPort`** | `workflow-orchestrator` | `registerDifyApp`, `listDifyApps`, `saveWorkflow`, `publishWorkflow`, `validateWorkflow`, `setDefaultVersion`, `configureShadowRun`, `startRun`, `getRun`, `listRuns`, `cancelRun`, `resolveHumanGate`, `rejectToNode`, `replayFromNode`, `bindWorkspaceRun`, `ingestExternalUsage` |
 | **`AppHostingPort`** | `app-hosting` | `ensureDefaultSpace`, `listSpaces`, `saveSpace`, `saveGitProvider`, `listGitProviders`, `deleteGitProvider`, `testGitProvider`, `createSpaceApp`, `listGitBindings`, `syncAppNow`, `toggleAutoSync`, `validateManifest`, `packRelease`, `forgePackDraft`, `listApps`, `listReleases`, `promoteChannel`, `rollbackChannel`, `approveRelease`, `suspendApp`, `installApp`, `listInstalls`, `upgradeInstall`, `uninstallApp`, `createShareLink`, `listShareLinks`, `revokeShareLink`, `kvOp`, `recordsOp`, `filesOp`, `exportBundle`, `importBundle` |
 | **`OrchestrationBridgePort`** *(解耦桥)* | 装配层绑定 | `invokeWorkflowFromOrca(ctx, slug, inputs)`, `invokeOrcaFromWorkflow(ctx, blueprintSlug, goal, initialTasks)` |
@@ -170,7 +170,7 @@ type ServerWsFrame =
 | **`workspace-node`** | `wn_nodes`, `wn_node_pairings`, `wn_share_grants`（成员间 Harness 共享与客座隔离策略）, `wn_projects`, `wn_worktrees`, `wn_pty_sessions`, `wn_outbox_events`, `wn_idempotency_keys` | `wn_worktrees(node_id, path)` 唯一；`wn_nodes(workspace_id, status)` |
 | **`cua-sandbox`** | `cua_sessions`, `cua_timeline_steps`, `cua_browser_profiles`, `cua_profile_locks`, `cua_outbox_events` | `cua_profile_locks(profile_id PK)`（读写独占锁）；`cua_timeline_steps(cua_session_id, step_index)` 唯一 |
 | **`session-runtime`** | `sr_sessions`, `sr_session_events`, `sr_session_events_fts`, `sr_session_handovers`, `sr_work_ledgers`, `sr_turn_queue`, `sr_checkpoints`, `sr_approvals`, `sr_session_allowed_tools`, `sr_async_questions`, `sr_outbox_events`, `sr_idempotency_keys` | **`sr_session_events(session_id, seq)` 唯一递增索引**（WS `afterSeq` 核心）；`sr_sessions(workspace_id, updated_at)`；`sr_turn_queue(session_id, status, position)`；`sr_checkpoints(session_id, seq)` |
-| **`orca-coordinator`** | `orca_teams`, `orca_workers`, `orca_dispatches`, `orca_task_nodes`, `orca_task_edges`, `orca_message_queue`, `orca_human_interventions`, `orca_sagas`, `orca_outbox_events`, `orca_idempotency_keys` | `orca_dispatches(worker_id, epoch)` 唯一；`orca_task_edges(task_id, depends_on_task_id)` 主键；`orca_message_queue(target_session_id, direction, status, priority, created_at)` |
+| **`orca-coordinator`** | `orca_teams`, `orca_workers`, `orca_dispatches`, `orca_task_nodes`, `orca_task_edges`, `orca_message_queue`, `orca_queue_versions`, `orca_reports`, `orca_human_interventions`, `orca_saved_teams`, `orca_sagas`, `orca_outbox_events`, `orca_idempotency_keys` | `orca_dispatches(worker_id, epoch)` 唯一；`orca_task_edges(task_id, depends_on_task_id)` 主键；`orca_message_queue(target_session_id, direction, status, position)`；`orca_queue_versions(target_session_id, direction)` 主键；`orca_reports(team_id, created_at_ms)` |
 | **`workflow-orchestrator`** | `wf_dify_apps`（加密 Dify App Key）, `wf_definitions`, `wf_runs`, `wf_step_runs`, `wf_external_usage_executions`, `wf_outbox_events`, `wf_idempotency_keys` | `wf_definitions(workspace_id, slug, version)` 唯一；`wf_dify_apps(workspace_id, slug)` 唯一；`wf_step_runs(run_id, node_id, attempt)` 唯一 |
 | **`app-hosting`** | `app_spaces`, `app_git_providers`, `app_git_bindings`, `app_apps`, `app_releases`, `app_installs`, `app_share_links`, `app_kv`, `app_records`, `app_files`, `app_outbox_events`, `app_idempotency_keys` | `app_spaces(workspace_id, slug)` 唯一；`app_git_bindings(app_id)` 唯一；`app_releases(app_id, version)` 唯一；`app_kv(app_id, scope_key, k)` 主键；`app_share_links(token_hash)` 唯一 |
 
