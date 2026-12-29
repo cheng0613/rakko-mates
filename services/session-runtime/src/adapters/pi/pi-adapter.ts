@@ -33,6 +33,7 @@ export default function (pi: ExtensionAPI) {
   const policyUrl = process.env.RAKKO_POLICY_URL;
   const forgeUrl = process.env.RAKKO_FORGE_URL;
   const questionUrl = process.env.RAKKO_QUESTION_URL;
+  const kmUrl = process.env.RAKKO_KM_URL;
   const appendixPath = process.env.RAKKO_SYSTEM_APPENDIX_PATH;
 
   if (proxyUrl) {
@@ -206,6 +207,202 @@ export default function (pi: ExtensionAPI) {
       },
     });
   }
+
+  // Stage A4: Knowledge-Memory, Skills & External MCP Gateway progressive tools (KM-01 / KM-04 / KM-05)
+  if (kmUrl && typeof (pi as any).registerTool === "function") {
+    const callKm = async (endpoint: string, body: Record<string, unknown>) => {
+      const resp = await fetch(kmUrl + endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { code?: string; message?: string } };
+      if (!resp.ok || !json.ok) {
+        const prefix = json.error && json.error.code ? "[" + json.error.code + "] " : "";
+        throw new Error(prefix + ((json.error && json.error.message) || ("KM error HTTP " + resp.status)));
+      }
+      return json.result;
+    };
+
+    const registerKmTool = (
+      name: string,
+      label: string,
+      description: string,
+      promptSnippet: string,
+      parameters: Record<string, unknown>,
+      endpoint: string,
+    ) => {
+      (pi as any).registerTool({
+        name,
+        label,
+        description,
+        promptSnippet,
+        parameters,
+        async execute(_id: string, params: Record<string, unknown>) {
+          const result = await callKm(endpoint, params ?? {});
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+        },
+      });
+    };
+
+    registerKmTool(
+      "memory_read",
+      "Read Long-Term Memory",
+      "Read the full body of a user or project long-term memory entry by slug name or filename from the memory index.",
+      "memory_read(name | filename, scope?): read full memory shard.",
+      {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          filename: { type: "string" },
+          scope: { type: "string", enum: ["user", "project"] },
+        },
+      },
+      "/memory/read",
+    );
+
+    registerKmTool(
+      "memory_search",
+      "Search Long-Term Memory",
+      "Search user and project long-term memories by keywords (FTS5 + CJK substring).",
+      "memory_search(query, scope?, limit?): search persistent memories.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          scope: { type: "string", enum: ["user", "project"] },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      "/memory/search",
+    );
+
+    registerKmTool(
+      "memory_write",
+      "Write Long-Term Memory",
+      "Persist a reusable user preference, feedback rule, project context, or external reference. Forbidden for Orca Worker sessions.",
+      "memory_write(category, name, title, description, body, scope?, mode?): create or update a memory entry.",
+      {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["user", "project"] },
+          category: { type: "string", enum: ["user", "feedback", "project", "reference"] },
+          name: { type: "string" },
+          title: { type: "string" },
+          description: { type: "string" },
+          body: { type: "string" },
+          mode: { type: "string", enum: ["create", "update", "upsert"] },
+        },
+        required: ["category", "name", "title", "description", "body"],
+      },
+      "/memory/write",
+    );
+
+    registerKmTool(
+      "memory_delete",
+      "Delete Long-Term Memory",
+      "Delete an obsolete or superseded memory entry by slug name.",
+      "memory_delete(name, scope?): remove a memory entry.",
+      {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          scope: { type: "string", enum: ["user", "project"] },
+        },
+        required: ["name"],
+      },
+      "/memory/delete",
+    );
+
+    registerKmTool(
+      "memory_consolidate",
+      "Consolidate Long-Term Memories",
+      "Atomically merge multiple memory entries into a single compact entry when approaching index size limits.",
+      "memory_consolidate(scope, sources, target): merge memory entries.",
+      {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["user", "project"] },
+          sources: { type: "array", items: { type: "string" } },
+          target: {
+            type: "object",
+            properties: {
+              category: { type: "string", enum: ["user", "feedback", "project", "reference"] },
+              name: { type: "string" },
+              title: { type: "string" },
+              description: { type: "string" },
+              body: { type: "string" },
+            },
+            required: ["category", "name", "title", "description", "body"],
+          },
+        },
+        required: ["scope", "sources", "target"],
+      },
+      "/memory/consolidate",
+    );
+
+    registerKmTool(
+      "skill_load",
+      "Load Skill Instructions",
+      "Read the full SKILL.md manual for a discovered skill slug on demand.",
+      "skill_load(slug): load full instructions for a skill from the roster.",
+      {
+        type: "object",
+        properties: { slug: { type: "string" } },
+        required: ["slug"],
+      },
+      "/skills/load",
+    );
+
+    registerKmTool(
+      "mcp_list_tools",
+      "List External MCP Tools",
+      "List approved tools across registered external MCP servers (lightweight roster).",
+      "mcp_list_tools(serverId?): list approved external MCP tools.",
+      {
+        type: "object",
+        properties: { serverId: { type: "string" } },
+      },
+      "/mcp/list-tools",
+    );
+
+    registerKmTool(
+      "mcp_describe_tool",
+      "Describe External MCP Tool Schema",
+      "Fetch full description and JSON inputSchema for one external MCP tool before calling it.",
+      "mcp_describe_tool(serverId, toolName): inspect full MCP tool schema.",
+      {
+        type: "object",
+        properties: {
+          serverId: { type: "string", description: "Server ID or slug" },
+          toolName: { type: "string" },
+        },
+        required: ["serverId", "toolName"],
+      },
+      "/mcp/describe-tool",
+    );
+
+    registerKmTool(
+      "mcp_call_tool",
+      "Call External MCP Tool",
+      "Invoke an approved external MCP tool via Rakko host gateway (credentials isolated, SHA-256 drift-protected).",
+      "mcp_call_tool(serverId, toolName, arguments?): invoke external MCP tool.",
+      {
+        type: "object",
+        properties: {
+          serverId: { type: "string", description: "Server ID or slug" },
+          toolName: { type: "string" },
+          arguments: { type: "object" },
+        },
+        required: ["serverId", "toolName"],
+      },
+      "/mcp/call-tool",
+    );
+  }
 }
 `;
 }
@@ -303,6 +500,7 @@ export class PiAdapter implements AgentAdapter {
       if (input.policyEndpointUrl) dockerArgs.push('-e', `RAKKO_POLICY_URL=${input.policyEndpointUrl}`);
       if (input.forgeEndpointUrl) dockerArgs.push('-e', `RAKKO_FORGE_URL=${input.forgeEndpointUrl}`);
       if (input.questionEndpointUrl) dockerArgs.push('-e', `RAKKO_QUESTION_URL=${input.questionEndpointUrl}`);
+      if (input.kmEndpointUrl) dockerArgs.push('-e', `RAKKO_KM_URL=${input.kmEndpointUrl}`);
       if (cAppendixPath) dockerArgs.push('-e', `RAKKO_SYSTEM_APPENDIX_PATH=${cAppendixPath}`);
       if (input.reasoningEffort) dockerArgs.push('-e', `RAKKO_REASONING_EFFORT=${input.reasoningEffort}`);
 
@@ -350,6 +548,9 @@ export class PiAdapter implements AgentAdapter {
       }
       if (input.questionEndpointUrl) {
         childEnv.RAKKO_QUESTION_URL = input.questionEndpointUrl;
+      }
+      if (input.kmEndpointUrl) {
+        childEnv.RAKKO_KM_URL = input.kmEndpointUrl;
       }
       if (hostAppendixPath) {
         childEnv.RAKKO_SYSTEM_APPENDIX_PATH = hostAppendixPath;

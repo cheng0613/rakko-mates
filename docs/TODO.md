@@ -53,9 +53,9 @@
 - [x] **A3-04 · 检索、Markdown 增强与运维 CLI（原 `M2-04`）**：`sr_session_events` FTS5 全局搜索、Markdown 代码高亮/表格/一键复制、以及 `rakko backup`（`VACUUM INTO`）/ `rakko restore` / `rakko doctor --bundle`（**SEC-05**）
 
 ### A4 · 轻量 Agent 生态核（`services/knowledge-memory` 首期）
-- [ ] **A4-01 · 跨引擎长期记忆（User / Project Memory）**：Markdown 分片 + FTS5 检索 + 主仓 `git-common-dir` 归并 + 12KB 硬上限 + 预置 `orcaRole === 'worker'` 硬只读拦截（**CT-10、KM-01、KM-02**）
-- [ ] **A4-02 · Skills（`SKILL.md`）渐进披露与项目信任门禁**：按需目录匹配加载，陌生仓库提示确认（**KM-04**）
-- [ ] **A4-03 · External MCP Gateway（渐进式工具发现 + 防投毒）**：外部 MCP 服务器登记、凭据隔离、轻量 Roster → 按需查 Schema → 调用、工具描述 SHA-256 指纹防漂移投毒（**KM-05**）
+- [x] **A4-01 · 跨引擎长期记忆（User / Project Memory）**：Markdown 分片 + FTS5 检索 + 主仓 `git-common-dir` 归并 + 12KB 硬上限 + 预置 `orcaRole === 'worker'` 硬只读拦截（**CT-10、KM-01、KM-02**）
+- [x] **A4-02 · Skills（`SKILL.md`）渐进披露与项目信任门禁**：按需目录匹配加载，陌生仓库提示确认（**KM-04**）
+- [x] **A4-03 · External MCP Gateway（渐进式工具发现 + 防投毒）**：外部 MCP 服务器登记、凭据隔离、轻量 Roster → 按需查 Schema → 调用、工具描述 SHA-256 指纹防漂移投毒（**KM-05**）
 
 ---
 

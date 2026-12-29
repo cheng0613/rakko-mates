@@ -33,6 +33,7 @@ import {
   type SessionSummary,
 } from '@rakko/ui-session';
 import { XtermPane } from './components/XtermPane.js';
+import { EcosystemPanel } from './components/EcosystemPanel.js';
 
 interface RouteSummary {
   group: string;
@@ -112,7 +113,7 @@ interface LiveRunState {
   activeTools: Array<{ toolCallId: string; toolName: string; startedAtMs: number }>;
 }
 
-type InspectorTabId = 'launcher' | 'inbox' | 'gateway' | 'files' | 'diff' | 'terminal';
+type InspectorTabId = 'launcher' | 'inbox' | 'gateway' | 'ecosystem' | 'files' | 'diff' | 'terminal';
 type RightPanelTabId = InspectorTabId | `app:${string}`;
 
 interface OpenRightTab {
@@ -357,6 +358,7 @@ export function App() {
         const defaultLabels: Record<Exclude<InspectorTabId, 'launcher'>, string> = {
           inbox: '审批与通知',
           gateway: '模型与账本',
+          ecosystem: '记忆与生态',
           files: '文件',
           diff: '审查',
           terminal: '终端',
@@ -1553,6 +1555,13 @@ export function App() {
                 <span>搜索</span>
                 <span className="rk-sb-nav-meta font-mono">⌘K</span>
               </button>
+              <button type="button" className="rk-sb-nav-item" onClick={() => openRightTab('ecosystem')}>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                  <path d="M12 3a6 6 0 0 0-6 6c0 2.5 1.5 4.2 3 5.5V17h6v-2.5c1.5-1.3 3-3 3-5.5a6 6 0 0 0-6-6Z" />
+                  <path d="M9 21h6" />
+                </svg>
+                <span>记忆 · Skills · MCP</span>
+              </button>
               <button type="button" className="rk-sb-nav-item" onClick={() => openRightTab('gateway')}>
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
                   <circle cx="5" cy="12" r="1.5" />
@@ -2432,6 +2441,20 @@ export function App() {
                     </div>
                   </button>
 
+                  <button type="button" className="rk-launcher-item" onClick={() => openRightTab('ecosystem')}>
+                    <div className="rk-launcher-ic">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                        <path d="M12 3a6 6 0 0 0-6 6c0 2.5 1.5 4.2 3 5.5V17h6v-2.5c1.5-1.3 3-3 3-5.5a6 6 0 0 0-6-6Z" />
+                        <path d="M9 21h6" />
+                      </svg>
+                    </div>
+                    <div className="rk-launcher-info">
+                      <div className="rk-launcher-name">记忆 · Skills · 外部 MCP</div>
+                      <div className="rk-launcher-desc">跨引擎长期记忆、项目技能信任门禁与防投毒 MCP 网关</div>
+                    </div>
+                    <div className="rk-launcher-right">›</div>
+                  </button>
+
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('gateway')}>
                     <div className="rk-launcher-ic">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
@@ -2502,6 +2525,15 @@ export function App() {
                   </div>
                 ))}
               </div>
+            ) : rpActiveTab === 'ecosystem' ? (
+              <EcosystemPanel
+                connected={wsState === 'connected'}
+                workingDir={currentWorkingDir}
+                invokeKmRpc={async (method, params) => {
+                  if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
+                  return await clientRef.current.rpc(`knowledge-memory.${method}`, params);
+                }}
+              />
             ) : rpActiveTab === 'gateway' ? (
               <div className="rk-rp-stack">
                 <div className="rk-flat-card">

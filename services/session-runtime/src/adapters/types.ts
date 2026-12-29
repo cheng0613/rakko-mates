@@ -45,6 +45,7 @@ export interface StartAdapterSessionInput {
   policyEndpointUrl?: string;
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
+  kmEndpointUrl?: string;
   dockerSandbox?: DockerSandboxExecConfig;
   resumeNativeSessionId?: string;
   startupSignal?: AbortSignal;
