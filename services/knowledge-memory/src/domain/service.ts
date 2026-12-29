@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
+  KbOwnerKindSchema,
   MEMORY_INDEX_HARD_LIMIT_BYTES,
   MEMORY_INDEX_SOFT_LIMIT_BYTES,
   MEMORY_SHARD_HARD_LIMIT_BYTES,
@@ -8,7 +9,13 @@ import {
   McpTransportKindSchema,
   MemoryCategorySchema,
   MemoryScopeSchema,
+  ProjectAssetKindSchema,
+  ProjectContextKindSchema,
   RakkoError,
+  type KbDocumentRecord,
+  type KbOwnerKind,
+  type KbSearchResult,
+  type KnowledgeBaseRecord,
   type McpServerRecord,
   type McpToolCallResult,
   type McpToolFingerprintRecord,
@@ -18,6 +25,11 @@ import {
   type MemoryScope,
   type MemorySearchHit,
   type MemoryWriteResult,
+  type ProjectAssetContent,
+  type ProjectAssetKind,
+  type ProjectAssetRecord,
+  type ProjectContextEntry,
+  type ProjectContextKind,
   type ProjectTrustRecord,
   type PromptMemoryIndex,
   type RequestContext,
@@ -25,7 +37,19 @@ import {
   type SkillListResult,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
-import { KnowledgeMemoryRepository, type StoredMcpServer } from '../db/repository.js';
+import { KnowledgeMemoryRepository, type StoredMcpServer, type StoredProjectAsset } from '../db/repository.js';
+import {
+  MAX_PROJECT_ASSET_BYTES,
+  buildUntrustedKbPromptBlock,
+  chunkTextDocument,
+  inferAssetKind,
+  isIndexableTextAsset,
+  parseAssetUri,
+  readBlobIfExists,
+  removeBlobIfExists,
+  sha256Buffer,
+  writeDedupedBlob,
+} from '../kb-assets.js';
 import {
   assertMemoryWritable,
   buildMemoryScopeKey,
@@ -75,6 +99,8 @@ export interface KnowledgeMemoryServiceOptions {
   eventBus?: EventBus;
   /** Optional directory for lazy Markdown shard + MEMORY.md mirroring (never created until first write). */
   memoryRootDir?: string;
+  /** Optional directory for SHA-256 content-addressed project asset blobs. */
+  assetsRootDir?: string;
   /** Optional override for user-layer skills directory (defaults to ~/.rakko/skills). */
   userSkillsDir?: string;
   /** AES-256-GCM cipher for encrypting external MCP credentials at rest. */
@@ -210,12 +236,114 @@ export interface KnowledgeMemoryService {
     input: { serverId: string; toolName: string },
   ): Promise<McpToolFingerprintRecord>;
 
-  /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster. */
-  buildPromptEcosystemAppendix(ctx: RequestContext, input?: { workingDir?: string | undefined }): Promise<string>;
+  // B0-02: Project Asset Hub (asset://<projectId>/<assetId> + SHA-256 dedup)
+  assetPut(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      name: string;
+      kind?: ProjectAssetKind | undefined;
+      mimeType?: string | undefined;
+      textContent?: string | undefined;
+      dataBase64?: string | undefined;
+      indexInKb?: boolean | undefined;
+      sourceSessionId?: string | undefined;
+      sourceRunId?: string | undefined;
+      sourceNodeId?: string | undefined;
+      tags?: string[] | undefined;
+    },
+  ): Promise<ProjectAssetRecord>;
+  assetGet(
+    ctx: RequestContext,
+    input: { uriOrId: string; includeContent?: boolean | undefined },
+  ): Promise<ProjectAssetContent>;
+  assetList(
+    ctx: RequestContext,
+    input: { projectId: string; kind?: ProjectAssetKind | undefined; limit?: number | undefined },
+  ): Promise<ProjectAssetRecord[]>;
+  assetDelete(ctx: RequestContext, input: { assetId: string }): Promise<{ deleted: boolean }>;
+
+  // B0-02: Lightweight Platform Knowledge Base (FTS5 + Atomic Hot-Update + SEC-08 trusted="false")
+  kbCreate(
+    ctx: RequestContext,
+    input: {
+      ownerKind: KbOwnerKind;
+      ownerId: string;
+      slug: string;
+      title: string;
+      description?: string | undefined;
+    },
+  ): Promise<KnowledgeBaseRecord>;
+  kbList(
+    ctx: RequestContext,
+    input?: { ownerKind?: KbOwnerKind | undefined; ownerId?: string | undefined; slug?: string | undefined },
+  ): Promise<KnowledgeBaseRecord[]>;
+  kbUploadDoc(
+    ctx: RequestContext,
+    input: {
+      kbId?: string | undefined;
+      ownerKind?: KbOwnerKind | undefined;
+      ownerId?: string | undefined;
+      kbSlug?: string | undefined;
+      sourceName: string;
+      content: string;
+      mimeType?: string | undefined;
+      assetId?: string | undefined;
+    },
+  ): Promise<KbDocumentRecord>;
+  kbListDocs(ctx: RequestContext, input: { kbId: string }): Promise<KbDocumentRecord[]>;
+  kbDeleteDoc(ctx: RequestContext, input: { docId: string }): Promise<{ deleted: boolean }>;
+  kbSearch(
+    ctx: RequestContext,
+    input: {
+      query: string;
+      kbId?: string | undefined;
+      kbSlug?: string | undefined;
+      ownerKind?: KbOwnerKind | undefined;
+      ownerId?: string | undefined;
+      limit?: number | undefined;
+    },
+  ): Promise<KbSearchResult>;
+
+  // B0-03: Project Context Timeline Archive (work ledgers, handovers, turn summaries, notes)
+  contextArchive(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      kind: ProjectContextKind;
+      title: string;
+      summary: string;
+      sourceSessionId?: string | undefined;
+      sourceRunId?: string | undefined;
+      sourceNodeId?: string | undefined;
+      filesTouched?: string[] | undefined;
+      commandsRun?: string[] | undefined;
+      assetUris?: string[] | undefined;
+    },
+  ): Promise<ProjectContextEntry>;
+  contextList(
+    ctx: RequestContext,
+    input: { projectId: string; limit?: number | undefined },
+  ): Promise<ProjectContextEntry[]>;
+  contextSearch(
+    ctx: RequestContext,
+    input: { projectId: string; query: string; limit?: number | undefined },
+  ): Promise<ProjectContextEntry[]>;
+
+  /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster + Project Hub hints. */
+  buildPromptEcosystemAppendix(
+    ctx: RequestContext,
+    input?: { workingDir?: string | undefined; projectId?: string | undefined },
+  ): Promise<string>;
 }
 
 function stripSecrets(server: StoredMcpServer): McpServerRecord {
   const { secretsEnc: _hidden, ...pub } = server;
+  return pub;
+}
+
+function stripAssetStorage(asset: StoredProjectAsset): ProjectAssetRecord {
+  const { blobPath: _b, inlineText: _t, inlineBase64: _d, ...pub } = asset;
   return pub;
 }
 
@@ -234,7 +362,7 @@ function resolveDefaultMemoryScope(category: MemoryCategory, explicit?: MemorySc
 }
 
 export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions): KnowledgeMemoryService {
-  const { repository, memoryRootDir, userSkillsDir } = opts;
+  const { repository, memoryRootDir, assetsRootDir, userSkillsDir } = opts;
   const secretCipher = opts.secretCipher ?? createEphemeralFallbackCipher();
   const mcpTransport = opts.mcpTransport ?? defaultMcpTransportDriver;
   const getNowMs = opts.nowMs ?? (() => Date.now());
@@ -948,7 +1076,310 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         sections.push(mcpLines.join('\n'));
       }
 
+      // 4. B0 Lightweight Project Asset Hub & KB Roster (on-demand pointers, zero context bloat)
+      if (input?.projectId) {
+        const assets = repository.listProjectAssets(ctx.workspaceId, input.projectId, { limit: 15 });
+        const kbs = repository.listKnowledgeBases(ctx.workspaceId, {
+          ownerKind: 'project',
+          ownerId: input.projectId,
+        });
+        const totalDocs = kbs.reduce((acc, k) => acc + k.docCount, 0);
+        const recentCtx = repository.listProjectContextEntries(ctx.workspaceId, input.projectId, 5);
+        if (assets.length > 0 || totalDocs > 0 || recentCtx.length > 0) {
+          const hubLines: string[] = [
+            `# Project Asset Hub & Context (projectId=${input.projectId})`,
+            'Use kb_search(query) to search project docs (results wrapped as trusted="false"), project_asset_list/read/put to inspect or save shared artifacts (asset:// URIs), and project_context_list(query?) to inspect prior session work ledgers.',
+          ];
+          if (totalDocs > 0) {
+            hubLines.push(`- Knowledge Base: ${totalDocs} indexed document(s) across ${kbs.length} KB(s)`);
+          }
+          if (assets.length > 0) {
+            hubLines.push(
+              `- Project Assets (${assets.length} shown): ${assets
+                .slice(0, 8)
+                .map((a) => `${a.name} (${a.uri})`)
+                .join(', ')}`,
+            );
+          }
+          if (recentCtx.length > 0) {
+            hubLines.push(
+              `- Recent Session Contexts: ${recentCtx
+                .slice(0, 4)
+                .map((c) => `${c.title} [${c.kind}]`)
+                .join(' | ')}`,
+            );
+          }
+          sections.push(hubLines.join('\n'));
+        }
+      }
+
       return sections.join('\n\n').trim();
+    },
+
+    // --- B0-02 Project Assets ---
+
+    async assetPut(ctx, input) {
+      const projectId = input.projectId.trim();
+      const name = input.name.trim();
+      if (!projectId || !name) {
+        throw new RakkoError('INVALID_PARAMS', 'projectId and asset name are required', { traceId: ctx.traceId });
+      }
+      if (input.textContent === undefined && input.dataBase64 === undefined) {
+        throw new RakkoError('INVALID_PARAMS', 'Either textContent or dataBase64 must be provided', {
+          traceId: ctx.traceId,
+        });
+      }
+
+      let rawBuf: Buffer;
+      let decodedText: string | undefined;
+      if (input.textContent !== undefined) {
+        decodedText = input.textContent;
+        rawBuf = Buffer.from(input.textContent, 'utf8');
+      } else {
+        const cleaned = input.dataBase64!.replace(/^data:[^;]+;base64,/, '');
+        rawBuf = Buffer.from(cleaned, 'base64');
+      }
+
+      if (rawBuf.length > MAX_PROJECT_ASSET_BYTES) {
+        throw new RakkoError(
+          'INVALID_PARAMS',
+          `Asset size (${rawBuf.length} bytes) exceeds 10MB limit (${MAX_PROJECT_ASSET_BYTES} bytes)`,
+          { traceId: ctx.traceId },
+        );
+      }
+
+      const mimeType = (input.mimeType ?? (decodedText !== undefined ? 'text/markdown' : 'application/octet-stream')).trim();
+      const kind = inferAssetKind(name, mimeType, input.kind);
+      const sha256 = sha256Buffer(rawBuf);
+      const isText = decodedText !== undefined || isIndexableTextAsset(name, mimeType);
+      if (decodedText === undefined && isText) {
+        decodedText = rawBuf.toString('utf8');
+      }
+
+      const shouldIndex = Boolean(input.indexInKb ?? (kind === 'document' && isText)) && isText && Boolean(decodedText?.trim());
+      const blobPath = assetsRootDir ? writeDedupedBlob(assetsRootDir, sha256, rawBuf) : undefined;
+      const nowMs = getNowMs();
+
+      const stored = repository.insertProjectAsset({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        name,
+        kind,
+        mimeType,
+        sizeBytes: rawBuf.length,
+        sha256,
+        ...(blobPath ? { blobPath } : {}),
+        ...(!blobPath && decodedText !== undefined ? { inlineText: decodedText } : {}),
+        ...(!blobPath && decodedText === undefined ? { inlineBase64: rawBuf.toString('base64') } : {}),
+        textIndexed: shouldIndex,
+        ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
+        ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+        ...(input.sourceNodeId ? { sourceNodeId: input.sourceNodeId } : {}),
+        ...(input.tags ? { tags: input.tags } : {}),
+        nowMs,
+      });
+
+      if (shouldIndex && decodedText) {
+        const kb = repository.upsertKnowledgeBase({
+          workspaceId: ctx.workspaceId,
+          ownerKind: 'project',
+          ownerId: projectId,
+          slug: 'default',
+          title: '项目知识库',
+          description: '项目文档、代码规范与可检索资产',
+          nowMs,
+        });
+        const chunks = chunkTextDocument(decodedText);
+        if (chunks.length > 0) {
+          repository.upsertKbDocumentHotUpdate({
+            kbId: kb.id,
+            workspaceId: ctx.workspaceId,
+            sourceName: name,
+            mimeType,
+            sha256,
+            sizeBytes: rawBuf.length,
+            assetId: stored.id,
+            chunks,
+            nowMs,
+          });
+        }
+      }
+
+      return stripAssetStorage(stored);
+    },
+
+    async assetGet(ctx, input) {
+      const parsed = parseAssetUri(input.uriOrId);
+      const stored = repository.getProjectAssetById(parsed.assetId);
+      if (!stored || stored.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Project asset "${input.uriOrId}" not found`, { traceId: ctx.traceId });
+      }
+      if (parsed.projectId && stored.projectId !== parsed.projectId) {
+        throw new RakkoError('NOT_FOUND', `Asset URI project mismatch for "${input.uriOrId}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+      const asset = stripAssetStorage(stored);
+      if (input.includeContent === false) {
+        return { asset };
+      }
+
+      const isText = isIndexableTextAsset(stored.name, stored.mimeType);
+      const diskBuf = readBlobIfExists(stored.blobPath);
+      if (diskBuf) {
+        return isText
+          ? { asset, textContent: diskBuf.toString('utf8') }
+          : { asset, dataBase64: diskBuf.toString('base64') };
+      }
+      return {
+        asset,
+        ...(stored.inlineText !== undefined ? { textContent: stored.inlineText } : {}),
+        ...(stored.inlineBase64 !== undefined ? { dataBase64: stored.inlineBase64 } : {}),
+      };
+    },
+
+    async assetList(ctx, input) {
+      return repository
+        .listProjectAssets(ctx.workspaceId, input.projectId, {
+          ...(input.kind ? { kind: input.kind } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        })
+        .map(stripAssetStorage);
+    },
+
+    async assetDelete(ctx, input) {
+      const res = repository.deleteProjectAsset(ctx.workspaceId, input.assetId);
+      if (res.orphanBlobPath) {
+        removeBlobIfExists(res.orphanBlobPath);
+      }
+      return { deleted: res.deleted };
+    },
+
+    // --- B0-02 Lightweight Knowledge Base (KM-03 / SEC-08) ---
+
+    async kbCreate(ctx, input) {
+      const slug = normalizeMemorySlug(input.slug);
+      return repository.upsertKnowledgeBase({
+        workspaceId: ctx.workspaceId,
+        ownerKind: input.ownerKind,
+        ownerId: input.ownerId.trim(),
+        slug,
+        title: input.title.trim() || slug,
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        nowMs: getNowMs(),
+      });
+    },
+
+    async kbList(ctx, input) {
+      return repository.listKnowledgeBases(ctx.workspaceId, input);
+    },
+
+    async kbUploadDoc(ctx, input) {
+      const sourceName = input.sourceName.trim();
+      const content = input.content.replace(/\r\n/g, '\n');
+      if (!sourceName || !content.trim()) {
+        throw new RakkoError('INVALID_PARAMS', 'sourceName and non-empty document content are required', {
+          traceId: ctx.traceId,
+        });
+      }
+
+      let kb = input.kbId ? repository.getKnowledgeBaseById(input.kbId) : null;
+      if (kb && kb.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Knowledge base "${input.kbId}" not found`, { traceId: ctx.traceId });
+      }
+      if (!kb) {
+        const ownerKind: KbOwnerKind = input.ownerKind ?? (input.ownerId ? 'project' : 'workspace');
+        const ownerId = input.ownerId?.trim() || ctx.workspaceId;
+        const kbSlug = normalizeMemorySlug(input.kbSlug ?? 'default');
+        kb = repository.upsertKnowledgeBase({
+          workspaceId: ctx.workspaceId,
+          ownerKind,
+          ownerId,
+          slug: kbSlug,
+          title: ownerKind === 'project' ? '项目知识库' : '工作区知识库',
+          nowMs: getNowMs(),
+        });
+      }
+
+      const buf = Buffer.from(content, 'utf8');
+      const sha256 = sha256Buffer(buf);
+      const chunks = chunkTextDocument(content);
+      return repository.upsertKbDocumentHotUpdate({
+        kbId: kb.id,
+        workspaceId: ctx.workspaceId,
+        sourceName,
+        mimeType: input.mimeType ?? 'text/markdown',
+        sha256,
+        sizeBytes: buf.length,
+        ...(input.assetId ? { assetId: input.assetId } : {}),
+        chunks,
+        nowMs: getNowMs(),
+      });
+    },
+
+    async kbListDocs(ctx, input) {
+      const kb = repository.getKnowledgeBaseById(input.kbId);
+      if (!kb || kb.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Knowledge base "${input.kbId}" not found`, { traceId: ctx.traceId });
+      }
+      return repository.listKbDocuments(kb.id);
+    },
+
+    async kbDeleteDoc(ctx, input) {
+      return { deleted: repository.deleteKbDocument(ctx.workspaceId, input.docId) };
+    },
+
+    async kbSearch(ctx, input) {
+      let kbIds: string[] = [];
+      if (input.kbId) {
+        const kb = repository.getKnowledgeBaseById(input.kbId);
+        if (kb && kb.workspaceId === ctx.workspaceId) kbIds = [kb.id];
+      } else {
+        const kbs = repository.listKnowledgeBases(ctx.workspaceId, {
+          ...(input.ownerKind ? { ownerKind: input.ownerKind } : {}),
+          ...(input.ownerId ? { ownerId: input.ownerId } : {}),
+          ...(input.kbSlug ? { slug: normalizeMemorySlug(input.kbSlug) } : {}),
+        });
+        kbIds = kbs.map((k) => k.id);
+      }
+
+      const hits = repository.searchKbChunks(kbIds, input.query, input.limit ?? 8);
+      return {
+        hits,
+        promptBlock: buildUntrustedKbPromptBlock(hits.map((h) => h.wrappedXml)),
+      };
+    },
+
+    // --- B0-03 Project Context Timeline ---
+
+    async contextArchive(ctx, input) {
+      const projectId = input.projectId.trim();
+      const title = input.title.trim();
+      if (!projectId || !title) {
+        throw new RakkoError('INVALID_PARAMS', 'projectId and title are required', { traceId: ctx.traceId });
+      }
+      return repository.upsertProjectContextEntry({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        kind: input.kind,
+        ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
+        ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+        ...(input.sourceNodeId ? { sourceNodeId: input.sourceNodeId } : {}),
+        title,
+        summary: input.summary.trim(),
+        ...(input.filesTouched ? { filesTouched: input.filesTouched } : {}),
+        ...(input.commandsRun ? { commandsRun: input.commandsRun } : {}),
+        ...(input.assetUris ? { assetUris: input.assetUris } : {}),
+        nowMs: getNowMs(),
+      });
+    },
+
+    async contextList(ctx, input) {
+      return repository.listProjectContextEntries(ctx.workspaceId, input.projectId, input.limit ?? 30);
+    },
+
+    async contextSearch(ctx, input) {
+      return repository.searchProjectContextEntries(ctx.workspaceId, input.projectId, input.query, input.limit ?? 15);
     },
   };
 
@@ -1148,5 +1579,155 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
   registry.register('knowledge-memory', 'mcpApproveDrift', (ctx, raw) => {
     const input = z.object({ serverId: z.string().min(1), toolName: z.string().min(1) }).parse(raw);
     return service.mcpApproveDrift(ctx, input);
+  });
+
+  // Stage B0: Project Assets, Lightweight FTS5 KB & Context Timeline endpoints
+  registry.register('knowledge-memory', 'assetPut', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        name: z.string().min(1),
+        kind: ProjectAssetKindSchema.optional(),
+        mimeType: z.string().optional(),
+        textContent: z.string().optional(),
+        dataBase64: z.string().optional(),
+        indexInKb: z.boolean().optional(),
+        sourceSessionId: z.string().optional(),
+        sourceRunId: z.string().optional(),
+        sourceNodeId: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+      })
+      .parse(raw);
+    return service.assetPut(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'assetGet', (ctx, raw) => {
+    const input = z
+      .object({
+        uriOrId: z.string().min(1),
+        includeContent: z.boolean().optional(),
+      })
+      .parse(raw);
+    return service.assetGet(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'assetList', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        kind: ProjectAssetKindSchema.optional(),
+        limit: z.number().int().positive().max(200).optional(),
+      })
+      .parse(raw);
+    return service.assetList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'assetDelete', (ctx, raw) => {
+    const input = z.object({ assetId: z.string().min(1) }).parse(raw);
+    return service.assetDelete(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'kbCreate', (ctx, raw) => {
+    const input = z
+      .object({
+        ownerKind: KbOwnerKindSchema,
+        ownerId: z.string().min(1),
+        slug: z.string().min(1),
+        title: z.string().min(1),
+        description: z.string().optional(),
+      })
+      .parse(raw);
+    return service.kbCreate(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'kbList', (ctx, raw) => {
+    const input = z
+      .object({
+        ownerKind: KbOwnerKindSchema.optional(),
+        ownerId: z.string().optional(),
+        slug: z.string().optional(),
+      })
+      .optional()
+      .parse(raw);
+    return service.kbList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'kbUploadDoc', (ctx, raw) => {
+    const input = z
+      .object({
+        kbId: z.string().optional(),
+        ownerKind: KbOwnerKindSchema.optional(),
+        ownerId: z.string().optional(),
+        kbSlug: z.string().optional(),
+        sourceName: z.string().min(1),
+        content: z.string().min(1),
+        mimeType: z.string().optional(),
+        assetId: z.string().optional(),
+      })
+      .parse(raw);
+    return service.kbUploadDoc(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'kbListDocs', (ctx, raw) => {
+    const input = z.object({ kbId: z.string().min(1) }).parse(raw);
+    return service.kbListDocs(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'kbDeleteDoc', (ctx, raw) => {
+    const input = z.object({ docId: z.string().min(1) }).parse(raw);
+    return service.kbDeleteDoc(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'kbSearch', (ctx, raw) => {
+    const input = z
+      .object({
+        query: z.string().min(1),
+        kbId: z.string().optional(),
+        kbSlug: z.string().optional(),
+        ownerKind: KbOwnerKindSchema.optional(),
+        ownerId: z.string().optional(),
+        limit: z.number().int().positive().max(30).optional(),
+      })
+      .parse(raw);
+    return service.kbSearch(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextArchive', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        kind: ProjectContextKindSchema,
+        title: z.string().min(1),
+        summary: z.string(),
+        sourceSessionId: z.string().optional(),
+        sourceRunId: z.string().optional(),
+        sourceNodeId: z.string().optional(),
+        filesTouched: z.array(z.string()).optional(),
+        commandsRun: z.array(z.string()).optional(),
+        assetUris: z.array(z.string()).optional(),
+      })
+      .parse(raw);
+    return service.contextArchive(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextList', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        limit: z.number().int().positive().max(100).optional(),
+      })
+      .parse(raw);
+    return service.contextList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'contextSearch', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        query: z.string(),
+        limit: z.number().int().positive().max(100).optional(),
+      })
+      .parse(raw);
+    return service.contextSearch(ctx, input);
   });
 }

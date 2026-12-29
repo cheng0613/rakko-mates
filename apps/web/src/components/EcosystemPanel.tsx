@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
 import type {
+  KbDocumentRecord,
+  KbSearchResult,
+  KnowledgeBaseRecord,
   McpServerRecord,
   McpToolFingerprintRecord,
   McpToolRosterEntry,
@@ -7,6 +10,10 @@ import type {
   MemoryEntryRecord,
   MemoryScope,
   MemorySearchHit,
+  ProjectAssetContent,
+  ProjectAssetKind,
+  ProjectAssetRecord,
+  ProjectContextEntry,
   PromptMemoryIndex,
   SkillDocument,
   SkillListResult,
@@ -15,16 +22,47 @@ import type {
 export interface EcosystemPanelProps {
   connected: boolean;
   workingDir: string;
+  projectId?: string;
+  projectName?: string;
   invokeKmRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   onStatusNotice?: (msg: string) => void;
 }
 
-type SubTab = 'memory' | 'skills' | 'mcp';
+type SubTab = 'project' | 'memory' | 'skills' | 'mcp';
 
-export function EcosystemPanel({ connected, workingDir, invokeKmRpc, onStatusNotice }: EcosystemPanelProps) {
-  const [subTab, setSubTab] = useState<SubTab>('memory');
+function formatBytesShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function EcosystemPanel({
+  connected,
+  workingDir,
+  projectId,
+  projectName,
+  invokeKmRpc,
+  onStatusNotice,
+}: EcosystemPanelProps) {
+  const [subTab, setSubTab] = useState<SubTab>(projectId ? 'project' : 'memory');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  // Project Asset Hub + Lightweight KB + Context Timeline state (B0)
+  const [projectAssets, setProjectAssets] = useState<ProjectAssetRecord[]>([]);
+  const [projectKbs, setProjectKbs] = useState<KnowledgeBaseRecord[]>([]);
+  const [projectKbDocs, setProjectKbDocs] = useState<KbDocumentRecord[]>([]);
+  const [projectContexts, setProjectContexts] = useState<ProjectContextEntry[]>([]);
+  const [kbQuery, setKbQuery] = useState('');
+  const [kbResult, setKbResult] = useState<KbSearchResult | null>(null);
+  const [ctxQuery, setCtxQuery] = useState('');
+  const [previewAsset, setPreviewAsset] = useState<ProjectAssetContent | null>(null);
+  const [copiedUri, setCopiedUri] = useState('');
+  const [showAddAsset, setShowAddAsset] = useState(false);
+  const [assetName, setAssetName] = useState('');
+  const [assetKind, setAssetKind] = useState<ProjectAssetKind>('document');
+  const [assetBody, setAssetBody] = useState('');
+  const [assetIndexInKb, setAssetIndexInKb] = useState(true);
 
   // Memory state
   const [memIndex, setMemIndex] = useState<PromptMemoryIndex | null>(null);
@@ -62,6 +100,32 @@ export function EcosystemPanel({ connected, workingDir, invokeKmRpc, onStatusNot
   const [mcpSecretHeaderKey, setMcpSecretHeaderKey] = useState('');
   const [mcpSecretHeaderVal, setMcpSecretHeaderVal] = useState('');
 
+  const refreshProjectHub = useCallback(async () => {
+    if (!connected || !projectId) {
+      setProjectAssets([]);
+      setProjectKbs([]);
+      setProjectKbDocs([]);
+      setProjectContexts([]);
+      return;
+    }
+    const [assets, kbs, contexts] = await Promise.all([
+      invokeKmRpc<ProjectAssetRecord[]>('assetList', { projectId, limit: 100 }),
+      invokeKmRpc<KnowledgeBaseRecord[]>('kbList', { ownerKind: 'project', ownerId: projectId }),
+      invokeKmRpc<ProjectContextEntry[]>('contextList', { projectId, limit: 30 }),
+    ]);
+    setProjectAssets(assets);
+    setProjectKbs(kbs);
+    setProjectContexts(contexts);
+    if (kbs.length > 0) {
+      const docsAll = await Promise.all(
+        kbs.map((kb) => invokeKmRpc<KbDocumentRecord[]>('kbListDocs', { kbId: kb.id }).catch(() => [])),
+      );
+      setProjectKbDocs(docsAll.flat());
+    } else {
+      setProjectKbDocs([]);
+    }
+  }, [connected, invokeKmRpc, projectId]);
+
   const refreshMemory = useCallback(async () => {
     if (!connected) return;
     const [idx, list] = await Promise.all([
@@ -91,10 +155,124 @@ export function EcosystemPanel({ connected, workingDir, invokeKmRpc, onStatusNot
   useEffect(() => {
     if (!connected) return;
     setError('');
+    if (subTab === 'project') {
+      void refreshProjectHub().catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    }
     if (subTab === 'memory') void refreshMemory().catch((e) => setError(e instanceof Error ? e.message : String(e)));
     if (subTab === 'skills') void refreshSkills().catch((e) => setError(e instanceof Error ? e.message : String(e)));
     if (subTab === 'mcp') void refreshMcp().catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [connected, subTab, workingDir, refreshMemory, refreshSkills, refreshMcp]);
+  }, [connected, subTab, workingDir, projectId, refreshProjectHub, refreshMemory, refreshSkills, refreshMcp]);
+
+  const handleSaveTextAsset = async () => {
+    if (!projectId || !assetName.trim() || !assetBody.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      const saved = await invokeKmRpc<ProjectAssetRecord>('assetPut', {
+        projectId,
+        name: assetName.trim(),
+        kind: assetKind,
+        mimeType: assetName.trim().endsWith('.json') ? 'application/json' : 'text/markdown',
+        textContent: assetBody,
+        indexInKb: assetIndexInKb,
+      });
+      setAssetName('');
+      setAssetBody('');
+      setShowAddAsset(false);
+      await refreshProjectHub();
+      onStatusNotice?.(`项目资产已入库：${saved.uri}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadAssetFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !projectId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const isText =
+        file.type.startsWith('text/') ||
+        file.type === 'application/json' ||
+        /\.(?:md|markdown|txt|json|yaml|yml|ts|tsx|js|jsx|py|sql|csv|html|css)$/i.test(file.name);
+      if (isText) {
+        const text = await file.text();
+        await invokeKmRpc('assetPut', {
+          projectId,
+          name: file.name,
+          mimeType: file.type || 'text/plain',
+          textContent: text,
+          indexInKb: true,
+        });
+      } else {
+        const dataBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? ''));
+          reader.onerror = () => reject(new Error('读取文件失败'));
+          reader.readAsDataURL(file);
+        });
+        await invokeKmRpc('assetPut', {
+          projectId,
+          name: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          dataBase64,
+          indexInKb: false,
+        });
+      }
+      await refreshProjectHub();
+      onStatusNotice?.(`已上传项目资产：${file.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSearchKb = async () => {
+    if (!projectId || !kbQuery.trim()) {
+      setKbResult(null);
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const res = await invokeKmRpc<KbSearchResult>('kbSearch', {
+        query: kbQuery.trim(),
+        ownerKind: 'project',
+        ownerId: projectId,
+        limit: 8,
+      });
+      setKbResult(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSearchContext = async () => {
+    if (!projectId) return;
+    setBusy(true);
+    setError('');
+    try {
+      const rows = ctxQuery.trim()
+        ? await invokeKmRpc<ProjectContextEntry[]>('contextSearch', {
+            projectId,
+            query: ctxQuery.trim(),
+            limit: 30,
+          })
+        : await invokeKmRpc<ProjectContextEntry[]>('contextList', { projectId, limit: 30 });
+      setProjectContexts(rows);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSearchMemory = async () => {
     if (!memQuery.trim()) {
@@ -294,6 +472,13 @@ export function EcosystemPanel({ connected, workingDir, invokeKmRpc, onStatusNot
       <div className="rk-capsules">
         <button
           type="button"
+          className={subTab === 'project' ? 'rk-btn-solid' : 'rk-btn-outline'}
+          onClick={() => setSubTab('project')}
+        >
+          项目资产 ({projectAssets.length})
+        </button>
+        <button
+          type="button"
           className={subTab === 'memory' ? 'rk-btn-solid' : 'rk-btn-outline'}
           onClick={() => setSubTab('memory')}
         >
@@ -317,6 +502,297 @@ export function EcosystemPanel({ connected, workingDir, invokeKmRpc, onStatusNot
       </div>
 
       {error && <div className="rk-notice rk-notice-error">{error}</div>}
+
+      {/* SUBTAB 0: PROJECT ASSET HUB, LIGHTWEIGHT FTS5 KB & CONTEXT TIMELINE (B0) */}
+      {subTab === 'project' && (
+        <>
+          {!projectId ? (
+            <div className="rk-sb-empty-hint">
+              请先在左侧选择一个已登记项目；项目下的静态资源、轻量 FTS5 知识库与历史会话上下文时间线都会统一归档于此。
+            </div>
+          ) : (
+            <>
+              <div className="rk-flat-card">
+                <div className="rk-approval-head">
+                  <strong className="rk-card-title">{projectName || '当前项目'}</strong>
+                  <span className="rk-pill font-mono">{projectId.slice(0, 12)}…</span>
+                </div>
+                <div className="rk-approval-meta tabular-nums">
+                  <span>资产 {projectAssets.length}</span>
+                  <span>知识库文档 {projectKbDocs.length}</span>
+                  <span>会话上下文 {projectContexts.length}</span>
+                </div>
+                <div className="rk-capsules">
+                  <label className="rk-btn-solid" style={{ cursor: 'pointer' }}>
+                    上传文件/资源
+                    <input
+                      type="file"
+                      style={{ display: 'none' }}
+                      disabled={busy}
+                      onChange={(ev) => void handleUploadAssetFile(ev)}
+                    />
+                  </label>
+                  <button type="button" className="rk-btn-outline" onClick={() => setShowAddAsset((v) => !v)}>
+                    {showAddAsset ? '收起' : '+ 新建文档/产物'}
+                  </button>
+                </div>
+              </div>
+
+              {showAddAsset && (
+                <div className="rk-flat-card">
+                  <div className="rk-capsules">
+                    <input
+                      className="rk-input font-mono"
+                      style={{ flex: 1 }}
+                      placeholder="文件名（如 api-spec.md / design-notes.md）"
+                      value={assetName}
+                      onChange={(e) => setAssetName(e.target.value)}
+                    />
+                    <select
+                      className="rk-select"
+                      value={assetKind}
+                      onChange={(e) => setAssetKind(e.target.value as ProjectAssetKind)}
+                    >
+                      <option value="document">document</option>
+                      <option value="artifact">artifact</option>
+                      <option value="static">static</option>
+                    </select>
+                  </div>
+                  <textarea
+                    className="rk-field font-mono"
+                    rows={4}
+                    placeholder="粘贴 Markdown / 文本 / JSON 产物内容（支持同名热更新）"
+                    value={assetBody}
+                    onChange={(e) => setAssetBody(e.target.value)}
+                  />
+                  <label className="rk-rewind-check">
+                    <input
+                      type="checkbox"
+                      checked={assetIndexInKb}
+                      onChange={(e) => setAssetIndexInKb(e.target.checked)}
+                    />
+                    <span>同步切片并建立项目 FTS5 知识库索引</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="rk-btn-solid"
+                    disabled={busy || !assetName.trim() || !assetBody.trim()}
+                    onClick={() => void handleSaveTextAsset()}
+                  >
+                    保存到项目资产库
+                  </button>
+                </div>
+              )}
+
+              {/* Lightweight Project KB Search (KM-03 / SEC-08) */}
+              <div className="rk-section-label">轻量项目知识库检索（FTS5 · trusted="false"）</div>
+              <div className="rk-capsules">
+                <input
+                  className="rk-input"
+                  style={{ flex: 1 }}
+                  placeholder="检索项目文档、规范与已索引产物…"
+                  value={kbQuery}
+                  onChange={(e) => setKbQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSearchKb();
+                  }}
+                />
+                <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleSearchKb()}>
+                  检索
+                </button>
+                {kbResult && (
+                  <button
+                    type="button"
+                    className="rk-btn-ghost-sm"
+                    onClick={() => {
+                      setKbQuery('');
+                      setKbResult(null);
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+
+              {kbResult && (
+                <div className="rk-rp-stack">
+                  {kbResult.hits.map((hit) => (
+                    <div key={hit.chunkId} className="rk-flat-card">
+                      <div className="rk-approval-head">
+                        <strong className="font-mono" style={{ fontSize: 12 }}>
+                          {hit.sourceName}
+                          {hit.headingPath ? ` # ${hit.headingPath}` : ''}
+                        </strong>
+                        <span className="rk-pill tabular-nums">v{hit.docVersion} · untrusted</span>
+                      </div>
+                      <pre className="rk-pre font-mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 160 }}>
+                        {hit.content}
+                      </pre>
+                    </div>
+                  ))}
+                  {kbResult.hits.length === 0 && <div className="rk-sb-empty-hint">知识库未命中相关片段。</div>}
+                </div>
+              )}
+
+              {projectKbDocs.length > 0 && (
+                <div className="rk-rp-stack">
+                  <div className="rk-section-label">已索引文档（{projectKbs.length} 库 · {projectKbDocs.length} 篇）</div>
+                  {projectKbDocs.map((doc) => (
+                    <div key={doc.id} className="rk-stream-row">
+                      <span className="font-mono rk-truncate" style={{ flex: 1 }}>
+                        {doc.sourceName}
+                      </span>
+                      <span className="rk-pill tabular-nums">
+                        v{doc.activeVersion} · {doc.chunkCount}片
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Project Static Assets & Artifacts (asset://) */}
+              <div className="rk-section-label">静态资源与节点产物（{projectAssets.length}）</div>
+              <div className="rk-rp-stack">
+                {projectAssets.map((a) => (
+                  <div key={a.id} className="rk-flat-card">
+                    <div className="rk-approval-head">
+                      <strong className="font-mono rk-truncate" style={{ fontSize: 12 }}>
+                        {a.name}
+                      </strong>
+                      <span className="rk-pill tabular-nums">
+                        {a.kind} · {formatBytesShort(a.sizeBytes)}
+                      </span>
+                    </div>
+                    <div className="rk-approval-meta font-mono rk-truncate" title={a.uri}>
+                      <span>{a.uri}</span>
+                      {a.textIndexed && <span className="rk-pill-ok">KB</span>}
+                    </div>
+                    <div className="rk-capsules">
+                      <button
+                        type="button"
+                        className="rk-btn-ghost-sm"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(a.uri);
+                          setCopiedUri(a.uri);
+                          setTimeout(() => setCopiedUri(''), 1500);
+                        }}
+                      >
+                        {copiedUri === a.uri ? '已复制 URI' : '复制 asset://'}
+                      </button>
+                      <button
+                        type="button"
+                        className="rk-btn-outline"
+                        onClick={() =>
+                          void invokeKmRpc<ProjectAssetContent>('assetGet', { uriOrId: a.uri })
+                            .then(setPreviewAsset)
+                            .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+                        }
+                      >
+                        预览
+                      </button>
+                      <button
+                        type="button"
+                        className="rk-btn-danger"
+                        disabled={busy}
+                        onClick={() =>
+                          void invokeKmRpc('assetDelete', { assetId: a.id })
+                            .then(() => {
+                              if (previewAsset?.asset.id === a.id) setPreviewAsset(null);
+                              return refreshProjectHub();
+                            })
+                            .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {projectAssets.length === 0 && (
+                  <div className="rk-sb-empty-hint">暂无项目资产；上传文件或由 Pi 调 project_asset_put 后会显示于此。</div>
+                )}
+              </div>
+
+              {previewAsset && (
+                <div className="rk-flat-card">
+                  <div className="rk-approval-head">
+                    <strong className="font-mono">{previewAsset.asset.name}</strong>
+                    <button type="button" className="rk-btn-ghost-sm" onClick={() => setPreviewAsset(null)}>
+                      关闭
+                    </button>
+                  </div>
+                  {previewAsset.textContent !== undefined ? (
+                    <pre className="rk-pre font-mono" style={{ whiteSpace: 'pre-wrap', maxHeight: 220 }}>
+                      {previewAsset.textContent.slice(0, 6000)}
+                    </pre>
+                  ) : previewAsset.asset.mimeType.startsWith('image/') && previewAsset.dataBase64 ? (
+                    <img
+                      src={`data:${previewAsset.asset.mimeType};base64,${previewAsset.dataBase64}`}
+                      alt={previewAsset.asset.name}
+                      style={{ maxWidth: '100%', maxHeight: 220, borderRadius: 8 }}
+                    />
+                  ) : (
+                    <div className="rk-sb-empty-hint">
+                      二进制静态资产（{previewAsset.asset.mimeType} · {formatBytesShort(previewAsset.asset.sizeBytes)}）
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Project Session Context Timeline (B0-03) */}
+              <div className="rk-section-label">项目上下文时间线（{projectContexts.length}）</div>
+              <div className="rk-capsules">
+                <input
+                  className="rk-input"
+                  style={{ flex: 1 }}
+                  placeholder="过滤历史会话台账、文件或结论…"
+                  value={ctxQuery}
+                  onChange={(e) => setCtxQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSearchContext();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="rk-btn-outline"
+                  disabled={busy}
+                  onClick={() => void handleSearchContext()}
+                >
+                  过滤
+                </button>
+              </div>
+              <div className="rk-rp-stack">
+                {projectContexts.map((c) => (
+                  <details key={c.id} className="rk-flat-card">
+                    <summary className="rk-approval-head" style={{ cursor: 'pointer' }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 500 }}>{c.title}</span>
+                      <span className="rk-pill font-mono tabular-nums">
+                        {c.kind} · {c.filesTouched.length}文件
+                      </span>
+                    </summary>
+                    <div style={{ fontSize: 12, marginTop: 6, whiteSpace: 'pre-wrap' }}>{c.summary}</div>
+                    {c.filesTouched.length > 0 && (
+                      <div className="font-mono" style={{ fontSize: 11, marginTop: 6 }}>
+                        涉及文件: {c.filesTouched.slice(0, 8).join(', ')}
+                      </div>
+                    )}
+                    {c.commandsRun.length > 0 && (
+                      <div className="font-mono" style={{ fontSize: 11, marginTop: 4 }}>
+                        执行命令: {c.commandsRun.slice(0, 5).join(' ; ')}
+                      </div>
+                    )}
+                  </details>
+                ))}
+                {projectContexts.length === 0 && (
+                  <div className="rk-sb-empty-hint">
+                    项目内完成任务轮次后，系统会通过事件总线自动归档会话工作台账至此。
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
 
       {/* SUBTAB 1: MEMORY (A4-01) */}
       {subTab === 'memory' && (

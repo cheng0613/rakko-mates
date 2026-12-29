@@ -36,6 +36,8 @@ export const ID_PREFIXES = {
   memoryEntry: 'mem_',
   skill: 'skl_',
   mcpServer: 'mcp_',
+  projectAsset: 'ast_',
+  contextEntry: 'ctx_',
 } as const;
 
 export type IdEntity = keyof typeof ID_PREFIXES;

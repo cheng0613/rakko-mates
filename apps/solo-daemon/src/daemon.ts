@@ -146,6 +146,11 @@ const CONTAINER_CALLBACK_PATHS = new Set([
   '/api/km/mcp/list-tools',
   '/api/km/mcp/describe-tool',
   '/api/km/mcp/call-tool',
+  '/api/km/kb/search',
+  '/api/km/assets/list',
+  '/api/km/assets/get',
+  '/api/km/assets/put',
+  '/api/km/context/list',
 ]);
 
 function loadOrCreateLocalToken(dataDir: string): string {
@@ -234,6 +239,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     repository: knowledgeMemoryRepo,
     secretCipher,
     ...(opts.dataDir ? { memoryRootDir: path.join(opts.dataDir, 'memory') } : {}),
+    ...(opts.dataDir ? { assetsRootDir: path.join(opts.dataDir, 'project-assets') } : {}),
     eventBus,
   });
   registerKnowledgeMemoryEndpoints(registry, knowledgeMemory);
@@ -433,6 +439,20 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     acp: createAcpAdapter(),
   };
 
+  const resolveProjectIdForSession = async (
+    ctx: ReturnType<SoloDatabase['createRequestContext']>,
+    session: { projectId?: string; workingDir?: string } | null,
+  ): Promise<string | undefined> => {
+    if (session?.projectId) return session.projectId;
+    if (!session?.workingDir) return undefined;
+    const projs = await workspaceNode.listProjects(ctx).catch(() => []);
+    const normWd = path.resolve(session.workingDir).toLowerCase();
+    return projs.find((p) => {
+      const normRoot = path.resolve(p.rootPath).toLowerCase();
+      return normWd === normRoot || normWd.startsWith(`${normRoot}${path.sep}`);
+    })?.id;
+  };
+
   const sessionRuntimeRepo = new SessionRuntimeRepository(db.db);
   const sessionRuntime = createSessionRuntimeService({
     repository: sessionRuntimeRepo,
@@ -486,7 +506,11 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       };
     },
     resolveContextAppendix: async (ctx, session) => {
-      return await knowledgeMemory.buildPromptEcosystemAppendix(ctx, { workingDir: session.workingDir });
+      const projectId = await resolveProjectIdForSession(ctx, session);
+      return await knowledgeMemory.buildPromptEcosystemAppendix(ctx, {
+        workingDir: session.workingDir,
+        ...(projectId ? { projectId } : {}),
+      });
     },
     onAuditLog: async (ctx, ev) => {
       await identityTeam.appendAuditLog(ctx, {
@@ -518,6 +542,34 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   await sessionRuntime.reconcileOrphanSessions(new Set());
   registerSessionRuntimeEndpoints(registry, sessionRuntime);
+
+  // Stage B0-03: Asynchronously archive settled session work ledgers into project context timeline via EventBus (SVC-03)
+  eventBus.subscribe('session.turn.settled', async (ev) => {
+    const payload = ev.payload as { sessionId?: string; projectId?: string; outcome?: string; tailText?: string };
+    if (!payload?.sessionId || payload.outcome !== 'ok') return;
+    try {
+      const ctx = db.createRequestContext(ev.traceId);
+      const session = await sessionRuntime.getSession(ctx, { sessionId: payload.sessionId }).catch(() => null);
+      const projectId = payload.projectId ?? (await resolveProjectIdForSession(ctx, session));
+      if (!projectId || !session) return;
+      const ledger = await sessionRuntime.getWorkLedger(ctx, { sessionId: session.id }).catch(() => null);
+      const summaryParts = [
+        ...(ledger?.conclusions.slice(-3) ?? []),
+        ...(ledger?.conclusions.length ? [] : payload.tailText ? [payload.tailText.slice(0, 320)] : []),
+      ];
+      await knowledgeMemory.contextArchive(ctx, {
+        projectId,
+        kind: 'work_ledger',
+        sourceSessionId: session.id,
+        title: session.title,
+        summary: summaryParts.join('\n').trim() || `会话 "${session.title}" 已完成一轮执行`,
+        filesTouched: ledger?.filesTouched ?? [],
+        commandsRun: ledger?.commandsRun ?? [],
+      });
+    } catch {
+      // Never block EventBus on best-effort project context archiving
+    }
+  });
 
   const appendSessionEvent = (sessionId: string, topic: string, data: unknown): StoredSessionEvent => {
     const stored = db.appendSessionEvent(sessionId, topic, data);
@@ -1014,6 +1066,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const ctx = db.createRequestContext(`trc_km_${Date.now()}`);
           const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
           const workingDir = session?.workingDir;
+          const projectId = await resolveProjectIdForSession(ctx, session);
 
           let result: unknown;
           switch (url.pathname) {
@@ -1092,6 +1145,67 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                   ? { arguments: body.arguments as Record<string, unknown> }
                   : {}),
               });
+              break;
+            case '/api/km/kb/search':
+              result = await knowledgeMemory.kbSearch(ctx, {
+                query: String(body.query ?? ''),
+                ...(projectId ? { ownerKind: 'project' as const, ownerId: projectId } : {}),
+                ...(typeof body.kbSlug === 'string' ? { kbSlug: body.kbSlug } : {}),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+              });
+              break;
+            case '/api/km/assets/list':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.assetList(ctx, {
+                projectId,
+                ...(typeof body.kind === 'string'
+                  ? { kind: body.kind as 'static' | 'document' | 'artifact' | 'image' }
+                  : {}),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+              });
+              break;
+            case '/api/km/assets/get': {
+              const fetched = await knowledgeMemory.assetGet(ctx, { uriOrId: String(body.uriOrId ?? '') });
+              if (projectId && fetched.asset.projectId !== projectId) {
+                throw new RakkoError('FORBIDDEN', 'Cannot access assets belonging to another project');
+              }
+              result = fetched;
+              break;
+            }
+            case '/api/km/assets/put':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.assetPut(ctx, {
+                projectId,
+                name: String(body.name ?? ''),
+                textContent: String(body.content ?? ''),
+                ...(typeof body.kind === 'string'
+                  ? { kind: body.kind as 'static' | 'document' | 'artifact' | 'image' }
+                  : { kind: 'artifact' as const }),
+                ...(typeof body.mimeType === 'string' ? { mimeType: body.mimeType } : {}),
+                ...(typeof body.indexInKb === 'boolean' ? { indexInKb: body.indexInKb } : {}),
+                ...(Array.isArray(body.tags) ? { tags: body.tags.map(String) } : {}),
+                sourceSessionId: tokenRec.sessionId,
+              });
+              break;
+            case '/api/km/context/list':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result =
+                typeof body.query === 'string' && body.query.trim()
+                  ? await knowledgeMemory.contextSearch(ctx, {
+                      projectId,
+                      query: body.query.trim(),
+                      ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+                    })
+                  : await knowledgeMemory.contextList(ctx, {
+                      projectId,
+                      ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+                    });
               break;
             default:
               throw new RakkoError('NOT_FOUND', `Unknown KM endpoint: ${url.pathname}`);

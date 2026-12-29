@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.0` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.0`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + `specs/01..12`  
-> **v2.0 重排说明**：已完成基线（M0 / M1 / M3-03 / M4-03 + Cindy UI 刷新）全部保留；剩余任务重排为 **Stage A（企业级 Pi + 双模工作区 + 轻量生态核）→ Stage B（LoopForge 式自有 SOP + Orca + 轻量 Browser CDP + 单品真拆）→ Stage C（原生 Desktop 壳 `apps/desktop`）→ Stage D（云端团队分布式与重型扩展，含可选 Dify/CUA/重型 KB）**。
+> **文档版本**：`v2.1` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
+> **v2.1 修订说明（ADR-0003）**：Stage A（A1–A4）已 100% 收官；Stage B 内部重排为 **B0（轻量项目资产中枢与 FTS5 知识库）→ B1（Cindy 对齐版 Pi Orca 协同）→ B2（LoopForge 式自有 SOP 编排 + Scheduler）→ B3（轻量 Browser CDP + 单品真拆）**。
 
 ---
 
@@ -59,22 +59,29 @@
 
 ---
 
-## Stage B · LoopForge 式自有 SOP 编排 + Orca 多 Agent 协同
+## Stage B · 项目资产中枢 + Pi Orca 协同 + LoopForge 式自有 SOP 编排
 
-> 目标：构建完整具备「单会话 + 动态小队 + 确定性研发 SOP + 视觉验收 + 托管应用」的全能编排平台，并完成首次 `standalone-shell` 真拆单品打包验真。
+> 目标：按 [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) 先补齐项目级上下文/产物/轻量知识库底座，再用 Cindy 对齐版 Pi Orca 跑通多 Agent 协同，紧接着落地 LoopForge 式确定性 SOP 编排、轻量视觉验收与 `standalone-shell` 首次真拆单品打包验真。
 
-### B1 · LoopForge 风格自有 SOP 编排引擎（`services/workflow-orchestrator` 主线）
-- [ ] **B1-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：
+### B0 · 轻量项目资产中枢（上下文档案 + 静态资源/产物 + 轻量 FTS5 知识库）
+- [x] **B0-01 · 项目资产与轻量 KB 契约**：扩展 `@rakko/contracts`（`ast_` / `ctx_` 前缀、`asset://<projectId>/<assetId>` 统一引用、`owner_kind: 'project' | 'workspace' | 'hosted_app' | 'teammate'`、轻量 KB 与项目上下文档案 Schema）及 `KnowledgeMemoryPort`
+- [x] **B0-02 · 项目资产库与轻量 FTS5 知识库（`services/knowledge-memory`）**：SHA-256 内容寻址去重资产表（`km_project_assets`）；Markdown/文本/代码结构感知切片 + 事务级热更新零空窗（`km_knowledge_bases / km_kb_documents / km_kb_chunks`）+ 召回强制包裹 `<retrieved_document trusted="false">`（**KM-03、SEC-08**）
+- [x] **B0-03 · 项目上下文时间线与异步归档**：新增 `km_project_context_entries`，通过 `EventBus` 订阅 `session.turn.settled` 异步归档会话 `WorkLedger` 与结论摘要，支持跨会话检索与按需引用（零跨服务大事务）
+- [x] **B0-04 · Pi 工具链与容器桥打通**：在 `rakko-pi-bridge` 与 `solo-daemon` 挂载 `kb_search`、`project_asset_list/read/put`、`project_context_list`（兼容本机与 Docker 沙箱），并向 `systemAppendix` 注入轻量项目资产概况
+- [x] **B0-05 · 前端项目资产视图**：在 `EcosystemPanel` 增设「项目资产」子页（文件上传与静态资源列表/`asset://` 复制、轻量 KB 检索与版本热更新、项目会话上下文时间线）
+
+### B1 · Cindy 对齐版 Orca 多 Agent 协同（Pi 优先）
+- [ ] **B1-01 · `services/orca-coordinator` 核心引擎（Cindy 对齐子集）**：连接级 `mcp_binding_token` 宿主鉴权与双侧 MCP（Lead：`start_team / create_workers / list_workers / send_to_worker / interrupt_worker / 队列原子操作含 hold & release / switch_focus / set_worker_runtime / idle_worker / archive_worker / end_team / wait_for_batch / read_report / save_team CRUD`；Worker：`send_to_lead` + 长期记忆只读防线，**CT-01 ~ CT-06、CT-08 ~ CT-10、SVC-06**）；先以 Pi Lead + Pi Workers 跑通，Task Board DAG / 多人 Control Lease 视实战按需追加
+- [ ] **B1-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/hold/Steer、Worktree Diff 批注合流、全局顶部铃铛待办聚合（**UX-02、UX-03**）
+
+### B2 · LoopForge 风格自有 SOP 编排引擎（`services/workflow-orchestrator`）
+- [ ] **B2-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：
   - 7 类节点执行器（`teammate_agent` / `orca_team` / `deterministic(shell/script/http/mcp/git)` / `control` / `human_gate` / `cua_action` / 预留 `dify_app` 槽）、不可变 Run Snapshot、Checkpoint 断点续跑、重试/超时/错误路由（**WT-01 ~ WT-03**）
-  - **LoopForge 核心机制**：确定性 Script/Test 节点退出码卡关、`human_gate` 打回指定上游节点返工（`reject_to_node` 保留工作区）、取消后单分支重跑恢复兄弟分支、Preview 产物提取并直通 Module 2 沙箱展示、对话按 `workspaceRunId` 借用/接管运行中工作区
+  - **LoopForge 核心机制**：基于 B0 `asset://` 传递节点上下游产物、确定性 Script/Test 节点退出码卡关、`human_gate` 打回指定上游节点返工（`reject_to_node` 保留工作区）、取消后单分支重跑恢复兄弟分支、Preview 产物提取并直通 Module 2 沙箱展示、对话按 `workspaceRunId` 借用/接管运行中工作区
   - **Replay-from-Node**（上游 Checkpoint `$0` 复用分支重跑，**WT-04**）与 Workflow ↔ Orca 双向嵌套深度（≤3）/预算熔断护栏（**WT-05**）
-- [ ] **B1-02 · AI 数字团队资产化（原 `M3-02`）**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
-- [ ] **B1-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
-- [ ] **B1-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
-
-### B2 · Orca 动态并行协同引擎（原 `M2-01 / M2-03`）
-- [ ] **B2-01 · `services/orca-coordinator` 核心引擎**：连接级 `mcp_binding_token` 宿主鉴权与双侧 MCP（Lead 23 + Worker 7，**CT-01、CT-02**）；`create_workers` / `archive_worker` 跨服务 Saga 补偿（**SVC-06**）；`Dispatch Epoch` 隔离与 `CapturedTextBuffer` 遗忘兜底（**CT-03、CT-04**）；双向持久化队列原子操作、`QUEUE_CHANGED` 乐观锁与 `steer_fallback_reason`（**CT-05**）；1500ms 合批 + 非阻塞 `wait_for_batch` + `(Queue note)`（**CT-06**）；Task Board DAG 环检测与事务解锁（**CT-07**）；人类介入同步 + `Control Lease` + 空闲回收（**CT-08、CT-09**）
-- [ ] **B2-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/暂停/Steer、Task Board Kanban↔DAG、Worktree Diff 批注合流、全局顶部铃铛 5 级待办聚合（**UX-02、UX-03**）
+- [ ] **B2-02 · AI 数字团队资产化（原 `M3-02`）**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
+- [ ] **B2-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
+- [ ] **B2-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
 
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 - [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）
@@ -102,7 +109,7 @@
 - [ ] **D4 · `apps/node-agent`、云端容器池、同网段直连与成员共享（原 `M5-05`）**：Ed25519 配对、Outbound WSS 4 通道多路复用、断网不杀活与 30s 重连对账（**WN-01、WN-02**）；同网段 `lan_direct` 与成员间模型/Harness 双层共享（`mg_provider_shares` + `wn_share_grants` 客座强隔离，**WN-09、SEC-09**）；可选 SSH `rakko-pi-manager`（**WN-08**）；`packages/ui-settings-team` 管理页
 - [ ] **D5 · 团队托管隔离与企业 IM 渠道（原 `M5-06`）**：团队通配子域名（`<slug>-<sha8>.apps.<domain>`）+ S3/MinIO 对象存储；基于 `ChannelAdapter` 槽接入首个企业 IM（飞书 / 企微 / 微信）远程驱动桌面与云端 Agent（**KM-08**）
 - [ ] **D6 · 按需重型扩展（重型文档知识库 / Dify 桥接 / 重型桌面 CUA）**：
-  - 平台重型文档知识库（PDF/Word/表格切片 + FTS5/`pgvector` 混合检索 + `<retrieved_document trusted="false">` 防注入，注入 `app-hosting` KB 插槽，**KM-03、SEC-08**）
+  - 平台重型文档知识库（PDF/Word/表格切片 + `pgvector` 混合检索 + 托管应用热上传 KB，扩展 B0 轻量 FTS5 知识库）
   - 可选 `DifyWorkflowAdapter` 与 `dify_app` 混合节点 + Shadow Run 切流（**WT-10、WT-11**）
   - 重型桌面 CUA：`host_desktop`（MIT `cua-driver mcp` + `HostFocusMutex`）+ `sandbox_docker`（XFCE + noVNC 真并行 + 人工接管 + dHash 卡死检测，**CUA-02 ~ CUA-08、UX-05、SEC-06**）
 
@@ -112,6 +119,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.1` | `2026-12-29` | 对齐 ADR-0003：Stage B 重排为 B0（项目资产中枢 + 轻量 FTS5 KB）→ B1（Cindy 对齐版 Pi Orca）→ B2（LoopForge SOP + Scheduler）→ B3（轻量 CDP + 单品真拆） |
 | `v2.0` | `2026-12-29` | 对齐 ADR-0002：将剩余任务重排为 Stage A–D（双模工作区、P0 断点与 Pi 深度控制力、轻量生态核前置、LoopForge 自有编排优先、纳入 `apps/desktop`、Dify/重型 CUA/重型 KB 移至 Stage D） |
 | `v1.1` | `2026-12-28` | 同步已完成基线（M0/M1/M3-03/M4-03），聚焦 v0.1 模块切片 |
 | `v1.0` | `2026-12-20` | 初始 M0–M5 工程执行待办清单 |
