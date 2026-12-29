@@ -56,8 +56,11 @@ export const DESIGN_SYSTEM_SIZE_TOKENS = [
   '--font-size-ui',
   '--font-size-ui-lg',
   '--font-size-base',
+  '--font-size-composer-new',
   '--font-size-title',
   '--font-size-display',
+  '--font-size-telemetry-hero',
+  '--font-size-brand',
   // Line heights
   '--line-height-tight',
   '--line-height-base',
@@ -109,8 +112,11 @@ export const SIZE_TOKENS: SizeTokenMap = {
   '--font-size-ui': '13px',
   '--font-size-ui-lg': '13.5px',
   '--font-size-base': '14px',
+  '--font-size-composer-new': '14.5px',
   '--font-size-title': '20px',
   '--font-size-display': '22px',
+  '--font-size-telemetry-hero': '30px',
+  '--font-size-brand': '31px',
 
   '--line-height-tight': '1.25',
   '--line-height-base': '1.55',

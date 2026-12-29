@@ -289,6 +289,11 @@ export function formatCompactTokens(tokens: number): string {
   return `${safe} tok`;
 }
 
+export function formatTpsCompact(tps: number): string {
+  const safe = Math.max(0, tps);
+  return safe >= 10 ? `${Math.round(safe)} tok/s` : `${safe.toFixed(1)} tok/s`;
+}
+
 export function buildSparklineSvgPaths(
   samples: readonly number[],
   width = 112,
@@ -643,6 +648,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
   // Cindy Live Working Trace + Telemetry Card + New-Task Mode State
   const [traceCollapsed, setTraceCollapsed] = useState(false);
+  const [expandedThinkingIds, setExpandedThinkingIds] = useState<Record<string, boolean>>({});
   const [telemetryPinned, setTelemetryPinned] = useState(false);
   const [newTaskMode, setNewTaskMode] = useState<'chat' | 'orca' | 'goal'>('chat');
   const [telemetry, setTelemetry] = useState<LiveRunTelemetry | null>(null);
@@ -663,6 +669,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   });
   const streamTextLenRef = useRef(0);
   streamTextLenRef.current = streamingText.length + streamingThinking.length;
+  const sessionOutputTokRef = useRef(0);
+  sessionOutputTokRef.current = sessionStats?.outputTokens ?? 0;
 
   // Reset telemetry when switching sessions
   useEffect(() => {
@@ -671,19 +679,19 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     setTraceCollapsed(false);
   }, [activeSession?.id]);
 
-  // Live 1s elapsed timer & rolling tok/s telemetry while streaming
+  // Live elapsed timer & rolling tok/s telemetry while streaming (never resets mid-turn on stats refresh)
   useEffect(() => {
     if (!isStreaming) {
       if (streamMetricsRef.current.startedAtMs > 0) {
         const now = Date.now();
         const elapsedSec = Math.max(1, Math.round((now - streamMetricsRef.current.startedAtMs) / 1000));
         const estTok = Math.max(
-          Math.round(streamTextLenRef.current / 3.6),
-          Math.max(0, (sessionStats?.outputTokens ?? 0) - streamMetricsRef.current.baseOutputTokens),
+          Math.round(streamTextLenRef.current / 3.2),
+          Math.max(0, sessionOutputTokRef.current - streamMetricsRef.current.baseOutputTokens),
         );
         const avg = Math.round((estTok / elapsedSec) * 10) / 10;
         const peak = Math.max(streamMetricsRef.current.peakTps, avg);
-        const totalTok = Math.max(sessionStats?.outputTokens ?? 0, streamMetricsRef.current.baseOutputTokens + estTok);
+        const totalTok = Math.max(sessionOutputTokRef.current, streamMetricsRef.current.baseOutputTokens + estTok);
         setTelemetry((prev) => ({
           startedAtMs: streamMetricsRef.current.startedAtMs,
           elapsedSec,
@@ -703,8 +711,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     streamMetricsRef.current = {
       startedAtMs: now,
       lastSampleMs: now,
-      lastCharCount: streamTextLenRef.current,
-      baseOutputTokens: sessionStats?.outputTokens ?? 0,
+      lastCharCount: 0,
+      baseOutputTokens: sessionOutputTokRef.current,
       peakTps: 0,
       samples: [],
     };
@@ -716,7 +724,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       lastTps: 0,
       avgTps: 0,
       peakTps: 0,
-      outputTokens: sessionStats?.outputTokens ?? 0,
+      outputTokens: sessionOutputTokRef.current,
       samples: [0, 0],
     });
 
@@ -724,15 +732,17 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       const m = streamMetricsRef.current;
       if (!m.startedAtMs) return;
       const tickNow = Date.now();
-      const dtSec = Math.max(0.2, (tickNow - m.lastSampleMs) / 1000);
+      const elapsedFloat = Math.max(0.3, (tickNow - m.startedAtMs) / 1000);
+      const dtSec = Math.max(0.25, (tickNow - m.lastSampleMs) / 1000);
       const totalChars = streamTextLenRef.current;
       const deltaChars = Math.max(0, totalChars - m.lastCharCount);
-      const instTps = Math.round((deltaChars / 3.6 / dtSec) * 10) / 10;
+      const instTps = deltaChars > 0 ? Math.round((deltaChars / 3.2 / dtSec) * 10) / 10 : 0;
       const elapsedSec = Math.max(1, Math.floor((tickNow - m.startedAtMs) / 1000));
-      const turnTok = Math.round(totalChars / 3.6);
-      const avgTps = Math.round((turnTok / elapsedSec) * 10) / 10;
-      const peakTps = Math.max(m.peakTps, instTps, avgTps);
-      const nextSamples = [...m.samples, instTps].slice(-14);
+      const turnTok = totalChars > 0 ? Math.max(1, Math.round(totalChars / 3.2)) : 0;
+      const avgTps = turnTok > 0 ? Math.round((turnTok / elapsedFloat) * 10) / 10 : 0;
+      const liveTps = instTps > 0 ? instTps : avgTps;
+      const peakTps = Math.max(m.peakTps, liveTps, avgTps);
+      const nextSamples = [...m.samples, liveTps].slice(-14);
       m.lastSampleMs = tickNow;
       m.lastCharCount = totalChars;
       m.peakTps = peakTps;
@@ -740,16 +750,41 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       setTelemetry({
         startedAtMs: m.startedAtMs,
         elapsedSec,
-        currentTps: instTps > 0 ? instTps : avgTps,
-        lastTps: instTps > 0 ? instTps : avgTps,
+        currentTps: liveTps,
+        lastTps: liveTps,
         avgTps,
         peakTps,
         outputTokens: m.baseOutputTokens + turnTok,
         samples: nextSamples,
       });
-    }, 1000);
+    }, 800);
     return () => clearInterval(timer);
-  }, [isStreaming, sessionStats?.outputTokens]);
+  }, [isStreaming]);
+
+  // React immediately as first streaming tokens arrive so tok/s never lags at 0.0
+  useEffect(() => {
+    if (!isStreaming) return;
+    const m = streamMetricsRef.current;
+    if (!m.startedAtMs) return;
+    const totalChars = streamingText.length + streamingThinking.length;
+    if (totalChars <= 0) return;
+    const now = Date.now();
+    const elapsedFloat = Math.max(0.25, (now - m.startedAtMs) / 1000);
+    const turnTok = Math.max(1, Math.round(totalChars / 3.2));
+    const avgTps = Math.round((turnTok / elapsedFloat) * 10) / 10;
+    const peakTps = Math.max(m.peakTps, avgTps);
+    m.peakTps = peakTps;
+    setTelemetry((prev) => ({
+      startedAtMs: m.startedAtMs,
+      elapsedSec: Math.max(prev?.elapsedSec ?? 0, Math.floor((now - m.startedAtMs) / 1000)),
+      currentTps: prev && prev.currentTps > 0 ? prev.currentTps : avgTps,
+      lastTps: prev && prev.lastTps > 0 ? prev.lastTps : avgTps,
+      avgTps,
+      peakTps,
+      outputTokens: m.baseOutputTokens + turnTok,
+      samples: prev && prev.samples.length >= 2 ? prev.samples : [0, avgTps],
+    }));
+  }, [isStreaming, streamingText.length, streamingThinking.length]);
 
   const canvasRef = useRef<HTMLElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1219,11 +1254,13 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   }`;
 
   const workspaceShortName = (() => {
-    if (worktreeBranch) return worktreeBranch;
     const cleaned = (effectiveWorkingDir || '.').replace(/[\\/]+$/, '');
-    if (!cleaned || cleaned === '.') return activeProjectName || '当前工作区';
-    const segs = cleaned.split(/[\\/]/);
-    return segs[segs.length - 1] || cleaned;
+    const dirLabel =
+      !cleaned || cleaned === '.'
+        ? activeProjectName || 'rakko-mates'
+        : cleaned.split(/[\\/]/).pop() || cleaned;
+    if (worktreeBranch) return `${dirLabel} (${worktreeBranch})`;
+    return dirLabel;
   })();
 
   const budgetRemainingPct =
@@ -1684,11 +1721,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
             ? '正在聆听语音输入…（再次点击麦克风停止）'
             : !activeSession
               ? '你好，Rakko!'
-              : isStreaming
-                ? onEnqueueTurn
-                  ? '运行中：回车排入队列等待当前步结束，或点击「插话」立即纠偏…'
-                  : '运行中：输入补充指令按回车插话 (Steer)，或点击右侧停止…'
-                : '继续聊一聊…（支持粘贴截图、@文件名 引用代码、/compact 压缩）'
+              : '继续聊一聊...'
         }
         value={draft}
         onChange={(e) => handleDraftChange(e.target.value)}
@@ -2364,10 +2397,34 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 return (
                   <article key={turn.id} className="rk-msg-assistant">
                     {turn.thinking && (
-                      <details className="rk-details">
-                        <summary>思考过程</summary>
-                        <div className="rk-thinking-text">{turn.thinking}</div>
-                      </details>
+                      <div>
+                        <button
+                          type="button"
+                          className="rk-work-summary-btn"
+                          onClick={() =>
+                            setExpandedThinkingIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                          }
+                        >
+                          <span className="rk-work-dot" />
+                          <span>思考过程</span>
+                          <svg
+                            className="rk-wt-chev"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="m9 18 6-6-6-6" />
+                          </svg>
+                        </button>
+                        {expandedThinkingIds[turn.id] && (
+                          <div className="rk-thinking-text">{turn.thinking}</div>
+                        )}
+                      </div>
                     )}
 
                     {turn.tools.length > 0 && (
@@ -2605,7 +2662,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   >
                     <span>{formatDurationMinSec(telemetry.elapsedSec)}</span>
                     <span className="rk-cr-telemetry-dot">·</span>
-                    <span>{telemetry.currentTps.toFixed(1)} tok/s</span>
+                    <span>{formatTpsCompact(telemetry.currentTps)}</span>
                   </button>
 
                   <div className="rk-telemetry-popover" role="tooltip">

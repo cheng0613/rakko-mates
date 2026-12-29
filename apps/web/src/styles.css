@@ -1791,24 +1791,22 @@
 .rk-wt-chev {
   color: var(--text-tertiary);
   transition: transform 140ms ease;
-}
-.rk-working-trace:not(.collapsed) .rk-wt-chev {
-  transform: rotate(90deg);
+  flex-shrink: 0;
 }
 .rk-wt-steps {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-left: 20px;
-  margin-left: 6px;
+  padding-left: 22px;
+  margin-left: 0;
 }
 .rk-wt-steps::before {
   content: '';
   position: absolute;
-  left: 2px;
-  top: 6px;
-  bottom: 8px;
+  left: 8.5px;
+  top: -4px;
+  bottom: 10px;
   width: 1px;
   background: var(--border-default);
 }
@@ -1824,7 +1822,7 @@
 .rk-wt-step::before {
   content: '';
   position: absolute;
-  left: -20px;
+  left: -15.5px;
   top: 50%;
   transform: translateY(-50%);
   width: 5px;
@@ -1832,6 +1830,31 @@
   border-radius: 50%;
   background: var(--text-tertiary);
   box-shadow: 0 0 0 3px var(--surface);
+}
+.rk-work-summary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-secondary);
+  padding: 2px 6px 2px 4px;
+  border-radius: var(--radius-xs);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  width: fit-content;
+  transition: background 120ms ease, color 120ms ease;
+}
+.rk-work-summary-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.rk-work-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  flex-shrink: 0;
 }
 .rk-wt-step.thinking::before {
   background: var(--text-primary);
@@ -2211,8 +2234,9 @@
    Cindy-Exact Docked Composer & 5 Popovers
    ========================================================= */
 .rk-composer-dock {
-  padding: 0 28px 10px 56px;
+  padding: 6px 28px 10px 56px;
   flex-shrink: 0;
+  background: linear-gradient(180deg, transparent 0%, var(--surface) 22%);
 }
 .rk-composer-wrap {
   max-width: var(--size-chat-col-max);
@@ -2454,47 +2478,49 @@
 /* Running Stop Button: Clockwise Rotating Halo Ring (NOT red! Exact Cindy Image 1) */
 .rk-send-circle.is-running {
   background: transparent;
+  overflow: visible;
 }
 .rk-send-circle.is-running::before {
   content: '';
   position: absolute;
-  inset: -2px;
+  inset: -2.5px;
   border-radius: 50%;
   background: conic-gradient(
     from 0deg,
     transparent 0deg,
-    transparent 125deg,
-    var(--halo-c1) 205deg,
-    var(--halo-c2) 265deg,
-    var(--halo-c3) 320deg,
-    var(--halo-c4) 352deg,
+    transparent 70deg,
+    var(--halo-c1) 165deg,
+    var(--halo-c2) 235deg,
+    var(--halo-c3) 300deg,
+    var(--halo-c4) 348deg,
     transparent 360deg
   );
-  animation: rk-halo-spin 1.55s linear infinite;
+  animation: rk-halo-spin 1.5s linear infinite;
   z-index: 0;
 }
 .rk-send-circle.is-running::after {
   content: '';
   position: absolute;
-  inset: -3.5px;
+  inset: -4px;
   border-radius: 50%;
   background: conic-gradient(
     from 0deg,
     transparent 0deg,
-    transparent 150deg,
-    var(--halo-c1) 220deg,
-    var(--halo-c2) 280deg,
-    var(--halo-c3) 335deg,
+    transparent 100deg,
+    var(--halo-c1) 185deg,
+    var(--halo-c2) 255deg,
+    var(--halo-c3) 320deg,
+    var(--halo-c4) 352deg,
     transparent 360deg
   );
   filter: blur(4px);
-  opacity: 0.58;
-  animation: rk-halo-spin 1.55s linear infinite;
+  opacity: 0.72;
+  animation: rk-halo-spin 1.5s linear infinite;
   z-index: -1;
 }
 .rk-send-circle.is-running .rk-send-inner-cap {
-  width: 28px;
-  height: 28px;
+  width: 27px;
+  height: 27px;
   background: var(--ink-solid);
 }
 
