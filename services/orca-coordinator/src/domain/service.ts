@@ -1117,7 +1117,6 @@ export function createOrcaCoordinatorService(opts: OrcaCoordinatorServiceOptions
       }
 
       // CT-08: Uncommitted/unmerged worktree diff safety guard
-      let worktreeAction = 'none';
       if (worker.worktreeId) {
         const diff = runtime.getWorktreeDiff ? await runtime.getWorktreeDiff(ctx, worker.workingDir) : { files: 0, dirty: false };
         if (diff.dirty && !input.diffDisposition) {
@@ -1127,7 +1126,13 @@ export function createOrcaCoordinatorService(opts: OrcaCoordinatorServiceOptions
             { traceId: ctx.traceId, details: { workerId: worker.id, label: worker.label, diff } },
           );
         }
+      }
 
+      // Release harness process BEFORE removing the worktree (Windows locks a child's cwd until it exits)
+      await runtime.idleReleaseSession?.(ctx, worker.sessionId).catch(() => {});
+
+      let worktreeAction = 'none';
+      if (worker.worktreeId) {
         const disposition = input.diffDisposition ?? 'discard';
         if (disposition === 'merge') {
           if (runtime.mergeWorktree) {
@@ -1157,7 +1162,6 @@ export function createOrcaCoordinatorService(opts: OrcaCoordinatorServiceOptions
       }
 
       const nextState = archiveWorkerState(workerToMachineState(worker));
-      await runtime.idleReleaseSession?.(ctx, worker.sessionId).catch(() => {});
       const updated = repository.updateWorker(worker.id, {
         status: nextState.status,
         worktreeId: null,
