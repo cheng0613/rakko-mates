@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   ID_PREFIXES,
   createPrefixedId,
+  type ContextSnapshotRecord,
   type KbDocumentRecord,
   type KbOwnerKind,
   type KbSearchHit,
@@ -29,6 +31,7 @@ import {
   type WikiLogAction,
   type WikiLogEntry,
   type WikiPageRecord,
+  type WikiRevisionRecord,
   type WikiSearchHit,
 } from '@rakko/contracts';
 import { formatAssetUri, wrapUntrustedKbChunk, type DocumentChunk } from '../kb-assets.js';
@@ -339,6 +342,46 @@ export class KnowledgeMemoryRepository {
         created_at_ms INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_km_wiki_logs_proj ON km_wiki_logs(workspace_id, project_id, created_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS km_wiki_revisions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        links_json TEXT NOT NULL DEFAULT '[]',
+        source_asset_uris_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        actor TEXT NOT NULL,
+        teammate_slug TEXT,
+        source_run_id TEXT,
+        source_node_id TEXT,
+        commit_message TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, project_id, path, version)
+      );
+      CREATE INDEX IF NOT EXISTS idx_km_wiki_revs_path ON km_wiki_revisions(workspace_id, project_id, path, version DESC);
+      CREATE INDEX IF NOT EXISTS idx_km_wiki_revs_run ON km_wiki_revisions(workspace_id, project_id, source_run_id);
+
+      CREATE TABLE IF NOT EXISTS km_context_snapshots (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        source_run_id TEXT,
+        git_head_sha TEXT,
+        wiki_manifest_json TEXT NOT NULL DEFAULT '{}',
+        asset_uris_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_km_ctx_snaps_proj ON km_context_snapshots(workspace_id, project_id, created_at_ms DESC);
     `);
 
     const ftsRow = this.db
@@ -1846,12 +1889,36 @@ export class KnowledgeMemoryRepository {
     tags: string[];
     updatedBy: string;
     updatedByTeammate?: string;
+    sourceRunId?: string;
+    sourceNodeId?: string;
+    commitMessage?: string;
     nowMs: number;
   }): { page: WikiPageRecord; created: boolean } {
     const existing = this.getWikiPage(input.workspaceId, input.projectId, input.path);
     const id = existing?.id ?? createPrefixedId(ID_PREFIXES.wikiPage, input.nowMs);
     const version = (existing?.version ?? 0) + 1;
     const createdAtMs = existing?.createdAtMs ?? input.nowMs;
+
+    // Backfill legacy pre-B2.6 revision before advancing version so v(n-1) is never lost on first edit
+    if (existing && !this.getWikiRevision(input.workspaceId, input.projectId, input.path, existing.version)) {
+      this.insertWikiRevision({
+        workspaceId: existing.workspaceId,
+        projectId: existing.projectId,
+        pageId: existing.id,
+        path: existing.path,
+        version: existing.version,
+        title: existing.title,
+        summary: existing.summary,
+        content: existing.content,
+        links: existing.links,
+        sourceAssetUris: existing.sourceAssetUris,
+        tags: existing.tags,
+        actor: existing.updatedBy,
+        ...(existing.updatedByTeammate ? { teammateSlug: existing.updatedByTeammate } : {}),
+        commitMessage: 'Backfilled prior revision',
+        nowMs: existing.updatedAtMs,
+      });
+    }
 
     this.db
       .prepare(
@@ -1889,6 +1956,26 @@ export class KnowledgeMemoryRepository {
         createdAtMs,
         input.nowMs,
       );
+
+    this.insertWikiRevision({
+      workspaceId: input.workspaceId,
+      projectId: input.projectId,
+      pageId: id,
+      path: input.path,
+      version,
+      title: input.title,
+      summary: input.summary,
+      content: input.content,
+      links: input.links,
+      sourceAssetUris: input.sourceAssetUris,
+      tags: input.tags,
+      actor: input.updatedBy,
+      ...(input.updatedByTeammate ? { teammateSlug: input.updatedByTeammate } : {}),
+      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+      ...(input.sourceNodeId ? { sourceNodeId: input.sourceNodeId } : {}),
+      commitMessage: input.commitMessage ?? (existing ? `Update v${version}` : 'Initial version'),
+      nowMs: input.nowMs,
+    });
 
     if (this.ensureWikiFts()) {
       this.db.prepare('DELETE FROM km_wiki_pages_fts WHERE page_id = ?').run(id);
@@ -2054,6 +2141,212 @@ export class KnowledgeMemoryRepository {
       )
       .all(workspaceId, projectId, limit) as Record<string, unknown>[];
     return rows.map((r) => this.mapWikiLogRow(r));
+  }
+
+  // --- B2.6-C: Immutable Wiki Revisions & Project Context Milestone Snapshots ---
+
+  private mapWikiRevisionRow(r: Record<string, unknown>): WikiRevisionRecord {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      projectId: String(r.project_id),
+      pageId: String(r.page_id),
+      path: String(r.path),
+      version: Number(r.version),
+      title: String(r.title),
+      summary: String(r.summary ?? ''),
+      content: String(r.content ?? ''),
+      contentSha256: String(r.content_sha256),
+      links: JSON.parse(String(r.links_json ?? '[]')) as string[],
+      sourceAssetUris: JSON.parse(String(r.source_asset_uris_json ?? '[]')) as string[],
+      tags: JSON.parse(String(r.tags_json ?? '[]')) as string[],
+      actor: String(r.actor),
+      ...(r.teammate_slug ? { teammateSlug: String(r.teammate_slug) } : {}),
+      ...(r.source_run_id ? { sourceRunId: String(r.source_run_id) } : {}),
+      ...(r.source_node_id ? { sourceNodeId: String(r.source_node_id) } : {}),
+      commitMessage: String(r.commit_message ?? ''),
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  private mapContextSnapshotRow(r: Record<string, unknown>): ContextSnapshotRecord {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      projectId: String(r.project_id),
+      label: String(r.label),
+      ...(r.source_run_id ? { sourceRunId: String(r.source_run_id) } : {}),
+      ...(r.git_head_sha ? { gitHeadSha: String(r.git_head_sha) } : {}),
+      wikiManifest: JSON.parse(String(r.wiki_manifest_json ?? '{}')) as Record<string, number>,
+      assetUris: JSON.parse(String(r.asset_uris_json ?? '[]')) as string[],
+      notes: String(r.notes ?? ''),
+      createdBy: String(r.created_by),
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  insertWikiRevision(input: {
+    workspaceId: string;
+    projectId: string;
+    pageId: string;
+    path: string;
+    version: number;
+    title: string;
+    summary: string;
+    content: string;
+    links: string[];
+    sourceAssetUris: string[];
+    tags: string[];
+    actor: string;
+    teammateSlug?: string;
+    sourceRunId?: string;
+    sourceNodeId?: string;
+    commitMessage: string;
+    nowMs: number;
+  }): WikiRevisionRecord {
+    const id = createPrefixedId(ID_PREFIXES.wikiRevision, input.nowMs);
+    const sha = crypto.createHash('sha256').update(input.content, 'utf8').digest('hex');
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO km_wiki_revisions(
+           id, workspace_id, project_id, page_id, path, version, title, summary, content,
+           content_sha256, links_json, source_asset_uris_json, tags_json,
+           actor, teammate_slug, source_run_id, source_node_id, commit_message, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.projectId,
+        input.pageId,
+        input.path,
+        input.version,
+        input.title,
+        input.summary,
+        input.content,
+        sha,
+        JSON.stringify(input.links),
+        JSON.stringify(input.sourceAssetUris),
+        JSON.stringify(input.tags),
+        input.actor,
+        input.teammateSlug ?? null,
+        input.sourceRunId ?? null,
+        input.sourceNodeId ?? null,
+        input.commitMessage,
+        input.nowMs,
+      );
+    const row = this.db.prepare('SELECT * FROM km_wiki_revisions WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapWikiRevisionRow(row);
+  }
+
+  listWikiRevisions(workspaceId: string, projectId: string, pagePath?: string, limit = 50): WikiRevisionRecord[] {
+    const rows = pagePath
+      ? (this.db
+          .prepare(
+            `SELECT * FROM km_wiki_revisions
+             WHERE workspace_id = ? AND project_id = ? AND path = ?
+             ORDER BY version DESC LIMIT ?`,
+          )
+          .all(workspaceId, projectId, pagePath, limit) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM km_wiki_revisions
+             WHERE workspace_id = ? AND project_id = ?
+             ORDER BY created_at_ms DESC, version DESC LIMIT ?`,
+          )
+          .all(workspaceId, projectId, limit) as Record<string, unknown>[]);
+    return rows.map((r) => this.mapWikiRevisionRow(r));
+  }
+
+  getWikiRevision(workspaceId: string, projectId: string, pagePath: string, version: number): WikiRevisionRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM km_wiki_revisions
+         WHERE workspace_id = ? AND project_id = ? AND path = ? AND version = ?
+         LIMIT 1`,
+      )
+      .get(workspaceId, projectId, pagePath, version) as Record<string, unknown> | undefined;
+    return row ? this.mapWikiRevisionRow(row) : undefined;
+  }
+
+  listWikiRevisionsByRun(workspaceId: string, projectId: string, sourceRunId: string): WikiRevisionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM km_wiki_revisions
+         WHERE workspace_id = ? AND project_id = ? AND source_run_id = ?
+         ORDER BY created_at_ms ASC`,
+      )
+      .all(workspaceId, projectId, sourceRunId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWikiRevisionRow(r));
+  }
+
+  searchWikiRevisions(workspaceId: string, projectId: string, query: string, limit = 15): WikiRevisionRecord[] {
+    const like = `%${query.trim()}%`;
+    if (!query.trim()) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM km_wiki_revisions
+         WHERE workspace_id = ? AND project_id = ?
+           AND (path LIKE ? OR title LIKE ? OR summary LIKE ? OR content LIKE ? OR commit_message LIKE ?)
+         ORDER BY created_at_ms DESC LIMIT ?`,
+      )
+      .all(workspaceId, projectId, like, like, like, like, like, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWikiRevisionRow(r));
+  }
+
+  createContextSnapshot(input: {
+    workspaceId: string;
+    projectId: string;
+    label: string;
+    sourceRunId?: string;
+    gitHeadSha?: string;
+    wikiManifest: Record<string, number>;
+    assetUris: string[];
+    notes?: string;
+    createdBy: string;
+    nowMs: number;
+  }): ContextSnapshotRecord {
+    const id = createPrefixedId(ID_PREFIXES.contextSnapshot, input.nowMs);
+    this.db
+      .prepare(
+        `INSERT INTO km_context_snapshots(
+           id, workspace_id, project_id, label, source_run_id, git_head_sha,
+           wiki_manifest_json, asset_uris_json, notes, created_by, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.projectId,
+        input.label,
+        input.sourceRunId ?? null,
+        input.gitHeadSha ?? null,
+        JSON.stringify(input.wikiManifest),
+        JSON.stringify(input.assetUris),
+        input.notes ?? '',
+        input.createdBy,
+        input.nowMs,
+      );
+    const row = this.db.prepare('SELECT * FROM km_context_snapshots WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapContextSnapshotRow(row);
+  }
+
+  getContextSnapshot(workspaceId: string, snapshotId: string): ContextSnapshotRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM km_context_snapshots WHERE workspace_id = ? AND id = ? LIMIT 1')
+      .get(workspaceId, snapshotId) as Record<string, unknown> | undefined;
+    return row ? this.mapContextSnapshotRow(row) : undefined;
+  }
+
+  listContextSnapshots(workspaceId: string, projectId: string, limit = 30): ContextSnapshotRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM km_context_snapshots
+         WHERE workspace_id = ? AND project_id = ?
+         ORDER BY created_at_ms DESC LIMIT ?`,
+      )
+      .all(workspaceId, projectId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapContextSnapshotRow(r));
   }
 
   close(): void {

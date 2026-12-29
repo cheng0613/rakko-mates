@@ -365,3 +365,110 @@ export const WikiIndexPromptBlockSchema = z.object({
   bytes: z.number().int().nonnegative(),
 });
 export type WikiIndexPromptBlock = z.infer<typeof WikiIndexPromptBlockSchema>;
+
+/** B2.6-C: Immutable Wiki Page Revisions, Context Milestones & Unified L0/L1/L2 Locator. */
+export const WikiRevisionRecordSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  path: z.string().min(1),
+  version: z.number().int().positive(),
+  title: z.string().min(1),
+  summary: z.string().default(''),
+  content: z.string(),
+  contentSha256: z.string().min(1),
+  links: z.array(z.string()).default([]),
+  sourceAssetUris: z.array(z.string()).default([]),
+  tags: z.array(z.string()).default([]),
+  actor: z.string().min(1),
+  teammateSlug: z.string().optional(),
+  sourceRunId: z.string().optional(),
+  sourceNodeId: z.string().optional(),
+  commitMessage: z.string().default(''),
+  createdAtMs: z.number().int(),
+});
+export type WikiRevisionRecord = z.infer<typeof WikiRevisionRecordSchema>;
+
+export const WikiDiffLineSchema = z.object({
+  kind: z.enum(['same', 'add', 'remove']),
+  text: z.string(),
+  oldLine: z.number().int().positive().optional(),
+  newLine: z.number().int().positive().optional(),
+});
+export type WikiDiffLine = z.infer<typeof WikiDiffLineSchema>;
+
+export const WikiDiffResultSchema = z.object({
+  projectId: z.string().min(1),
+  path: z.string().min(1),
+  fromVersion: z.number().int().positive(),
+  toVersion: z.number().int().positive(),
+  addedLines: z.number().int().nonnegative(),
+  removedLines: z.number().int().nonnegative(),
+  lines: z.array(WikiDiffLineSchema),
+  unifiedText: z.string(),
+});
+export type WikiDiffResult = z.infer<typeof WikiDiffResultSchema>;
+
+export const ContextSnapshotRecordSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  label: z.string().min(1),
+  sourceRunId: z.string().optional(),
+  gitHeadSha: z.string().optional(),
+  /** Map of normalized wiki path -> pinned version number at snapshot time */
+  wikiManifest: z.record(z.number().int().positive()).default({}),
+  assetUris: z.array(z.string()).default([]),
+  notes: z.string().default(''),
+  createdBy: z.string().min(1),
+  createdAtMs: z.number().int(),
+});
+export type ContextSnapshotRecord = z.infer<typeof ContextSnapshotRecordSchema>;
+
+export const ContextSnapshotDiffItemSchema = z.object({
+  path: z.string().min(1),
+  change: z.enum(['added', 'removed', 'modified']),
+  fromVersion: z.number().int().positive().optional(),
+  toVersion: z.number().int().positive().optional(),
+});
+export type ContextSnapshotDiffItem = z.infer<typeof ContextSnapshotDiffItemSchema>;
+
+export const ContextSnapshotDiffSchema = z.object({
+  projectId: z.string().min(1),
+  fromSnapshotId: z.string().min(1),
+  toSnapshotId: z.string().min(1),
+  wikiChanges: z.array(ContextSnapshotDiffItemSchema),
+  addedAssets: z.array(z.string()),
+  removedAssets: z.array(z.string()),
+});
+export type ContextSnapshotDiff = z.infer<typeof ContextSnapshotDiffSchema>;
+
+export const ProjectContextLocateSourceSchema = z.enum(['wiki', 'wiki_history', 'asset', 'context_timeline']);
+export type ProjectContextLocateSource = z.infer<typeof ProjectContextLocateSourceSchema>;
+
+export const ProjectContextLocateHitSchema = z.object({
+  source: ProjectContextLocateSourceSchema,
+  /** Stable addressable coordinate: wiki://path@vN | asset://proj/id | ctx://id */
+  coordinate: z.string().min(1),
+  title: z.string().min(1),
+  path: z.string().optional(),
+  version: z.number().int().positive().optional(),
+  snippet: z.string(),
+  score: z.number(),
+  tags: z.array(z.string()).default([]),
+  sourceRunId: z.string().optional(),
+  sourceNodeId: z.string().optional(),
+  viaLinkFrom: z.string().optional(),
+  updatedAtMs: z.number().int(),
+});
+export type ProjectContextLocateHit = z.infer<typeof ProjectContextLocateHitSchema>;
+
+export const ProjectContextLocateResultSchema = z.object({
+  projectId: z.string().min(1),
+  query: z.string(),
+  asOfSnapshotId: z.string().optional(),
+  hits: z.array(ProjectContextLocateHitSchema),
+  totalSourcesChecked: z.number().int().nonnegative(),
+});
+export type ProjectContextLocateResult = z.infer<typeof ProjectContextLocateResultSchema>;

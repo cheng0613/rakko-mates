@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
 import type {
+  ContextSnapshotDiff,
+  ContextSnapshotRecord,
   ProjectAssetContent,
   ProjectAssetKind,
   ProjectAssetRecord,
+  ProjectContextLocateHit,
+  ProjectContextLocateResult,
+  WikiDiffResult,
   WikiLintReport,
   WikiLogEntry,
   WikiPageRecord,
-  WikiSearchHit,
+  WikiRevisionRecord,
 } from '@rakko/contracts';
 
 export interface ProjectWikiPanelProps {
@@ -44,25 +49,35 @@ export function ProjectWikiPanel({
   const [draftTitle, setDraftTitle] = useState('');
   const [draftContent, setDraftContent] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchHits, setSearchHits] = useState<WikiSearchHit[] | null>(null);
+  const [includeHistorySearch, setIncludeHistorySearch] = useState(true);
+  const [asOfSnapshotId, setAsOfSnapshotId] = useState('');
+  const [locateHits, setLocateHits] = useState<ProjectContextLocateHit[] | null>(null);
   const [lintReport, setLintReport] = useState<WikiLintReport | null>(null);
   const [showNewPage, setShowNewPage] = useState(false);
   const [newPagePath, setNewPagePath] = useState('wiki/architecture.md');
   const [newPageTitle, setNewPageTitle] = useState('');
   const [previewAsset, setPreviewAsset] = useState<ProjectAssetContent | null>(null);
+  const [revisions, setRevisions] = useState<WikiRevisionRecord[]>([]);
+  const [viewingRevision, setViewingRevision] = useState<WikiRevisionRecord | null>(null);
+  const [activeDiff, setActiveDiff] = useState<WikiDiffResult | null>(null);
+  const [snapshots, setSnapshots] = useState<ContextSnapshotRecord[]>([]);
+  const [snapshotDiff, setSnapshotDiff] = useState<ContextSnapshotDiff | null>(null);
+  const [rightTab, setRightTab] = useState<'history' | 'snapshots' | 'logs'>('history');
   const [busy, setBusy] = useState(false);
 
   const refreshAll = useCallback(async () => {
     if (!connected || !projectId) return;
     await invokeKmRpc('wikiEnsureIndex', { projectId, projectName }).catch(() => {});
-    const [pgs, asts, lgs] = await Promise.all([
+    const [pgs, asts, lgs, snaps] = await Promise.all([
       invokeKmRpc<WikiPageRecord[]>('wikiList', { projectId }).catch(() => []),
       invokeKmRpc<ProjectAssetRecord[]>('assetList', { projectId, limit: 100 }).catch(() => []),
       invokeKmRpc<WikiLogEntry[]>('wikiLog', { projectId, limit: 30 }).catch(() => []),
+      invokeKmRpc<ContextSnapshotRecord[]>('contextSnapshotList', { projectId, limit: 30 }).catch(() => []),
     ]);
     setPages(pgs);
     setAssets(asts);
     setLogs(lgs);
+    setSnapshots(snaps);
     setSelectedPath((prev) => (pgs.some((p) => p.path === prev) ? prev : (pgs[0]?.path ?? 'wiki/index.md')));
   }, [connected, projectId, projectName, invokeKmRpc]);
 
@@ -73,10 +88,22 @@ export function ProjectWikiPanel({
   const activePage = pages.find((p) => p.path === selectedPath) ?? null;
 
   useEffect(() => {
+    if (!connected || !projectId || !selectedPath) {
+      setRevisions([]);
+      return;
+    }
+    void invokeKmRpc<WikiRevisionRecord[]>('wikiHistory', { projectId, path: selectedPath, limit: 30 })
+      .then((revs) => setRevisions(revs))
+      .catch(() => setRevisions([]));
+  }, [connected, projectId, selectedPath, activePage?.version, invokeKmRpc]);
+
+  useEffect(() => {
     if (activePage) {
       setDraftTitle(activePage.title);
       setDraftContent(activePage.content);
       setEditing(false);
+      setViewingRevision(null);
+      setActiveDiff(null);
     }
   }, [activePage?.id, activePage?.version]);
 
@@ -139,12 +166,84 @@ export function ProjectWikiPanel({
 
   const handleSearch = async () => {
     const q = searchQuery.trim();
-    if (!q) {
-      setSearchHits(null);
+    if (!q && !asOfSnapshotId) {
+      setLocateHits(null);
       return;
     }
-    const hits = await invokeKmRpc<WikiSearchHit[]>('wikiSearch', { projectId, query: q, limit: 20 });
-    setSearchHits(hits);
+    const res = await invokeKmRpc<ProjectContextLocateResult>('projectContextLocate', {
+      projectId,
+      query: q,
+      includeHistory: includeHistorySearch,
+      expandLinks: true,
+      ...(asOfSnapshotId ? { asOfSnapshotId } : {}),
+      limit: 20,
+    });
+    setLocateHits(res.hits);
+  };
+
+  const handleOpenDiff = async (fromVersion: number, toVersion: number) => {
+    if (!activePage) return;
+    setBusy(true);
+    try {
+      const diff = await invokeKmRpc<WikiDiffResult>('wikiDiff', {
+        projectId,
+        path: activePage.path,
+        fromVersion,
+        toVersion,
+      });
+      setActiveDiff(diff);
+      setViewingRevision(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevertVersion = async (targetVersion: number) => {
+    if (!activePage) return;
+    setBusy(true);
+    try {
+      const res = await invokeKmRpc<{ page: WikiPageRecord; revertedFromVersion: number }>('wikiRevert', {
+        projectId,
+        path: activePage.path,
+        targetVersion,
+      });
+      setActiveDiff(null);
+      setViewingRevision(null);
+      onNotice?.(`已安全回滚 ${activePage.path} 至 v${targetVersion}（生成新版本 v${res.page.version}）`);
+      await refreshAll();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateSnapshot = async () => {
+    setBusy(true);
+    try {
+      const snap = await invokeKmRpc<ContextSnapshotRecord>('contextSnapshotCreate', {
+        projectId,
+        label: `milestone-${new Date().toISOString().slice(5, 16).replace('T', '-')}`,
+        notes: '人工创建的项目上下文里程碑快照',
+      });
+      onNotice?.(`已创建项目上下文里程碑快照「${snap.label}」(${Object.keys(snap.wikiManifest).length} 页)`);
+      setRightTab('snapshots');
+      await refreshAll();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompareSnapshots = async (fromId: string, toId: string) => {
+    setBusy(true);
+    try {
+      const diff = await invokeKmRpc<ContextSnapshotDiff>('contextSnapshotDiff', {
+        projectId,
+        fromSnapshotId: fromId,
+        toSnapshotId: toId,
+      });
+      setSnapshotDiff(diff);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleLint = async () => {
@@ -232,19 +331,45 @@ export function ProjectWikiPanel({
           <input
             className="rk-field"
             style={{ flex: 1 }}
-            placeholder="FTS5 搜索 Wiki…"
+            placeholder="统一上下文定位（Wiki/raw/Run/历史）…"
             value={searchQuery}
             onChange={(e) => {
               setSearchQuery(e.target.value);
-              if (!e.target.value.trim()) setSearchHits(null);
+              if (!e.target.value.trim() && !asOfSnapshotId) setLocateHits(null);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void handleSearch();
             }}
           />
           <button type="button" className="rk-btn-outline" onClick={() => void handleSearch()}>
-            搜
+            定位
           </button>
+        </div>
+        <div className="rk-capsules" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+          <label className="rk-capsules" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={includeHistorySearch}
+              onChange={(e) => setIncludeHistorySearch(e.target.checked)}
+            />
+            <span>穿透历史版本</span>
+          </label>
+          {snapshots.length > 0 && (
+            <select
+              className="rk-field"
+              style={{ flex: 1, fontSize: 11, height: 24, padding: '0 6px' }}
+              value={asOfSnapshotId}
+              onChange={(e) => setAsOfSnapshotId(e.target.value)}
+              title="按项目里程碑快照时间旅行检索"
+            >
+              <option value="">实时最新版</option>
+              {snapshots.map((s) => (
+                <option key={s.id} value={s.id}>
+                  快照: {s.label}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {showNewPage && (
@@ -267,29 +392,51 @@ export function ProjectWikiPanel({
           </div>
         )}
 
-        {searchHits ? (
+        {locateHits ? (
           <div className="rk-wf-list">
             <div className="rk-approval-head">
               <span className="rk-section-label" style={{ margin: 0 }}>
-                搜索结果 ({searchHits.length})
+                定位结果 ({locateHits.length})
               </span>
-              <button type="button" className="rk-btn-ghost-sm" onClick={() => setSearchHits(null)}>
+              <button type="button" className="rk-btn-ghost-sm" onClick={() => setLocateHits(null)}>
                 清除
               </button>
             </div>
-            {searchHits.map((h) => (
+            {locateHits.map((h) => (
               <button
-                key={h.pageId}
+                key={h.coordinate}
                 type="button"
                 className="rk-wf-list-item"
-                onClick={() => {
-                  setSelectedPath(h.path);
-                  setSearchHits(null);
+                onClick={async () => {
+                  if ((h.source === 'wiki' || h.source === 'wiki_history') && h.path) {
+                    setSelectedPath(h.path);
+                    if (h.version && (h.source === 'wiki_history' || asOfSnapshotId)) {
+                      const rev = await invokeKmRpc<WikiRevisionRecord>('wikiReadVersion', {
+                        projectId,
+                        path: h.path,
+                        version: h.version,
+                      }).catch(() => null);
+                      if (rev) setViewingRevision(rev);
+                    }
+                  } else if (h.source === 'asset') {
+                    const content = await invokeKmRpc<ProjectAssetContent>('assetGet', {
+                      uriOrId: h.coordinate,
+                      includeContent: true,
+                    }).catch(() => null);
+                    if (content) setPreviewAsset(content);
+                  }
                 }}
               >
-                <div style={{ fontWeight: 500, fontSize: 12.5 }}>{h.title}</div>
-                <div className="font-mono" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                  {h.path}
+                <div className="rk-approval-head">
+                  <span style={{ fontWeight: 500, fontSize: 12 }} className="rk-truncate">
+                    {h.title}
+                  </span>
+                  <span className="rk-wf-node-badge font-mono">
+                    {h.viaLinkFrom ? '[[双链]]' : h.source === 'wiki_history' ? `历史 v${h.version}` : h.source}
+                  </span>
+                </div>
+                <div className="font-mono rk-truncate" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                  {h.coordinate}
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{h.snippet}</div>
               </button>
@@ -381,6 +528,9 @@ export function ProjectWikiPanel({
             )}
           </div>
           <div className="rk-capsules">
+            <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleCreateSnapshot()}>
+              打上下文快照
+            </button>
             <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleLint()}>
               Wiki 体检 (Lint)
             </button>
@@ -469,8 +619,93 @@ export function ProjectWikiPanel({
           </div>
         )}
 
+        {/* Active Version Diff Viewer (B2.6-C) */}
+        {activeDiff && (
+          <div className="rk-flat-card" style={{ margin: '0 14px 10px' }}>
+            <div className="rk-approval-head">
+              <strong style={{ fontSize: 12.5 }}>
+                版本差异 · <span className="font-mono">{activeDiff.path}</span> (v{activeDiff.fromVersion} → v{activeDiff.toVersion})
+              </strong>
+              <div className="rk-capsules tabular-nums">
+                <span className="rk-pill-ok">+{activeDiff.addedLines}</span>
+                <span className="rk-pill-warn">-{activeDiff.removedLines}</span>
+                <button type="button" className="rk-btn-ghost-sm" onClick={() => setActiveDiff(null)}>
+                  关闭 Diff
+                </button>
+              </div>
+            </div>
+            <div className="rk-diff-lines font-mono" style={{ marginTop: 8 }}>
+              {activeDiff.lines.map((ln, idx) => (
+                <div key={idx} className={`rk-diff-line ${ln.kind}`}>
+                  <span className="rk-diff-ln">{ln.kind === 'add' ? `+${ln.newLine ?? ''}` : ln.kind === 'remove' ? `-${ln.oldLine ?? ''}` : (ln.newLine ?? '')}</span>
+                  <span>{ln.text}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Snapshot Diff Viewer */}
+        {snapshotDiff && (
+          <div className="rk-flat-card" style={{ margin: '0 14px 10px' }}>
+            <div className="rk-approval-head">
+              <strong style={{ fontSize: 12.5 }}>
+                里程碑快照对比 ({snapshotDiff.fromSnapshotId.slice(-6)} → {snapshotDiff.toSnapshotId.slice(-6)})
+              </strong>
+              <button type="button" className="rk-btn-ghost-sm" onClick={() => setSnapshotDiff(null)}>
+                关闭
+              </button>
+            </div>
+            {snapshotDiff.wikiChanges.length === 0 && snapshotDiff.addedAssets.length === 0 ? (
+              <div className="rk-sb-empty-hint">两个快照间无 Wiki 或资产变更。</div>
+            ) : (
+              <div className="rk-rp-stack" style={{ marginTop: 6, gap: 4 }}>
+                {snapshotDiff.wikiChanges.map((ch) => (
+                  <div key={ch.path} className="rk-approval-head font-mono" style={{ fontSize: 11.5 }}>
+                    <span>
+                      [{ch.change}] {ch.path}
+                    </span>
+                    <span>
+                      {ch.fromVersion ? `v${ch.fromVersion}` : '∅'} → {ch.toVersion ? `v${ch.toVersion}` : '∅'}
+                    </span>
+                  </div>
+                ))}
+                {snapshotDiff.addedAssets.map((u) => (
+                  <div key={u} className="font-mono" style={{ fontSize: 11, color: 'var(--status-success)' }}>
+                    + asset {u}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Historical Revision Read-Only Banner */}
+        {viewingRevision && (
+          <div className="rk-wf-testbar">
+            <span className="rk-pill-warn font-mono">
+              时间旅行预览：{viewingRevision.path}@v{viewingRevision.version}（只读历史快照）
+            </span>
+            <div className="rk-capsules">
+              <button
+                type="button"
+                className="rk-btn-solid"
+                disabled={busy}
+                onClick={() => void handleRevertVersion(viewingRevision.version)}
+              >
+                安全回滚至此版本
+              </button>
+              <button type="button" className="rk-btn-ghost-sm" onClick={() => setViewingRevision(null)}>
+                返回最新版
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="rk-wiki-content-wrap">
-          {activePage ? (
+          {viewingRevision ? (
+            <pre className="rk-wiki-markdown">{viewingRevision.content}</pre>
+          ) : activePage ? (
             editing ? (
               <div className="rk-rp-stack" style={{ height: '100%' }}>
                 <input
@@ -518,28 +753,148 @@ export function ProjectWikiPanel({
         </div>
       </main>
 
-      {/* Right Timeline: log.md Evolution History */}
-      <aside className="rk-wiki-log-rail">
-        <div className="rk-section-label" style={{ marginTop: 0 }}>
-          log.md 演进日志 ({logs.length})
+      {/* Right Rail: Immutable Page Revisions + Context Snapshots + log.md (B2.6-C) */}
+      <aside className="rk-wiki-log-rail" style={{ width: 296 }}>
+        <div className="rk-capsules" style={{ marginBottom: 10 }}>
+          <button
+            type="button"
+            className={rightTab === 'history' ? 'rk-btn-solid' : 'rk-btn-ghost-sm'}
+            onClick={() => setRightTab('history')}
+          >
+            版本 ({revisions.length})
+          </button>
+          <button
+            type="button"
+            className={rightTab === 'snapshots' ? 'rk-btn-solid' : 'rk-btn-ghost-sm'}
+            onClick={() => setRightTab('snapshots')}
+          >
+            里程碑 ({snapshots.length})
+          </button>
+          <button
+            type="button"
+            className={rightTab === 'logs' ? 'rk-btn-solid' : 'rk-btn-ghost-sm'}
+            onClick={() => setRightTab('logs')}
+          >
+            日志 ({logs.length})
+          </button>
         </div>
-        <div className="rk-rp-stack">
-          {logs.map((l) => (
-            <div key={l.id} className="rk-flat-card" style={{ padding: 8 }}>
-              <div className="rk-approval-head">
-                <span className="rk-pill font-mono">{l.action}</span>
-                <span className="tabular-nums" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-                  {new Date(l.createdAtMs).toLocaleTimeString()}
-                </span>
+
+        {rightTab === 'history' && (
+          <div className="rk-rp-stack">
+            {revisions.length === 0 ? (
+              <div className="rk-sb-empty-hint">保存任意编辑后将在此保留不可变版本历史。</div>
+            ) : (
+              revisions.map((rev) => (
+                <div key={rev.id} className="rk-flat-card" style={{ padding: 8 }}>
+                  <div className="rk-approval-head">
+                    <span className="rk-pill font-mono">v{rev.version}</span>
+                    <span className="tabular-nums" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                      {new Date(rev.createdAtMs).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                    {rev.commitMessage || rev.summary || '修订记录'}
+                  </div>
+                  {(rev.teammateSlug || rev.sourceRunId) && (
+                    <div className="font-mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)', marginTop: 2 }}>
+                      {rev.teammateSlug ? `@${rev.teammateSlug}` : ''}
+                      {rev.sourceRunId ? ` · run:${rev.sourceRunId.slice(-6)}` : ''}
+                    </div>
+                  )}
+                  <div className="rk-capsules" style={{ marginTop: 6 }}>
+                    <button type="button" className="rk-btn-ghost-sm" onClick={() => setViewingRevision(rev)}>
+                      查看
+                    </button>
+                    {rev.version > 1 && (
+                      <button
+                        type="button"
+                        className="rk-btn-ghost-sm"
+                        onClick={() => void handleOpenDiff(rev.version - 1, rev.version)}
+                      >
+                        对比上一版
+                      </button>
+                    )}
+                    {activePage && rev.version !== activePage.version && (
+                      <button
+                        type="button"
+                        className="rk-btn-outline"
+                        disabled={busy}
+                        onClick={() => void handleRevertVersion(rev.version)}
+                      >
+                        回滚
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {rightTab === 'snapshots' && (
+          <div className="rk-rp-stack">
+            {snapshots.length === 0 ? (
+              <div className="rk-sb-empty-hint">点击上方「打上下文快照」或运行带锁版策略的 SOP 后自动生成项目里程碑。</div>
+            ) : (
+              snapshots.map((snap, idx) => (
+                <div key={snap.id} className="rk-flat-card" style={{ padding: 8 }}>
+                  <div className="rk-approval-head">
+                    <strong className="rk-truncate" style={{ fontSize: 12 }}>
+                      {snap.label}
+                    </strong>
+                    <span className="rk-pill tabular-nums">{Object.keys(snap.wikiManifest).length} 页</span>
+                  </div>
+                  <div className="font-mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)', marginTop: 3 }}>
+                    {snap.id.slice(-8)}
+                    {snap.gitHeadSha ? ` · git:${snap.gitHeadSha}` : ''}
+                    {snap.sourceRunId ? ` · run:${snap.sourceRunId.slice(-6)}` : ''}
+                  </div>
+                  <div className="rk-capsules" style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="rk-btn-ghost-sm"
+                      onClick={() => {
+                        setAsOfSnapshotId(snap.id);
+                        onNotice?.(`已切换检索时间为快照「${snap.label}」`);
+                      }}
+                    >
+                      时间旅行检索
+                    </button>
+                    {idx < snapshots.length - 1 && (
+                      <button
+                        type="button"
+                        className="rk-btn-ghost-sm"
+                        onClick={() => void handleCompareSnapshots(snapshots[idx + 1]!.id, snap.id)}
+                      >
+                        对比前快照
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {rightTab === 'logs' && (
+          <div className="rk-rp-stack">
+            {logs.map((l) => (
+              <div key={l.id} className="rk-flat-card" style={{ padding: 8 }}>
+                <div className="rk-approval-head">
+                  <span className="rk-pill font-mono">{l.action}</span>
+                  <span className="tabular-nums" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                    {new Date(l.createdAtMs).toLocaleTimeString()}
+                  </span>
+                </div>
+                <div className="font-mono rk-truncate" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {l.pagePath}
+                  {l.teammateSlug ? ` · @${l.teammateSlug}` : ''}
+                </div>
+                <div style={{ fontSize: 12, marginTop: 2 }}>{l.summary}</div>
               </div>
-              <div className="font-mono rk-truncate" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 4 }}>
-                {l.pagePath}
-                {l.teammateSlug ? ` · @${l.teammateSlug}` : ''}
-              </div>
-              <div style={{ fontSize: 12, marginTop: 2 }}>{l.summary}</div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </aside>
     </div>
   );

@@ -181,6 +181,8 @@
   border-radius: 99px;
   background: var(--surface-chip);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .rk-pill-ok,
 .rk-badge-ok {
@@ -192,6 +194,8 @@
   border-radius: 99px;
   background: var(--status-success-soft);
   color: var(--status-success);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .rk-pill-warn,
 .rk-badge-warn {
@@ -203,6 +207,8 @@
   border-radius: 99px;
   background: var(--status-warning-soft);
   color: var(--status-warning);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .rk-badge-danger {
   display: inline-flex;
@@ -211,6 +217,8 @@
   font-weight: 500;
   padding: 2px 7px;
   border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--status-danger-soft);
   color: var(--status-danger);
 }
@@ -4216,6 +4224,7 @@
   border-radius: 9px;
   border: 1px solid var(--border-default);
   background: var(--surface-elevated);
+  color: var(--text-primary);
   cursor: pointer;
   display: flex;
   flex-direction: column;
@@ -4223,7 +4232,8 @@
 }
 .rk-wf-list-item.active {
   border-color: var(--accent-border);
-  background: var(--accent-soft);
+  background: var(--surface-selected);
+  color: var(--text-primary);
 }
 .rk-wf-palette {
   display: flex;
@@ -4436,6 +4446,9 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rk-wf-right-tab.active {
   background: var(--surface);
@@ -4623,4 +4636,204 @@
 .rk-wizard-mode-card:hover {
   background: var(--surface);
   border-color: var(--accent);
+}
+
+/* =========================================================
+   Stage B2.6 · Enterprise SOP Canvas, Overlay Chips, Inline
+   Execution/Gate Evidence & Versioned Wiki Diff
+   ========================================================= */
+.rk-wf-toolbar {
+  justify-content: space-between;
+  padding: 7px 12px;
+  gap: 8px;
+}
+.rk-wf-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.rk-wf-breadcrumb {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.rk-wf-settings-drawer {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.rk-wf-node {
+  min-width: 192px;
+  max-width: 242px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.rk-wf-node.st-running {
+  border-color: var(--running-amber);
+  box-shadow: 0 0 0 2px var(--status-warning-soft);
+}
+.rk-wf-node.highlighted {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.rk-wf-node.pinned {
+  border-style: dashed;
+}
+.rk-wf-node-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.rk-wf-node-badge {
+  font-size: 10px;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+.rk-wf-node-badge.pin {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.rk-wf-node-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+.rk-wf-right-pane {
+  width: 368px;
+}
+.rk-wf-section-card {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rk-chip-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.rk-chip-toggle {
+  border: 1px solid var(--border-default);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.rk-chip-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.rk-chip-toggle.selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 500;
+}
+.rk-var-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+.rk-var-chip {
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.rk-var-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.rk-diff-lines {
+  border: 1px solid var(--border-default);
+  border-radius: 9px;
+  background: var(--surface-elevated);
+  overflow: auto;
+  max-height: 280px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.rk-diff-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.rk-diff-line.add {
+  background: var(--status-success-soft);
+  color: var(--status-success);
+}
+.rk-diff-line.remove {
+  background: var(--status-danger-soft);
+  color: var(--status-danger);
+}
+.rk-diff-line.same,
+.rk-diff-line.context {
+  color: var(--text-description);
+}
+.rk-diff-line.hunk {
+  background: var(--surface-subtle);
+  color: var(--accent);
+  font-weight: 500;
+}
+.rk-diff-ln {
+  width: 28px;
+  flex-shrink: 0;
+  text-align: right;
+  color: var(--text-tertiary);
+  user-select: none;
+}
+.rk-gate-evidence-tabs {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.rk-subwf-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.rk-subwf-row .rk-wf-list-item {
+  flex: 1;
+  min-width: 0;
 }

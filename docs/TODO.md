@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.2` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
-> **v2.2 修订说明**：在 B2 与 B3 之间增设 **B2.5（项目三要素工作台 + Project LLM Wiki + AI/真人统一伙伴 + 画布右侧 Flow Copilot 编排助手）**，先收口项目→编排→试跑→知识库核心闭环，再推进 B3（`browser_cdp` 与 `standalone-shell` 单品真拆）。
+> **文档版本**：`v2.3` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
+> **v2.3 修订说明**：基于 LoopForge / Dify / n8n / LangGraph / OpenViking / ByteRover 横向对标，在 B2.5 之后增设 **B2.6（企业级 SOP 深度编排、节点能力叠加、画布内联追踪与版本化上下文工程）**，全面提升交互体验与工程完备度。
 
 ---
 
@@ -90,6 +90,12 @@
 - [x] **B2.5-03 · 画布右侧「编排助手（Flow Copilot）」后端工具链**：受管 Pi 会话按需挂载 `copilot_list_teammates / copilot_create_teammate / copilot_get_workflow_draft / copilot_apply_workflow_draft / copilot_trigger_test_run`（强制 Reuse-First 优先复用已有伙伴，缺失新建）；支持草稿试跑与验真发布
 - [x] **B2.5-04 · 项目向导、三要素空间与画布 Copilot UI**：两步新建项目向导（命名/Git/本地或云端 → 选 Orca 或 SOP 编排）；统一「项目空间（流程 · 伙伴 · 知识库 LLM Wiki · 对话/Orca）」；画布左侧伙伴池 + 顶部试跑验真栏 + 右侧 Flow Copilot 对话框；外部对话一键沉淀为伙伴；项目可移植包导出（为 Stage C/D 平滑上云铺路）
 
+### B2.6 · 企业级 SOP 深度编排、节点能力叠加与版本化上下文工程
+> 详见 [docs/plans/stage-b2-6-sop-orchestration-and-context-engineering.md](./plans/stage-b2-6-sop-orchestration-and-context-engineering.md)。
+- [x] **B2.6-A · 非阻塞流式运行、子流程复用与审批证据闭环**：新增 `sub_workflow` 子流程节点（环检测/深度 ≤ 3/预算归集/审批穿透/双击面包屑下钻）；非阻塞试跑与画布内联状态追踪；`human_gate` 同屏内嵌代码 Git Diff / Preview 沙箱 / Wiki Diff；单节点独立调试 + Pin Mock 上游数据；画布顶栏瘦身、连线点击配条件与一键自动排版
+- [x] **B2.6-B · 节点能力 Overlay、`{{`/`@` 变量选择器与微应用桥接补齐**：节点级 `capabilityOverlay`（可视化多选叠加 Skills / External MCP / Hosted Apps Plugins，运行期含返工续接生效，支持回写伙伴或另存新伙伴）；接实 `app-sandbox-server` 中 `kb/search`、`workflow/run`、`mcp/call` 三个槽位；Prompt `{{` / `@` 智能变量选择器；Copilot 新增子流程/能力发现、选中节点定向改图与变更高亮
+- [x] **B2.6-C · 版本化项目上下文工程（L0/L1/L2）**：`km_wiki_revisions` 页级不可变快照（Diff + 一键回滚）+ `km_context_snapshots` Run/项目里程碑（支持 `pin_on_run_start` 锁版）；L0 路由索引升级 + 统一跨源定位 `project_context_locate` + `wiki_history/diff/read(version)`；SOP/节点级上下文策略配置 UI 与主聊天框 `@sop-slug` 轻触发入口
+
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 - [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）
 - [ ] **B3-02 · `apps/standalone-shell` 首次真拆单品打包验收（原 `M2-05`）**：验证任一模块（如 `services/orca-coordinator` + `packages/ui-orca` 或 `services/app-hosting` + `packages/ui-app-hosting`）脱离总壳独立打包运行（**UX-08、SVC-05、SVC-08**），并完成 Playwright E2E（4 Worker ≥ 55 FPS）
@@ -126,6 +132,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.3` | `2026-12-29` | 增设 **B2.6（`sub_workflow` 子流程、节点能力叠加、画布内联追踪与审批证据、版本化上下文工程 L0/L1/L2）** |
 | `v2.2` | `2026-12-29` | 增设 **B2.5（项目三要素空间 + Project LLM Wiki + AI/真人统一伙伴 + 画布右侧 Flow Copilot）**，置于 B2 之后、B3 之前优先收口核心研发编排体验 |
 | `v2.1` | `2026-12-29` | 对齐 ADR-0003：Stage B 重排为 B0（项目资产中枢 + 轻量 FTS5 KB）→ B1（Cindy 对齐版 Pi Orca）→ B2（LoopForge SOP + Scheduler）→ B3（轻量 CDP + 单品真拆） |
 | `v2.0` | `2026-12-29` | 对齐 ADR-0002：将剩余任务重排为 Stage A–D（双模工作区、P0 断点与 Pi 深度控制力、轻量生态核前置、LoopForge 自有编排优先、纳入 `apps/desktop`、Dify/重型 CUA/重型 KB 移至 Stage D） |

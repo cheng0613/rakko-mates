@@ -17,6 +17,7 @@ import {
   type SessionWorkLedger,
   type SidebarTagColor,
   type TurnImageAttachment,
+  type WorkflowCapabilityOverlay,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
@@ -143,6 +144,8 @@ export interface CreateSessionInput {
   projectId?: string;
   sessionKind?: SessionKind;
   teammateSlug?: string;
+  capabilityOverlay?: WorkflowCapabilityOverlay;
+  contextSnapshotId?: string;
   permissionMode?: PermissionMode;
 }
 
@@ -521,6 +524,8 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
         ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+        ...(input.capabilityOverlay ? { capabilityOverlay: input.capabilityOverlay } : {}),
+        ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
         status: 'idle',
       });

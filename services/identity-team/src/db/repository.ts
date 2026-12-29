@@ -383,6 +383,7 @@ export class IdentityTeamRepository {
       wikiWritePaths: Array.isArray(raw.wikiWritePaths) && raw.wikiWritePaths.length > 0 ? raw.wikiWritePaths : ['wiki/**'],
       boundSkills: Array.isArray(raw.boundSkills) ? raw.boundSkills : [],
       allowedMcpTools: raw.allowedMcpTools ?? '*',
+      boundPlugins: Array.isArray(raw.boundPlugins) ? raw.boundPlugins : [],
     };
   }
 

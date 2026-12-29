@@ -16,10 +16,17 @@ export interface WorkflowCanvasNodeData extends Record<string, unknown> {
   subtitle: string;
   stepStatus?: string;
   reused?: boolean;
+  durationMs?: number;
+  costMicros?: number;
+  pinned?: boolean;
+  highlighted?: boolean;
+  overlayBadges?: string[];
+  childRunId?: string;
 }
 
 export const NODE_TYPE_LABELS: Record<WorkflowNodeType, string> = {
   teammate_agent: 'AI 伙伴',
+  sub_workflow: '子流程',
   orca_team: 'Orca 小队',
   deterministic: '确定性卡关',
   control: '流程控制',
@@ -28,11 +35,38 @@ export const NODE_TYPE_LABELS: Record<WorkflowNodeType, string> = {
   dify_app: 'Dify 扩展',
 };
 
+function summarizeOverlayBadges(node: WorkflowNode): string[] {
+  const badges: string[] = [];
+  const overlay = node.config?.capabilityOverlay as
+    | { extraSkills?: unknown[]; extraMcpTools?: unknown[]; extraPlugins?: unknown[] }
+    | undefined;
+  if (overlay && typeof overlay === 'object') {
+    const sk = Array.isArray(overlay.extraSkills) ? overlay.extraSkills.length : 0;
+    const mcp = Array.isArray(overlay.extraMcpTools) ? overlay.extraMcpTools.length : 0;
+    const plg = Array.isArray(overlay.extraPlugins) ? overlay.extraPlugins.length : 0;
+    if (sk > 0) badges.push(`+${sk} Skill`);
+    if (mcp > 0) badges.push(`+${mcp} MCP`);
+    if (plg > 0) badges.push(`+${plg} Plugin`);
+  }
+  const ctxCfg = node.config?.contextConfig as { readWikiPaths?: unknown[]; writeWikiPath?: string } | undefined;
+  if (ctxCfg && typeof ctxCfg === 'object') {
+    const r = Array.isArray(ctxCfg.readWikiPaths) ? ctxCfg.readWikiPaths.length : 0;
+    if (r > 0) badges.push(`Wiki ×${r}`);
+    if (ctxCfg.writeWikiPath) badges.push('写回 Wiki');
+  }
+  return badges;
+}
+
 function summarizeNodeSubtitle(node: WorkflowNode): string {
   const cfg = node.config ?? {};
   if (node.type === 'teammate_agent') {
     const base = typeof cfg.teammateSlug === 'string' && cfg.teammateSlug ? `@${cfg.teammateSlug}` : 'Pi Agent';
     return cfg.contextMode === 'resume_on_rework' ? `${base} · 返工续接` : base;
+  }
+  if (node.type === 'sub_workflow') {
+    const slug = typeof cfg.workflowSlug === 'string' && cfg.workflowSlug ? cfg.workflowSlug : '未绑定子流';
+    const pin = typeof cfg.versionPin === 'number' ? ` v${cfg.versionPin}` : '';
+    return `↳ ${slug}${pin}`;
   }
   if (node.type === 'orca_team') {
     return typeof cfg.teamBlueprintSlug === 'string' && cfg.teamBlueprintSlug ? `班底: ${cfg.teamBlueprintSlug}` : '并行小队';
@@ -54,44 +88,155 @@ function summarizeNodeSubtitle(node: WorkflowNode): string {
   return NODE_TYPE_LABELS[node.type];
 }
 
+export interface DslToReactFlowOptions {
+  latestStepByNode?: Map<string, WorkflowStepRunRecord>;
+  pinnedNodeIds?: ReadonlySet<string>;
+  highlightedNodeIds?: ReadonlySet<string>;
+}
+
+function formatEdgeConditionLabel(condition: string): string {
+  const c = condition.trim();
+  if (c === "status == 'succeeded'" || c === "status === 'succeeded'" || c === 'status == "succeeded"' || c === 'status === "succeeded"') {
+    return '通过';
+  }
+  if (c === "status == 'failed'" || c === "status === 'failed'" || c === 'status == "failed"' || c === 'status === "failed"') {
+    return '失败';
+  }
+  if (c === 'output.exitCode == 0' || c === 'output.exitCode === 0') return '退出码 0';
+  if (c === 'loop:rework') return '打回返工';
+  if (c.startsWith('loop:')) return `返工 · ${c.slice(5)}`;
+  return c.length > 16 ? `${c.slice(0, 15)}…` : c;
+}
+
 /** Projects Workflow DSL v1 into React Flow nodes & edges without mutating logic fields (UX-04). */
 export function dslToReactFlow(
   dsl: WorkflowDslV1,
-  latestStepByNode?: Map<string, WorkflowStepRunRecord>,
+  latestStepOrOpts?: Map<string, WorkflowStepRunRecord> | DslToReactFlowOptions,
 ): { nodes: Array<RfNode<WorkflowCanvasNodeData>>; edges: RfEdge[] } {
+  const opts: DslToReactFlowOptions =
+    latestStepOrOpts instanceof Map ? { latestStepByNode: latestStepOrOpts } : (latestStepOrOpts ?? {});
   const nodes: Array<RfNode<WorkflowCanvasNodeData>> = dsl.nodes.map((n, idx) => {
-    const step = latestStepByNode?.get(n.id);
+    const step = opts.latestStepByNode?.get(n.id);
+    const durationMs =
+      step?.startedAtMs && step?.finishedAtMs ? Math.max(0, step.finishedAtMs - step.startedAtMs) : undefined;
+    const overlayBadges = summarizeOverlayBadges(n);
     return {
       id: n.id,
       type: 'workflowNode',
       position: {
-        x: n.ui?.x ?? 60 + (idx % 4) * 240,
-        y: n.ui?.y ?? 90 + Math.floor(idx / 4) * 140,
+        x: n.ui?.x ?? 60 + (idx % 4) * 310,
+        y: n.ui?.y ?? 90 + Math.floor(idx / 4) * 145,
       },
       data: {
         nodeId: n.id,
         nodeType: n.type,
         label: n.label ?? n.id,
         subtitle: summarizeNodeSubtitle(n),
-        ...(step ? { stepStatus: step.status, reused: Boolean(step.reusedFromStepId) } : {}),
+        ...(overlayBadges.length > 0 ? { overlayBadges } : {}),
+        ...(opts.pinnedNodeIds?.has(n.id) ? { pinned: true } : {}),
+        ...(opts.highlightedNodeIds?.has(n.id) ? { highlighted: true } : {}),
+        ...(step
+          ? {
+              stepStatus: step.status,
+              reused: Boolean(step.reusedFromStepId),
+              costMicros: step.costMicros,
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(step.childRunId ? { childRunId: step.childRunId } : {}),
+            }
+          : {}),
       },
     };
   });
 
   const edges: RfEdge[] = dsl.edges.map((e, idx) => {
     const isLoop = Boolean(e.condition?.startsWith('loop:'));
+    const isErr = Boolean(e.condition?.includes('failed'));
     return {
       id: `e_${idx}_${e.from}_${e.to}`,
       source: e.from,
       target: e.to,
-      ...(e.condition ? { label: e.condition } : {}),
+      ...(e.condition
+        ? {
+            label: formatEdgeConditionLabel(e.condition),
+            labelStyle: { fill: 'var(--text-secondary)', fontSize: 10, fontWeight: 500 },
+            labelBgStyle: { fill: 'var(--surface)', fillOpacity: 0.94, stroke: 'var(--border-default)', strokeWidth: 1 },
+            labelBgPadding: [6, 3] as [number, number],
+            labelBgBorderRadius: 4,
+          }
+        : {}),
       animated: isLoop,
-      ...(isLoop ? { style: { strokeDasharray: '5 4' } } : {}),
+      ...(isLoop
+        ? { style: { strokeDasharray: '5 4' } }
+        : isErr
+          ? { style: { strokeDasharray: '3 3', stroke: 'var(--status-danger)' } }
+          : {}),
       data: { condition: e.condition },
     };
   });
 
   return { nodes, edges };
+}
+
+/** Layered left-to-right topological auto-layout preserving all non-UI DSL fields. */
+export function autoLayoutWorkflowDsl(dsl: WorkflowDslV1): WorkflowDslV1 {
+  const parents = new Map<string, string[]>();
+  const children = new Map<string, string[]>();
+  const indeg = new Map<string, number>();
+  for (const n of dsl.nodes) {
+    parents.set(n.id, []);
+    children.set(n.id, []);
+    indeg.set(n.id, 0);
+  }
+  for (const e of dsl.edges) {
+    if (e.condition?.startsWith('loop:')) continue;
+    if (!parents.has(e.to) || !children.has(e.from)) continue;
+    parents.get(e.to)!.push(e.from);
+    children.get(e.from)!.push(e.to);
+    indeg.set(e.to, (indeg.get(e.to) ?? 0) + 1);
+  }
+  const queue = dsl.nodes.filter((n) => (indeg.get(n.id) ?? 0) === 0).map((n) => n.id);
+  const order: string[] = [];
+  const seen = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    order.push(id);
+    for (const c of children.get(id) ?? []) {
+      const next = (indeg.get(c) ?? 1) - 1;
+      indeg.set(c, next);
+      if (next <= 0) queue.push(c);
+    }
+  }
+  for (const n of dsl.nodes) {
+    if (!seen.has(n.id)) order.push(n.id);
+  }
+  const layerById = new Map<string, number>();
+  for (const id of order) {
+    const ps = parents.get(id) ?? [];
+    const layer = ps.length === 0 ? 0 : Math.max(...ps.map((p) => (layerById.get(p) ?? 0) + 1));
+    layerById.set(id, layer);
+  }
+  const buckets = new Map<number, string[]>();
+  for (const id of order) {
+    const l = layerById.get(id) ?? 0;
+    const arr = buckets.get(l) ?? [];
+    arr.push(id);
+    buckets.set(l, arr);
+  }
+  const posById = new Map<string, { x: number; y: number }>();
+  for (const [layer, ids] of buckets.entries()) {
+    ids.forEach((id, row) => {
+      posById.set(id, { x: 56 + layer * 310, y: 76 + row * 148 });
+    });
+  }
+  return {
+    ...dsl,
+    nodes: dsl.nodes.map((n) => ({
+      ...n,
+      ui: { ...(n.ui ?? {}), ...(posById.get(n.id) ?? { x: 56, y: 76 }) },
+    })),
+  };
 }
 
 /** Applies React Flow layout coordinates & edge updates back into DSL v1 losslessly (UX-04). */
@@ -116,11 +261,12 @@ export function applyReactFlowToDsl(
     });
 
   const nextEdges: WorkflowEdge[] = rfEdges.map((e) => {
+    const rawDataCond = (e.data as { condition?: unknown } | undefined)?.condition;
     const cond =
-      typeof e.label === 'string' && e.label.trim()
-        ? e.label.trim()
-        : typeof (e.data as { condition?: unknown } | undefined)?.condition === 'string'
-          ? String((e.data as { condition?: string }).condition)
+      typeof rawDataCond === 'string' && rawDataCond.trim()
+        ? rawDataCond.trim()
+        : typeof e.label === 'string' && e.label.trim()
+          ? e.label.trim()
           : undefined;
     return {
       from: e.source,
