@@ -14,8 +14,8 @@ import {
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('@rakko/design-system', () => {
-  it('defines matching Light/Dark values for all 32 color tokens and all 40 size tokens', () => {
-    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(32);
+  it('defines matching Light/Dark values for all 45 color tokens and all 40 size tokens', () => {
+    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(45);
     expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(40);
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(LIGHT_TOKENS[token]).toBeTruthy();
@@ -27,9 +27,10 @@ describe('@rakko/design-system', () => {
     const css = buildThemeCss();
     expect(css).toContain('[data-theme="light"]');
     expect(css).toContain('[data-theme="dark"]');
-    expect(css).toContain('--surface:');
-    expect(css).toContain('--surface-panel:');
-    expect(css).toContain('--ink-solid:');
+    expect(css).toContain('--running-amber:');
+    expect(css).toContain('--halo-c1:');
+    expect(css).toContain('--brand-dot:');
+    expect(css).toContain('--tag-red:');
     expect(css).toContain('--font-size-base: 14px;');
     expect(css).toContain('--size-topbar-h: 44px;');
     expect(css).toContain('--size-rp-w: 360px;');

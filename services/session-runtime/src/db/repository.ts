@@ -13,6 +13,7 @@ import {
   type SessionCheckpointRecord,
   type SessionSearchHit,
   type SessionWorkLedger,
+  type SidebarTagColor,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
 
@@ -35,6 +36,12 @@ export interface SessionRecord {
   sandboxAgentDir?: string;
   workingDir: string;
   worktreeId?: string;
+  projectId?: string;
+  isPinned?: boolean;
+  archivedAtMs?: number;
+  isUnread?: boolean;
+  isMuted?: boolean;
+  tagColor?: SidebarTagColor;
   permissionMode: PermissionMode;
   status: SessionStatus;
   lastSeq: number;
@@ -282,6 +289,21 @@ export class SessionRuntimeRepository {
     } catch {
       // Column already exists
     }
+    const extraCols = [
+      'ALTER TABLE sr_sessions ADD COLUMN project_id TEXT',
+      'ALTER TABLE sr_sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE sr_sessions ADD COLUMN archived_at_ms INTEGER',
+      'ALTER TABLE sr_sessions ADD COLUMN is_unread INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE sr_sessions ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE sr_sessions ADD COLUMN tag_color TEXT',
+    ];
+    for (const sql of extraCols) {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Column already exists
+      }
+    }
     try {
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS sr_session_events_fts USING fts5(
@@ -331,8 +353,10 @@ export class SessionRuntimeRepository {
       .prepare(
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
-           model_group, reasoning_effort, node_id, workspace_driver, sandbox_container_id, sandbox_agent_dir, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+           model_group, reasoning_effort, node_id, workspace_driver, sandbox_container_id, sandbox_agent_dir, working_dir, worktree_id,
+           project_id, is_pinned, archived_at_ms, is_unread, is_muted, tag_color,
+           permission_mode, status, last_seq, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -351,6 +375,12 @@ export class SessionRuntimeRepository {
         rec.sandboxAgentDir ?? null,
         rec.workingDir,
         rec.worktreeId ?? null,
+        rec.projectId ?? null,
+        rec.isPinned ? 1 : 0,
+        rec.archivedAtMs ?? null,
+        rec.isUnread ? 1 : 0,
+        rec.isMuted ? 1 : 0,
+        rec.tagColor ?? null,
         rec.permissionMode,
         rec.status,
         rec.createdAtMs,
@@ -395,15 +425,35 @@ export class SessionRuntimeRepository {
         | 'workingDir'
         | 'worktreeId'
         | 'permissionMode'
+        | 'isPinned'
+        | 'isUnread'
+        | 'isMuted'
       >
-    >,
+    > & {
+      projectId?: string | null;
+      archivedAtMs?: number | null;
+      tagColor?: SidebarTagColor | null;
+    },
   ): SessionRecord | undefined {
     const cur = this.getSession(sessionId);
     if (!cur) return undefined;
+    const touchesSubstantive =
+      patch.title !== undefined ||
+      patch.status !== undefined ||
+      patch.harness !== undefined ||
+      patch.nativeSessionId !== undefined ||
+      patch.modelGroup !== undefined ||
+      patch.reasoningEffort !== undefined ||
+      patch.workspaceDriver !== undefined ||
+      patch.workingDir !== undefined ||
+      patch.worktreeId !== undefined ||
+      patch.permissionMode !== undefined;
     this.db
       .prepare(
         `UPDATE sr_sessions
-         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, workspace_driver = ?, working_dir = ?, worktree_id = ?, permission_mode = ?, updated_at_ms = ?
+         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, workspace_driver = ?, working_dir = ?, worktree_id = ?,
+             project_id = ?, is_pinned = ?, archived_at_ms = ?, is_unread = ?, is_muted = ?, tag_color = ?,
+             permission_mode = ?, updated_at_ms = ?
          WHERE id = ?`,
       )
       .run(
@@ -416,8 +466,14 @@ export class SessionRuntimeRepository {
         patch.workspaceDriver !== undefined ? patch.workspaceDriver || null : (cur.workspaceDriver ?? null),
         patch.workingDir ?? cur.workingDir,
         patch.worktreeId !== undefined ? patch.worktreeId || null : (cur.worktreeId ?? null),
+        patch.projectId !== undefined ? patch.projectId || null : (cur.projectId ?? null),
+        patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : (cur.isPinned ? 1 : 0),
+        patch.archivedAtMs !== undefined ? patch.archivedAtMs : (cur.archivedAtMs ?? null),
+        patch.isUnread !== undefined ? (patch.isUnread ? 1 : 0) : (cur.isUnread ? 1 : 0),
+        patch.isMuted !== undefined ? (patch.isMuted ? 1 : 0) : (cur.isMuted ? 1 : 0),
+        patch.tagColor !== undefined ? patch.tagColor : (cur.tagColor ?? null),
         patch.permissionMode ?? cur.permissionMode,
-        Date.now(),
+        touchesSubstantive ? Date.now() : cur.updatedAtMs,
         sessionId,
       );
     return this.getSession(sessionId);
@@ -1026,6 +1082,12 @@ export class SessionRuntimeRepository {
       ...(row.sandbox_agent_dir ? { sandboxAgentDir: String(row.sandbox_agent_dir) } : {}),
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
+      ...(row.project_id ? { projectId: String(row.project_id) } : {}),
+      ...(Number(row.is_pinned) === 1 ? { isPinned: true } : {}),
+      ...(row.archived_at_ms !== null && row.archived_at_ms !== undefined ? { archivedAtMs: Number(row.archived_at_ms) } : {}),
+      ...(Number(row.is_unread) === 1 ? { isUnread: true } : {}),
+      ...(Number(row.is_muted) === 1 ? { isMuted: true } : {}),
+      ...(row.tag_color ? { tagColor: row.tag_color as SidebarTagColor } : {}),
       permissionMode: row.permission_mode as PermissionMode,
       status: row.status as SessionStatus,
       lastSeq: Number(row.last_seq),

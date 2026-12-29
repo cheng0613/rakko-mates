@@ -6,6 +6,17 @@ export type RuntimeKind = z.infer<typeof RuntimeKindSchema>;
 export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh']);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
+export const SidebarTagColorSchema = z.enum([
+  'red',
+  'orange',
+  'yellow',
+  'green',
+  'blue',
+  'purple',
+  'terracotta',
+]);
+export type SidebarTagColor = z.infer<typeof SidebarTagColorSchema>;
+
 export const ProjectSourceKindSchema = z.enum(['local_dir', 'git_repo']);
 export type ProjectSourceKind = z.infer<typeof ProjectSourceKindSchema>;
 

@@ -39,6 +39,8 @@
 | **成功语义** | `--status-success` / `-soft` | `#18794E` / `#ECF8F2` | `#4ADE80` / `#132A1E` | `done`、测试通过、沙箱运行中 |
 | **警告语义** | `--status-warning` / `-soft` | `#A16207` / `#FEF8E8` | `#FBBF24` / `#2A2212` | 等待审批、提醒浮条、draft 通道 |
 | **危险语义** | `--status-danger` / `-soft` | `#B91C1C` / `#FEF2F2` | `#F87171` / `#2F1616` | 高危操作审批、熔断错误、一键吊销 |
+| **运行态与旋转光晕** | `--running-amber` / `--halo-c1..c4` | `#D96B27` / 蓝紫流光 | `#F59E56` / 亮蓝紫流光 | 对话框上方「运行中...」、顺时针旋转光晕停止按钮 |
+| **品牌点与 7 色标签** | `--brand-dot` / `--tag-{red,orange,yellow,green,blue,purple,terracotta}` | 暖纸 7 色标签 | 暗色高可读 7 色 | 新建页品牌字标句点、会话/项目彩色圆点标签 |
 | **浮层阴影** | `--shadow-card` / `--shadow-composer` / `--shadow-menu` | 克制极浅暖影 | 深墨柔影 | 浮卡、输入容器、Dropdown / Popover |
 
 > **禁令**：严禁用 `opacity: 0.6` 凑次级文字颜色，必须直接选用上述五档中性字色 Token。
