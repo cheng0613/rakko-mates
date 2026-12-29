@@ -25,6 +25,8 @@ export interface SessionRecord {
   reasoningEffort?: ReasoningEffort;
   nodeId: string;
   workspaceDriver?: WorkspaceDriverKind;
+  sandboxContainerId?: string;
+  sandboxAgentDir?: string;
   workingDir: string;
   worktreeId?: string;
   permissionMode: PermissionMode;
@@ -194,6 +196,16 @@ export class SessionRuntimeRepository {
     } catch {
       // Column already exists
     }
+    try {
+      this.db.exec('ALTER TABLE sr_sessions ADD COLUMN sandbox_container_id TEXT');
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec('ALTER TABLE sr_sessions ADD COLUMN sandbox_agent_dir TEXT');
+    } catch {
+      // Column already exists
+    }
   }
 
   insertSession(input: Omit<SessionRecord, 'id' | 'lastSeq' | 'createdAtMs' | 'updatedAtMs'>): SessionRecord {
@@ -209,8 +221,8 @@ export class SessionRuntimeRepository {
       .prepare(
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
-           model_group, reasoning_effort, node_id, workspace_driver, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+           model_group, reasoning_effort, node_id, workspace_driver, sandbox_container_id, sandbox_agent_dir, working_dir, worktree_id, permission_mode, status, last_seq, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -225,6 +237,8 @@ export class SessionRuntimeRepository {
         rec.reasoningEffort ?? null,
         rec.nodeId,
         rec.workspaceDriver ?? null,
+        rec.sandboxContainerId ?? null,
+        rec.sandboxAgentDir ?? null,
         rec.workingDir,
         rec.worktreeId ?? null,
         rec.permissionMode,
@@ -521,6 +535,8 @@ export class SessionRuntimeRepository {
       ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort as ReasoningEffort } : {}),
       nodeId: String(row.node_id),
       ...(row.workspace_driver ? { workspaceDriver: row.workspace_driver as WorkspaceDriverKind } : {}),
+      ...(row.sandbox_container_id ? { sandboxContainerId: String(row.sandbox_container_id) } : {}),
+      ...(row.sandbox_agent_dir ? { sandboxAgentDir: String(row.sandbox_agent_dir) } : {}),
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
       permissionMode: row.permission_mode as PermissionMode,

@@ -15,7 +15,17 @@ const EXTERNAL_WRITE_CMD_RE =
 const SHELL_TRAVERSAL_RE = /(?:^|[\s"'`])(?:\.\.[\\/]){2,}|(?:^|[\s"'`])~[\\/]\.(?:ssh|aws|kube|config)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%/i;
 const SHELL_ABS_WRITE_RE = /(?:>>?|\b(?:Set-Content|Out-File|Add-Content|tee)\b)\s+["']?(?:[A-Za-z]:[\\/]|\/(?:etc|usr|var|root|home)\/)/i;
 
-function isInsideWorkingDir(workingDir: string, targetPath: string): boolean {
+function isInsideWorkingDir(workingDir: string, targetPath: string, containerWorkspaceDir?: string): boolean {
+  if (containerWorkspaceDir) {
+    const cRoot = path.posix.resolve(containerWorkspaceDir);
+    const normTarget = targetPath.replaceAll('\\', '/');
+    const resolved = normTarget.startsWith('/') ? path.posix.resolve(normTarget) : path.posix.resolve(cRoot, normTarget);
+    const cRel = path.posix.relative(cRoot, resolved);
+    if (cRel === '' || (!cRel.startsWith('..') && !path.posix.isAbsolute(cRel))) {
+      return true;
+    }
+    return false;
+  }
   const rel = path.relative(path.resolve(workingDir), path.resolve(workingDir, targetPath));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
@@ -38,8 +48,9 @@ export function evaluateToolPermission(opts: {
   input: unknown;
   sessionAllowedTools?: ReadonlySet<string>;
   isIsolatedSandbox?: boolean;
+  containerWorkspaceDir?: string;
 }): PermissionVerdict {
-  const { permissionMode, workingDir, toolName, input, sessionAllowedTools, isIsolatedSandbox } = opts;
+  const { permissionMode, workingDir, toolName, input, sessionAllowedTools, isIsolatedSandbox, containerWorkspaceDir } = opts;
   const paths = extractCandidatePaths(input);
   const cmdText =
     input && typeof input === 'object' && typeof (input as { command?: unknown }).command === 'string'
@@ -81,11 +92,11 @@ export function evaluateToolPermission(opts: {
   // 4. workspace-write: allow inside workingDir, require approval outside or on external/destructive writes
   const sessionAllow = sessionAllowedTools?.has(toolName.toLowerCase()) ?? false;
   for (const p of paths) {
-    if (!isInsideWorkingDir(workingDir, p)) {
+    if (!isInsideWorkingDir(workingDir, p, containerWorkspaceDir)) {
       if (sessionAllow) return { decision: 'allow', audit: true };
       return {
         decision: 'require_approval',
-        reason: `Path "${p}" escapes workspace boundary "${workingDir}"`,
+        reason: `Path "${p}" escapes workspace boundary "${containerWorkspaceDir ?? workingDir}"`,
         riskLevel: 'high',
       };
     }

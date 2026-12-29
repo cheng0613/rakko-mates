@@ -70,6 +70,9 @@ import {
   type AppHostingService,
 } from '@rakko/service-app-hosting';
 import {
+  CONTAINER_AGENT_DIR,
+  CONTAINER_PI_ROOT,
+  CONTAINER_WORKSPACE_DIR,
   WorkspaceNodeRepository,
   createWorkspaceNodeService,
   registerWorkspaceNodeEndpoints,
@@ -119,7 +122,15 @@ export interface SoloDaemonHandle {
 }
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+const DOCKER_HOST_RE = /^host\.docker\.internal(?::\d+)?$/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+const CONTAINER_CALLBACK_PATHS = new Set([
+  '/proxy/v1/chat/completions',
+  '/policy/check',
+  '/api/runtime/question',
+  '/api/forge/validate',
+  '/api/forge/pack-draft',
+]);
 
 function loadOrCreateLocalToken(dataDir: string): string {
   const tokenPath = path.join(dataDir, 'local_access_token');
@@ -202,9 +213,30 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   registerModelGatewayEndpoints(registry, modelGateway);
 
+  // Initialize PiRuntimeVersionManager early so both workspace-node (Docker mounts) and session-runtime share the same managed runtime.
+  const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+  const piUserRoot = opts.dataDir
+    ? path.join(opts.dataDir, 'runtimes', 'pi')
+    : path.join(os.tmpdir(), `rakko-pi-runtime-${process.pid}`);
+  const piRuntimeManager = new PiRuntimeVersionManager({
+    bundledManifestPath: path.join(repoRoot, 'tools', 'runtimes', 'pi', 'manifest.json'),
+    bundledVersionsRoot: path.join(repoRoot, '.runtime-cache', 'pi'),
+    userRuntimeRoot: piUserRoot,
+  });
+
   const worktreesRoot = opts.dataDir ? path.join(opts.dataDir, 'worktrees') : path.join(os.tmpdir(), 'rakko-worktrees');
   const workspaceNodeRepo = new WorkspaceNodeRepository(db.db);
-  const workspaceNode = createWorkspaceNodeService({ repository: workspaceNodeRepo, worktreesRoot });
+  const workspaceNode = createWorkspaceNodeService({
+    repository: workspaceNodeRepo,
+    worktreesRoot,
+    piRuntimeRootResolver: () => {
+      try {
+        return piRuntimeManager.resolve().installRoot;
+      } catch {
+        return null;
+      }
+    },
+  });
   registerWorkspaceNodeEndpoints(registry, workspaceNode);
 
   const appArtifactsRoot = opts.dataDir
@@ -351,15 +383,6 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   };
 
   // Register managed Pi via PiRuntimeVersionManager (resolved from module root, never cwd-dependent) + multi-harness adapters.
-  const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
-  const piUserRoot = opts.dataDir
-    ? path.join(opts.dataDir, 'runtimes', 'pi')
-    : path.join(os.tmpdir(), `rakko-pi-runtime-${process.pid}`);
-  const piRuntimeManager = new PiRuntimeVersionManager({
-    bundledManifestPath: path.join(repoRoot, 'tools', 'runtimes', 'pi', 'manifest.json'),
-    bundledVersionsRoot: path.join(repoRoot, '.runtime-cache', 'pi'),
-    userRuntimeRoot: piUserRoot,
-  });
   let resolvedPi: ReturnType<PiRuntimeVersionManager['resolve']> | null = null;
   try {
     resolvedPi = piRuntimeManager.resolve();
@@ -394,6 +417,36 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         allowedGroups: ['fast', 'standard', 'expert', 'vision-cua'],
         ttlMs: 60 * 60 * 1000,
       });
+
+      if (session.workspaceDriver === 'docker_sandbox') {
+        const wt = session.worktreeId
+          ? await workspaceNode.getWorktree(ctx, { worktreeId: session.worktreeId })
+          : null;
+        const containerId = session.sandboxContainerId ?? wt?.containerId;
+        const hostAgentDir = session.sandboxAgentDir ?? wt?.containerAgentDir;
+        if (!containerId || !hostAgentDir) {
+          throw new RakkoError(
+            'NODE_OFFLINE',
+            `Session "${session.id}" requires Docker sandbox container, but no running container binding was found (fail-closed).`,
+          );
+        }
+        const manifest = piRuntimeManager.readBundledManifest();
+        const containerBaseUrl = activeBaseUrl.replace('://127.0.0.1:', '://host.docker.internal:');
+        return {
+          proxyAuth: { baseUrl: `${containerBaseUrl}/proxy/v1`, sessionToken },
+          policyEndpointUrl: `${containerBaseUrl}/policy/check`,
+          forgeEndpointUrl: `${containerBaseUrl}/api/forge`,
+          questionEndpointUrl: `${containerBaseUrl}/api/runtime/question`,
+          dockerSandbox: {
+            containerId,
+            hostAgentDir,
+            containerWorkspaceDir: CONTAINER_WORKSPACE_DIR,
+            containerAgentDir: CONTAINER_AGENT_DIR,
+            containerPiCliPath: `${CONTAINER_PI_ROOT}/node_modules/${manifest.package}/${manifest.cliEntry}`,
+          },
+        };
+      }
+
       return {
         proxyAuth: { baseUrl: `${activeBaseUrl}/proxy/v1`, sessionToken },
         policyEndpointUrl: `${activeBaseUrl}/policy/check`,
@@ -459,7 +512,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
 
   const server = http.createServer((req, res) => {
     const reqHost = req.headers.host ?? '';
-    if (!LOOPBACK_HOST_RE.test(reqHost)) {
+    const pathnameOnly = (req.url ?? '/').split('?')[0] ?? '/';
+    const isLoopbackHost = LOOPBACK_HOST_RE.test(reqHost);
+    // SEC-01 hardened container bridge: host.docker.internal is ONLY accepted on non-browser POST callbacks carrying x-rakko-session-token.
+    const isContainerCallback =
+      DOCKER_HOST_RE.test(reqHost) &&
+      !req.headers.origin &&
+      req.method === 'POST' &&
+      typeof req.headers['x-rakko-session-token'] === 'string' &&
+      req.headers['x-rakko-session-token'].length > 0 &&
+      CONTAINER_CALLBACK_PATHS.has(pathnameOnly);
+
+    if (!isLoopbackHost && !isContainerCallback) {
       res.writeHead(403, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: 'Invalid Host header' } }));
       return;
@@ -835,9 +899,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const ctx = db.createRequestContext(`trc_forge_${Date.now()}`);
           const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
           const rawDir = typeof body.sourceDir === 'string' ? body.sourceDir : '.';
-          const resolvedDir = path.isAbsolute(rawDir)
-            ? rawDir
-            : path.resolve(session?.workingDir ?? process.cwd(), rawDir);
+          let resolvedDir: string;
+          if (
+            session?.workspaceDriver === 'docker_sandbox' &&
+            (rawDir === CONTAINER_WORKSPACE_DIR || rawDir.startsWith(`${CONTAINER_WORKSPACE_DIR}/`))
+          ) {
+            const relFromContainer = rawDir.slice(CONTAINER_WORKSPACE_DIR.length).replace(/^\/+/, '');
+            resolvedDir = path.resolve(session.workingDir, relFromContainer || '.');
+          } else {
+            resolvedDir = path.isAbsolute(rawDir)
+              ? rawDir
+              : path.resolve(session?.workingDir ?? process.cwd(), rawDir);
+          }
 
           if (url.pathname === '/api/forge/validate') {
             const report = await appHosting.validateManifest(ctx, { sourceDir: resolvedDir });

@@ -845,6 +845,8 @@ export function App() {
     let targetSessionId = activeSession?.id ?? '';
     let effectiveDir = opts.workingDir || '.';
     let createdWorktreeId: string | undefined;
+    let sandboxContainerId: string | undefined;
+    let sandboxAgentDir: string | undefined;
     let effectiveDriver: WorkspaceDriverKind = opts.workspaceDriver ?? activeProject?.defaultDriver ?? 'local_worktree';
 
     if (!targetSessionId) {
@@ -857,6 +859,8 @@ export function App() {
           driver: WorkspaceDriverKind;
           worktreeId?: string;
           branch?: string;
+          containerId?: string;
+          containerAgentDir?: string;
         }>('workspace-node.prepareWorkspaceRun', {
           ...(activeProject?.id ? { projectId: activeProject.id } : {}),
           workingDir: effectiveDir,
@@ -867,6 +871,8 @@ export function App() {
         effectiveDir = prepared.workingDir;
         effectiveDriver = prepared.driver;
         createdWorktreeId = prepared.worktreeId;
+        sandboxContainerId = prepared.containerId;
+        sandboxAgentDir = prepared.containerAgentDir;
         if (prepared.worktreeId) {
           const wts = await clientRef.current.rpc<WorktreeSummary[]>('workspace-node.listWorktrees');
           setWorktrees(wts);
@@ -879,6 +885,8 @@ export function App() {
         modelGroup: opts.modelGroup,
         ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
         workspaceDriver: effectiveDriver,
+        ...(sandboxContainerId ? { sandboxContainerId } : {}),
+        ...(sandboxAgentDir ? { sandboxAgentDir } : {}),
         workingDir: effectiveDir,
         ...(createdWorktreeId ? { worktreeId: createdWorktreeId } : {}),
         permissionMode: opts.permissionMode,

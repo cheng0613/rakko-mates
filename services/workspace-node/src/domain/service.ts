@@ -29,7 +29,9 @@ import {
 } from '../git-worktree.js';
 import { PtyManager, type PtySessionInfo } from '../pty-manager.js';
 import {
+  createSelfContainedSandboxClone,
   ensureGitRepoCloned,
+  fetchSandboxBranchToRepo,
   isIsolatedSandboxDriver,
   listWorkspaceDriverCapabilities,
   normalizeGitRepoUrl,
@@ -41,6 +43,7 @@ import {
 export interface WorkspaceNodeServiceDeps {
   repository: WorkspaceNodeRepository;
   worktreesRoot: string;
+  piRuntimeRootResolver?: () => string | null;
   localNodeId?: string;
   ptyManager?: PtyManager;
 }
@@ -77,6 +80,7 @@ export interface PreparedWorkspaceRun {
   worktreeId?: string;
   branch?: string;
   containerId?: string;
+  containerAgentDir?: string;
 }
 
 export interface CreateWorktreeInput {
@@ -109,6 +113,7 @@ export interface WorkspaceNodeService {
     input: { rootDir: string; relPath: string; maxBytes?: number },
   ): Promise<{ path: string; content: string; truncated: boolean; bytes: number }>;
   createWorktree(ctx: RequestContext, input: CreateWorktreeInput): Promise<WorktreeRecord>;
+  getWorktree(ctx: RequestContext, input: { worktreeId: string }): Promise<WorktreeRecord | null>;
   listWorktrees(ctx: RequestContext): Promise<WorktreeRecord[]>;
   getWorktreeDiff(ctx: RequestContext, input: { worktreeId?: string; path?: string; maxFileBytes?: number }): Promise<WorktreeDiffResult>;
   revertFile(ctx: RequestContext, input: { worktreeId?: string; path?: string; relPath: string }): Promise<{ reverted: boolean; action: 'checkout' | 'deleted' }>;
@@ -122,9 +127,10 @@ export interface WorkspaceNodeService {
 }
 
 export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): WorkspaceNodeService {
-  const { repository, worktreesRoot } = deps;
+  const { repository, worktreesRoot, piRuntimeRootResolver } = deps;
   const ptyManager = deps.ptyManager ?? new PtyManager();
   const localNodeId = deps.localNodeId ?? createPrefixedId(ID_PREFIXES.node);
+  const ephemeralContainers = new Set<string>();
 
   const service: WorkspaceNodeService = {
     repository,
@@ -255,12 +261,23 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
       const effectiveHostDir = worktree?.path ?? absBase.replaceAll('\\', '/');
       let containerId = worktree?.containerId;
+      let containerAgentDir = worktree?.containerAgentDir;
       if (driver === 'docker_sandbox' && !containerId) {
+        const dirHash = crypto.createHash('sha256').update(effectiveHostDir).digest('hex').slice(0, 8);
+        containerAgentDir = path
+          .join(worktreesRoot, 'agent-homes', `${dirHash}-${crypto.randomBytes(3).toString('hex')}`)
+          .replaceAll('\\', '/');
+        const piRoot = piRuntimeRootResolver?.() ?? undefined;
         const started = startDockerSandboxContainer({
           hostWorktreePath: effectiveHostDir,
+          hostAgentDirPath: containerAgentDir,
+          ...(piRoot ? { hostPiRuntimeRoot: piRoot } : {}),
           label: input.workerLabel ?? 'session',
+          orgId: ctx.orgId,
+          workspaceId: ctx.workspaceId,
         });
         containerId = started.containerId;
+        ephemeralContainers.add(containerId);
       }
 
       return {
@@ -270,6 +287,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         isolated: isIsolatedSandboxDriver(driver, Boolean(worktree)),
         ...(worktree ? { worktreeId: worktree.id, branch: worktree.branch } : {}),
         ...(containerId ? { containerId } : {}),
+        ...(containerAgentDir ? { containerAgentDir } : {}),
       };
     },
 
@@ -299,30 +317,45 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       const label = (input.workerLabel ?? 'dev').replace(/[^a-zA-Z0-9_-]/g, '');
       const suffix = crypto.randomBytes(2).toString('hex');
       const branch = input.branch ?? `rakko/${teamShort}/${label}-${suffix}`;
-      const wtPath = path.join(worktreesRoot, repoHash, teamShort, `${label}-${suffix}`);
+      const wtPath = path.join(worktreesRoot, driver === 'docker_sandbox' ? 'sandboxes' : '', repoHash, teamShort, `${label}-${suffix}`);
 
-      const created = createGitWorktree({
-        repoRoot: mainRoot,
-        worktreePath: wtPath,
-        branch,
-        ...(input.baseRef ? { baseRef: input.baseRef } : {}),
-      });
+      // Docker sandboxes use a self-contained Git clone (no Windows-absolute .gitdir pointer) so git works natively inside Linux containers.
+      const created =
+        driver === 'docker_sandbox'
+          ? createSelfContainedSandboxClone({
+              repoRoot: mainRoot,
+              sandboxPath: wtPath,
+              branch,
+              ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+            })
+          : createGitWorktree({
+              repoRoot: mainRoot,
+              worktreePath: wtPath,
+              branch,
+              ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+            });
 
       let containerId: string | undefined;
+      let containerAgentDir: string | undefined;
       if (driver === 'docker_sandbox') {
+        containerAgentDir = path
+          .join(worktreesRoot, 'agent-homes', `${repoHash}-${teamShort}-${label}-${suffix}`)
+          .replaceAll('\\', '/');
+        const piRoot = piRuntimeRootResolver?.() ?? undefined;
         try {
           containerId = startDockerSandboxContainer({
             hostWorktreePath: created.worktreePath,
+            hostAgentDirPath: containerAgentDir,
+            ...(piRoot ? { hostPiRuntimeRoot: piRoot } : {}),
             label: `${teamShort}-${label}`,
+            orgId: ctx.orgId,
+            workspaceId: ctx.workspaceId,
           }).containerId;
+          ephemeralContainers.add(containerId);
         } catch (err) {
-          // Compensate cleanly: remove freshly created worktree if Docker startup fails
-          await removeGitWorktree({
-            repoRoot: mainRoot,
-            worktreePath: created.worktreePath,
-            branch: created.branch,
-            deleteBranch: true,
-          }).catch(() => {});
+          // Compensate cleanly: remove freshly cloned sandbox if Docker startup fails
+          fs.rmSync(created.worktreePath, { recursive: true, force: true });
+          fs.rmSync(containerAgentDir, { recursive: true, force: true });
           throw err;
         }
       }
@@ -334,12 +367,17 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         nodeId: localNodeId,
         driver,
         ...(containerId ? { containerId } : {}),
+        ...(containerAgentDir ? { containerAgentDir } : {}),
         repoRoot: mainRoot,
         branch: created.branch,
         baseCommitSha: created.baseCommitSha,
         path: created.worktreePath,
         status: 'active',
       });
+    },
+
+    async getWorktree(_ctx, input) {
+      return repository.getWorktree(input.worktreeId) ?? null;
     },
 
     async listWorktrees(ctx) {
@@ -370,6 +408,9 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
     async mergeWorktree(_ctx, input) {
       const rec = repository.getWorktree(input.worktreeId);
       if (!rec) throw new RakkoError('NOT_FOUND', `Worktree "${input.worktreeId}" not found`);
+      if (rec.driver === 'docker_sandbox') {
+        fetchSandboxBranchToRepo({ repoRoot: rec.repoRoot, sandboxPath: rec.path, branch: rec.branch });
+      }
       const res = mergeGitWorktree({
         repoRoot: rec.repoRoot,
         sourceBranch: rec.branch,
@@ -384,14 +425,26 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       const rec = repository.getWorktree(input.worktreeId);
       if (!rec) return { removed: true };
       // Stop any bound Docker container and close PTY handles BEFORE removing directory (WN-04).
-      stopDockerSandboxContainer(rec.containerId);
+      if (rec.containerId) {
+        stopDockerSandboxContainer(rec.containerId);
+        ephemeralContainers.delete(rec.containerId);
+      }
       await ptyManager.closeByWorktree(rec.id);
-      const res = await removeGitWorktree({
-        repoRoot: rec.repoRoot,
-        worktreePath: rec.path,
-        branch: rec.branch,
-        ...(input.deleteBranch !== undefined ? { deleteBranch: input.deleteBranch } : {}),
-      });
+      const res =
+        rec.driver === 'docker_sandbox'
+          ? (() => {
+              fs.rmSync(rec.path, { recursive: true, force: true });
+              return { removed: true };
+            })()
+          : await removeGitWorktree({
+              repoRoot: rec.repoRoot,
+              worktreePath: rec.path,
+              branch: rec.branch,
+              ...(input.deleteBranch !== undefined ? { deleteBranch: input.deleteBranch } : {}),
+            });
+      if (rec.containerAgentDir) {
+        fs.rmSync(rec.containerAgentDir, { recursive: true, force: true });
+      }
       repository.updateWorktreeStatus(rec.id, 'removed');
       return res;
     },
@@ -401,6 +454,10 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
     },
 
     async close() {
+      for (const cid of ephemeralContainers) {
+        stopDockerSandboxContainer(cid);
+      }
+      ephemeralContainers.clear();
       await ptyManager.closeAll();
       repository.close();
     },
@@ -435,6 +492,9 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   );
   registry.register('workspace-node', 'createWorktree', (ctx, i) =>
     service.createWorktree(ctx, i as CreateWorktreeInput),
+  );
+  registry.register('workspace-node', 'getWorktree', (ctx, i) =>
+    service.getWorktree(ctx, i as { worktreeId: string }),
   );
   registry.register('workspace-node', 'listWorktrees', (ctx) => service.listWorktrees(ctx));
   registry.register('workspace-node', 'getWorktreeDiff', (ctx, i) =>

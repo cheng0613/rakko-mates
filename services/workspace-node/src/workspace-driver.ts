@@ -176,43 +176,156 @@ export function ensureGitRepoCloned(opts: {
   return { cacheDir: absCache.replaceAll('\\', '/'), defaultBranch };
 }
 
-/** Launches a lightweight detached Docker sandbox container mounting the isolated worktree (Stage A1). */
+export const DEFAULT_DOCKER_SANDBOX_IMAGE = 'node:22-bookworm';
+export const CONTAINER_WORKSPACE_DIR = '/workspace';
+export const CONTAINER_AGENT_DIR = '/rakko-agent';
+export const CONTAINER_PI_ROOT = '/opt/rakko-pi';
+
+/** Creates a self-contained Git clone (no host-absolute .gitdir pointer) for cross-OS Docker sandboxes. */
+export function createSelfContainedSandboxClone(opts: {
+  repoRoot: string;
+  sandboxPath: string;
+  branch: string;
+  baseRef?: string;
+}): { branch: string; baseCommitSha: string; worktreePath: string } {
+  const mainRoot = path.resolve(opts.repoRoot);
+  const targetPath = path.resolve(opts.sandboxPath);
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+  const baseRef = opts.baseRef ?? 'HEAD';
+  const baseCommitSha = execFileSync('git', ['rev-parse', baseRef], {
+    cwd: mainRoot,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+
+  if (!fs.existsSync(path.join(targetPath, '.git'))) {
+    execFileSync(
+      'git',
+      ['clone', '--quiet', '--no-hardlinks', '-c', 'core.autocrlf=false', mainRoot, targetPath],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 120_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    execFileSync('git', ['checkout', '--quiet', '-b', opts.branch, baseCommitSha], {
+      cwd: targetPath,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    // Remove host filesystem origin so container has zero reference back to host repo path
+    try {
+      execFileSync('git', ['remote', 'remove', 'origin'], {
+        cwd: targetPath,
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Ignore if origin absent
+    }
+  }
+
+  return {
+    branch: opts.branch,
+    baseCommitSha,
+    worktreePath: targetPath.replaceAll('\\', '/'),
+  };
+}
+
+/** Pulls commits from a self-contained Docker sandbox clone back into a branch on the host main repo. */
+export function fetchSandboxBranchToRepo(opts: {
+  repoRoot: string;
+  sandboxPath: string;
+  branch: string;
+}): void {
+  execFileSync(
+    'git',
+    ['fetch', '--quiet', '--force', path.resolve(opts.sandboxPath), `refs/heads/${opts.branch}:refs/heads/${opts.branch}`],
+    {
+      cwd: path.resolve(opts.repoRoot),
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+}
+
+/** Launches a hardened detached Docker sandbox container with resource caps and tenant labels. */
 export function startDockerSandboxContainer(opts: {
   hostWorktreePath: string;
+  hostAgentDirPath?: string;
+  hostPiRuntimeRoot?: string;
   label: string;
   image?: string;
+  orgId?: string;
+  workspaceId?: string;
+  cpus?: string;
+  memory?: string;
+  pidsLimit?: number;
 }): { containerId: string; image: string } {
   const docker = probeDockerAvailability();
   if (!docker.available) {
     throw new RakkoError('NODE_OFFLINE', docker.detail);
   }
-  const image = opts.image ?? process.env.RAKKO_SANDBOX_IMAGE ?? 'node:22-bookworm-slim';
+  const image = opts.image ?? process.env.RAKKO_SANDBOX_IMAGE ?? DEFAULT_DOCKER_SANDBOX_IMAGE;
   const safeName = `rakko-sbx-${opts.label.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20)}-${crypto.randomBytes(3).toString('hex')}`;
-  const containerId = execFileSync(
-    'docker',
-    [
-      'run',
-      '-d',
-      '--rm',
-      '--name',
-      safeName,
-      '--label',
-      'rakko.managed=true',
-      '-w',
-      '/workspace',
-      '-v',
-      `${path.resolve(opts.hostWorktreePath)}:/workspace`,
-      image,
-      'sleep',
-      'infinity',
-    ],
-    {
-      encoding: 'utf8',
-      timeout: 30_000,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  ).trim();
+  const args = [
+    'run',
+    '-d',
+    '--rm',
+    '--name',
+    safeName,
+    '--cpus',
+    opts.cpus ?? process.env.RAKKO_SANDBOX_CPUS ?? '2',
+    '--memory',
+    opts.memory ?? process.env.RAKKO_SANDBOX_MEMORY ?? '2g',
+    '--pids-limit',
+    String(opts.pidsLimit ?? 256),
+    '--security-opt',
+    'no-new-privileges:true',
+    '--label',
+    'rakko.managed=true',
+    ...(opts.orgId ? ['--label', `rakko.org=${opts.orgId}`] : []),
+    ...(opts.workspaceId ? ['--label', `rakko.workspace=${opts.workspaceId}`] : []),
+    // Linux native Docker needs host-gateway; Windows/macOS Docker Desktop natively routes host.docker.internal -> host 127.0.0.1
+    ...(process.platform === 'linux' ? ['--add-host=host.docker.internal:host-gateway'] : []),
+    '-w',
+    CONTAINER_WORKSPACE_DIR,
+    '-v',
+    `${path.resolve(opts.hostWorktreePath)}:${CONTAINER_WORKSPACE_DIR}`,
+  ];
+  if (opts.hostAgentDirPath) {
+    fs.mkdirSync(path.resolve(opts.hostAgentDirPath), { recursive: true });
+    args.push('-v', `${path.resolve(opts.hostAgentDirPath)}:${CONTAINER_AGENT_DIR}`);
+  }
+  if (opts.hostPiRuntimeRoot && fs.existsSync(opts.hostPiRuntimeRoot)) {
+    args.push('-v', `${path.resolve(opts.hostPiRuntimeRoot)}:${CONTAINER_PI_ROOT}:ro`);
+  }
+  args.push(image, 'sleep', 'infinity');
+
+  const containerId = execFileSync('docker', args, {
+    encoding: 'utf8',
+    timeout: 45_000,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+
+  // Configure git safe.directory inside container so mounted workspace passes git ownership checks
+  try {
+    execFileSync(
+      'docker',
+      ['exec', containerId, 'git', 'config', '--global', '--add', 'safe.directory', CONTAINER_WORKSPACE_DIR],
+      { encoding: 'utf8', timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  } catch {
+    // Non-fatal if custom image omits git
+  }
+
   return { containerId, image };
 }
 

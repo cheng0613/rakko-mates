@@ -25,6 +25,14 @@ export interface McpEndpointSpec {
   headers?: Record<string, string>;
 }
 
+export interface DockerSandboxExecConfig {
+  containerId: string;
+  hostAgentDir: string;
+  containerWorkspaceDir: string;
+  containerAgentDir: string;
+  containerPiCliPath: string;
+}
+
 export interface StartAdapterSessionInput {
   sessionId: string;
   workingDir: string;
@@ -37,6 +45,7 @@ export interface StartAdapterSessionInput {
   policyEndpointUrl?: string;
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
+  dockerSandbox?: DockerSandboxExecConfig;
   resumeNativeSessionId?: string;
   startupSignal?: AbortSignal;
 }
