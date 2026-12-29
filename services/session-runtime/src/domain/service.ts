@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   ID_PREFIXES,
   RakkoError,
+  SidebarTagColorSchema,
   createPrefixedId,
   type PermissionMode,
   type QueuedTurnAttachment,
@@ -13,6 +14,7 @@ import {
   type SessionCheckpointRecord,
   type SessionSearchHit,
   type SessionWorkLedger,
+  type SidebarTagColor,
   type TurnImageAttachment,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -134,6 +136,7 @@ export interface CreateSessionInput {
   sandboxAgentDir?: string;
   workingDir: string;
   worktreeId?: string;
+  projectId?: string;
   permissionMode?: PermissionMode;
 }
 
@@ -146,6 +149,12 @@ export interface UpdateSessionInput {
   permissionMode?: PermissionMode;
   workingDir?: string;
   worktreeId?: string;
+  projectId?: string | null;
+  isPinned?: boolean;
+  archivedAtMs?: number | null;
+  isUnread?: boolean;
+  isMuted?: boolean;
+  tagColor?: SidebarTagColor | null;
 }
 
 export interface HarnessAvailability {
@@ -499,6 +508,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(input.sandboxAgentDir ? { sandboxAgentDir: input.sandboxAgentDir } : {}),
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
         status: 'idle',
       });
@@ -532,6 +542,20 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           traceId: ctx.traceId,
         });
       }
+      let validatedTagColor: SidebarTagColor | null | undefined;
+      if (input.tagColor !== undefined) {
+        if (input.tagColor === null) {
+          validatedTagColor = null;
+        } else {
+          const parsedTag = SidebarTagColorSchema.safeParse(input.tagColor);
+          if (!parsedTag.success) {
+            throw new RakkoError('INVALID_PARAMS', `Invalid tagColor "${String(input.tagColor)}"`, {
+              traceId: ctx.traceId,
+            });
+          }
+          validatedTagColor = parsedTag.data;
+        }
+      }
       const updated = repository.updateSession(input.sessionId, {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.modelGroup !== undefined ? { modelGroup: input.modelGroup } : {}),
@@ -540,6 +564,12 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
         ...(input.workingDir !== undefined ? { workingDir: input.workingDir } : {}),
         ...(input.worktreeId !== undefined ? { worktreeId: input.worktreeId } : {}),
+        ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        ...(input.isPinned !== undefined ? { isPinned: input.isPinned } : {}),
+        ...(input.archivedAtMs !== undefined ? { archivedAtMs: input.archivedAtMs } : {}),
+        ...(input.isUnread !== undefined ? { isUnread: input.isUnread } : {}),
+        ...(input.isMuted !== undefined ? { isMuted: input.isMuted } : {}),
+        ...(validatedTagColor !== undefined ? { tagColor: validatedTagColor } : {}),
       })!;
       if (needsHandleReset) {
         await releaseHandle(input.sessionId);

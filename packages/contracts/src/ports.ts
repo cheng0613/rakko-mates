@@ -94,6 +94,7 @@ export interface WorkspaceNodePort {
   resolveDelegatedRoute: PortMethod;
   listProjects: PortMethod;
   registerProject: PortMethod;
+  updateProject: PortMethod;
   removeProject: PortMethod;
   getDriverCapabilities: PortMethod;
   prepareWorkspaceRun: PortMethod;

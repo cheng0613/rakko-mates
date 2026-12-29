@@ -4,9 +4,11 @@ import path from 'node:path';
 import {
   ID_PREFIXES,
   RakkoError,
+  SidebarTagColorSchema,
   createPrefixedId,
   type ProjectSourceKind,
   type RequestContext,
+  type SidebarTagColor,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -62,6 +64,18 @@ export interface RegisterProjectInput {
   cloneNow?: boolean;
 }
 
+export interface UpdateProjectInput {
+  projectId: string;
+  name?: string;
+  defaultDriver?: WorkspaceDriverKind;
+  defaultBranch?: string | null;
+  isPinned?: boolean;
+  archivedAtMs?: number | null;
+  isUnread?: boolean;
+  isMuted?: boolean;
+  tagColor?: SidebarTagColor | null;
+}
+
 export interface PrepareWorkspaceRunInput {
   projectId?: string;
   workingDir?: string;
@@ -103,6 +117,7 @@ export interface WorkspaceNodeService {
   getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
   listProjects(ctx: RequestContext): Promise<ProjectRecord[]>;
   registerProject(ctx: RequestContext, input: RegisterProjectInput): Promise<ProjectRecord>;
+  updateProject(ctx: RequestContext, input: UpdateProjectInput): Promise<ProjectRecord>;
   removeProject(ctx: RequestContext, input: { projectId: string }): Promise<{ removed: boolean }>;
   prepareWorkspaceRun(ctx: RequestContext, input: PrepareWorkspaceRunInput): Promise<PreparedWorkspaceRun>;
   listDirectory(
@@ -210,6 +225,41 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         isGit: probe.isGit,
         ...(probe.defaultBranch ? { defaultBranch: probe.defaultBranch } : {}),
       });
+    },
+
+    async updateProject(ctx, input) {
+      let validatedTag: SidebarTagColor | null | undefined;
+      if (input.tagColor !== undefined) {
+        if (input.tagColor === null) {
+          validatedTag = null;
+        } else {
+          const parsed = SidebarTagColorSchema.safeParse(input.tagColor);
+          if (!parsed.success) {
+            throw new RakkoError('INVALID_PARAMS', `Invalid tagColor "${String(input.tagColor)}"`, {
+              traceId: ctx.traceId,
+            });
+          }
+          validatedTag = parsed.data;
+        }
+      }
+      const nextName = input.name !== undefined ? input.name.trim() : undefined;
+      if (input.name !== undefined && !nextName) {
+        throw new RakkoError('INVALID_PARAMS', 'Project name cannot be empty', { traceId: ctx.traceId });
+      }
+      const updated = repository.updateProject(ctx.workspaceId, input.projectId, {
+        ...(nextName !== undefined ? { name: nextName } : {}),
+        ...(input.defaultDriver !== undefined ? { defaultDriver: input.defaultDriver } : {}),
+        ...(input.defaultBranch !== undefined ? { defaultBranch: input.defaultBranch } : {}),
+        ...(input.isPinned !== undefined ? { isPinned: input.isPinned } : {}),
+        ...(input.archivedAtMs !== undefined ? { archivedAtMs: input.archivedAtMs } : {}),
+        ...(input.isUnread !== undefined ? { isUnread: input.isUnread } : {}),
+        ...(input.isMuted !== undefined ? { isMuted: input.isMuted } : {}),
+        ...(validatedTag !== undefined ? { tagColor: validatedTag } : {}),
+      });
+      if (!updated) {
+        throw new RakkoError('NOT_FOUND', `Project "${input.projectId}" not found`, { traceId: ctx.traceId });
+      }
+      return updated;
     },
 
     async removeProject(ctx, input) {
@@ -489,6 +539,9 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   registry.register('workspace-node', 'listProjects', (ctx) => service.listProjects(ctx));
   registry.register('workspace-node', 'registerProject', (ctx, i) =>
     service.registerProject(ctx, i as RegisterProjectInput),
+  );
+  registry.register('workspace-node', 'updateProject', (ctx, i) =>
+    service.updateProject(ctx, i as UpdateProjectInput),
   );
   registry.register('workspace-node', 'removeProject', (ctx, i) =>
     service.removeProject(ctx, i as { projectId: string }),

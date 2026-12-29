@@ -318,4 +318,47 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       fs.rmSync(repoRoot, { recursive: true, force: true });
     }
   });
+
+  it('persists P0 project organization metadata and settings via updateProject', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-wn-org-'));
+    const dbFile = path.join(tmpDir, 'wn.sqlite');
+    const ctx = makeCtx();
+    const svc1 = createWorkspaceNodeService({ repository: new WorkspaceNodeRepository(dbFile), worktreesRoot: path.join(tmpDir, '.wt') });
+    try {
+      const p = await svc1.registerProject(ctx, { rootPath: tmpDir, name: 'Demo Repo' });
+      const now = Date.now();
+      const updated = await svc1.updateProject(ctx, {
+        projectId: p.id,
+        name: 'Renamed Repo',
+        defaultDriver: 'docker_sandbox',
+        isPinned: true,
+        isUnread: true,
+        isMuted: true,
+        tagColor: 'green',
+        archivedAtMs: now,
+      });
+      expect(updated.name).toBe('Renamed Repo');
+      expect(updated.defaultDriver).toBe('docker_sandbox');
+      expect(updated.isPinned).toBe(true);
+      expect(updated.isMuted).toBe(true);
+      expect(updated.tagColor).toBe('green');
+      expect(updated.archivedAtMs).toBe(now);
+      await expect(svc1.updateProject(ctx, { projectId: p.id, name: '   ' })).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      await svc1.close();
+
+      const svc2 = createWorkspaceNodeService({ repository: new WorkspaceNodeRepository(dbFile), worktreesRoot: path.join(tmpDir, '.wt') });
+      try {
+        const list = await svc2.listProjects(ctx);
+        expect(list[0]?.name).toBe('Renamed Repo');
+        expect(list[0]?.tagColor).toBe('green');
+        const restored = await svc2.updateProject(ctx, { projectId: p.id, tagColor: null, archivedAtMs: null });
+        expect(restored.tagColor).toBeUndefined();
+        expect(restored.archivedAtMs).toBeUndefined();
+      } finally {
+        await svc2.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

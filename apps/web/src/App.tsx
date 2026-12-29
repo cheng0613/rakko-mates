@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   microsToUsd,
   type AttentionInboxItem,
@@ -11,6 +20,7 @@ import {
   type SessionCheckpointRecord,
   type SessionSearchHit,
   type SessionWorkLedger,
+  type SidebarTagColor,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -81,6 +91,25 @@ interface ProjectSummary {
   defaultDriver?: WorkspaceDriverKind;
   isGit: boolean;
   defaultBranch?: string;
+  isPinned?: boolean;
+  archivedAtMs?: number;
+  isUnread?: boolean;
+  isMuted?: boolean;
+  tagColor?: SidebarTagColor;
+}
+
+const SIDEBAR_TAG_SWATCHES: ReadonlyArray<{ key: SidebarTagColor; label: string; cssVar: string }> = [
+  { key: 'red', label: '红', cssVar: 'var(--tag-red)' },
+  { key: 'orange', label: '橙', cssVar: 'var(--tag-orange)' },
+  { key: 'yellow', label: '黄', cssVar: 'var(--tag-yellow)' },
+  { key: 'green', label: '绿', cssVar: 'var(--tag-green)' },
+  { key: 'blue', label: '蓝', cssVar: 'var(--tag-blue)' },
+  { key: 'purple', label: '紫', cssVar: 'var(--tag-purple)' },
+  { key: 'terracotta', label: '陶土', cssVar: 'var(--tag-terracotta)' },
+];
+
+function getTagCssVar(color?: SidebarTagColor): string | undefined {
+  return color ? `var(--tag-${color})` : undefined;
 }
 
 interface WorktreeSummary {
@@ -159,23 +188,10 @@ const INITIAL_URL_TOKEN = (() => {
   }
 })();
 
-function loadStoredSet(key: string): string[] {
-  try {
-    const raw = localStorage.getItem(key);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveStoredSet(key: string, ids: string[]): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(ids));
-  } catch {
-    // Ignore storage errors
-  }
-}
+const INITIAL_URL_SESSION_ID = (() => {
+  const params = new URLSearchParams(window.location.search);
+  return params.get('session') ?? '';
+})();
 
 function formatRelativeTime(ms?: number): string {
   if (!ms) return '';
@@ -206,10 +222,36 @@ export function App() {
   const [sbWidth, setSbWidth] = useState(256);
   const [sbMini, setSbMini] = useState(false);
   const [sbResizing, setSbResizing] = useState(false);
-  const [pinnedSessionIds, setPinnedSessionIds] = useState<string[]>(() => loadStoredSet('rakko_pinned_sessions'));
-  const [pinnedProjectIds, setPinnedProjectIds] = useState<string[]>(() => loadStoredSet('rakko_pinned_projects'));
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
-  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({ archived: true });
+
+  // Sidebar Item Context Menu, Rename/Settings Modals & Toast Feedback
+  const [ctxMenu, setCtxMenu] = useState<{
+    kind: 'session' | 'project';
+    id: string;
+    left: number;
+    top: number;
+    moveOpen?: boolean;
+  } | null>(null);
+  const [renameModal, setRenameModal] = useState<{
+    kind: 'session' | 'project';
+    id: string;
+    value: string;
+  } | null>(null);
+  const [settingsProject, setSettingsProject] = useState<{
+    id: string;
+    name: string;
+    rootPath: string;
+    repoUrl?: string;
+    sourceKind?: ProjectSourceKind;
+    defaultDriver: WorkspaceDriverKind;
+    defaultBranch: string;
+  } | null>(null);
+  const [toastMsg, setToastMsg] = useState('');
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const activeSessionIdRef = useRef('');
+  const initialDeepLinkDoneRef = useRef(false);
 
   // Mini Rail Hover Flyout (Projects & Sessions)
   const [miniFlyout, setMiniFlyout] = useState<{
@@ -294,6 +336,41 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), 2300);
+  }, []);
+
+  // Dismiss sidebar context menu on outside click
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.rk-ctx-menu') || target?.closest('.rk-sb-row-act-btn')) return;
+      setCtxMenu(null);
+    };
+    window.addEventListener('click', onDocClick);
+    return () => window.removeEventListener('click', onDocClick);
+  }, [ctxMenu]);
+
+  // Clamp context menu strictly inside viewport after real DOM layout (guarantees 归档/删除 never clip on 720p)
+  useLayoutEffect(() => {
+    if (!ctxMenu || !ctxMenuRef.current) return;
+    const rect = ctxMenuRef.current.getBoundingClientRect();
+    const maxTop = Math.max(12, window.innerHeight - rect.height - 12);
+    const maxLeft = Math.max(12, window.innerWidth - rect.width - 12);
+    const clampedTop = Math.max(12, Math.min(ctxMenu.top, maxTop));
+    const clampedLeft = Math.max(12, Math.min(ctxMenu.left, maxLeft));
+    if (clampedTop !== ctxMenu.top || clampedLeft !== ctxMenu.left) {
+      setCtxMenu((prev) => (prev ? { ...prev, top: clampedTop, left: clampedLeft } : null));
+    }
+  }, [ctxMenu]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
@@ -428,6 +505,9 @@ export function App() {
         openRightTab('terminal');
       } else if (e.key === 'Escape') {
         setCmdOpen(false);
+        setCtxMenu(null);
+        setRenameModal(null);
+        setSettingsProject(null);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -491,21 +571,128 @@ export function App() {
     target.addEventListener('pointercancel', onUp);
   };
 
-  const togglePinSession = (sid: string) => {
-    setPinnedSessionIds((prev) => {
-      const next = prev.includes(sid) ? prev.filter((x) => x !== sid) : [sid, ...prev];
-      saveStoredSet('rakko_pinned_sessions', next);
-      return next;
-    });
-  };
+  const patchSessionOrg = useCallback(
+    async (
+      sessionId: string,
+      patch: {
+        title?: string;
+        projectId?: string | null;
+        isPinned?: boolean;
+        archivedAtMs?: number | null;
+        isUnread?: boolean;
+        isMuted?: boolean;
+        tagColor?: SidebarTagColor | null;
+      },
+      toast?: string,
+    ) => {
+      if (!clientRef.current) return;
+      const updated = await clientRef.current.rpc<SessionSummary>('session-runtime.updateSession', {
+        sessionId,
+        ...patch,
+      });
+      setSessions((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      if (patch.archivedAtMs && activeSessionIdRef.current === sessionId) {
+        setActiveSessionId('');
+        unsubRef.current?.();
+        setEvents([]);
+        setStreamingText('');
+        setStreamingThinking('');
+        setActiveTools([]);
+        setIsStreaming(false);
+      }
+      if (toast) showToast(toast);
+    },
+    [showToast],
+  );
 
-  const togglePinProject = (pid: string) => {
-    setPinnedProjectIds((prev) => {
-      const next = prev.includes(pid) ? prev.filter((x) => x !== pid) : [pid, ...prev];
-      saveStoredSet('rakko_pinned_projects', next);
-      return next;
-    });
-  };
+  const patchProjectOrg = useCallback(
+    async (
+      projectId: string,
+      patch: {
+        name?: string;
+        defaultDriver?: WorkspaceDriverKind;
+        defaultBranch?: string;
+        isPinned?: boolean;
+        archivedAtMs?: number | null;
+        isUnread?: boolean;
+        isMuted?: boolean;
+        tagColor?: SidebarTagColor | null;
+      },
+      toast?: string,
+    ) => {
+      if (!clientRef.current) return;
+      const updated = await clientRef.current.rpc<ProjectSummary>('workspace-node.updateProject', {
+        projectId,
+        ...patch,
+      });
+      setProjects((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      if (toast) showToast(toast);
+    },
+    [showToast],
+  );
+
+  const openSessionInNewWindow = useCallback(
+    (sessionId: string) => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('session', sessionId);
+      if (wsToken) url.searchParams.set('token', wsToken);
+      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      showToast('已在新窗口打开该会话');
+    },
+    [showToast, wsToken],
+  );
+
+  const handleExportSessionMarkdown = useCallback(
+    async (s: SessionSummary) => {
+      if (!clientRef.current) return;
+      try {
+        const evs = await clientRef.current.rpc<StreamEventMessage[]>('session-runtime.listEvents', {
+          sessionId: s.id,
+          afterSeq: 0,
+          limit: 2000,
+        });
+        const lines: string[] = [
+          `# ${s.title}`,
+          '',
+          `- Session ID: \`${s.id}\``,
+          `- Harness: \`${s.harness}\` · Model Group: \`${s.modelGroup}\``,
+          `- Working Dir: \`${s.workingDir}\``,
+          `- Exported At: ${new Date().toISOString()}`,
+          '',
+          '---',
+          '',
+        ];
+        for (const ev of evs) {
+          const d = (ev.data ?? {}) as Record<string, unknown>;
+          if (ev.topic === 'session.event.appended') {
+            if (d.role === 'user' && typeof d.prompt === 'string') {
+              lines.push(`## 用户`, '', d.prompt, '');
+            } else if (d.role === 'assistant' && typeof d.text === 'string') {
+              lines.push(`## 助手 (${String(d.harness ?? s.harness)})`, '', d.text, '');
+            } else if (d.role === 'system' && typeof d.error === 'string') {
+              lines.push(`> 系统错误：${d.error}`, '');
+            }
+          } else if (ev.topic === 'tool.call.started') {
+            lines.push(`- Tool \`${String(d.toolName ?? 'tool')}\``);
+          }
+        }
+        const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+        const href = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const safeName = s.title.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 48) || s.id;
+        a.href = href;
+        a.download = `${safeName}.md`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(href);
+        showToast(`已导出 Markdown：${safeName}.md`);
+      } catch (err) {
+        showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast],
+  );
 
   const scheduleCloseMiniFlyout = () => {
     if (miniFlyoutTimerRef.current) clearTimeout(miniFlyoutTimerRef.current);
@@ -670,6 +857,21 @@ export function App() {
     setWorktrees(wts);
     setAuditLogs(audits);
     setDriverCapabilities(drvCaps);
+    if (!initialDeepLinkDoneRef.current && INITIAL_URL_SESSION_ID) {
+      initialDeepLinkDoneRef.current = true;
+      const target = s.find((x) => x.id === INITIAL_URL_SESSION_ID);
+      if (target) {
+        setMainView('session');
+        setActiveSessionId(target.id);
+        subscribeToSession(client, target.id);
+        if (target.isUnread) {
+          void client
+            .rpc<SessionSummary>('session-runtime.updateSession', { sessionId: target.id, isUnread: false })
+            .then((u) => setSessions((prev) => prev.map((x) => (x.id === u.id ? u : x))))
+            .catch(() => {});
+        }
+      }
+    }
     if (appCfg.sandboxOrigin) setSandboxOrigin(appCfg.sandboxOrigin);
     setHostedInstalls(appInstalls);
     if (activeProv) {
@@ -796,19 +998,24 @@ export function App() {
     setMainView('session');
     setActiveSessionId(sid);
     setMiniFlyout(null);
+    const target = sessions.find((x) => x.id === sid);
+    if (target?.isUnread) {
+      void patchSessionOrg(sid, { isUnread: false });
+    }
     if (clientRef.current && wsState === 'connected') {
       subscribeToSession(clientRef.current, sid);
     }
   };
 
-  const handleRenameSession = async (s: SessionSummary) => {
-    const next = window.prompt('重命名任务会话', s.title);
-    if (!next || !next.trim() || !clientRef.current) return;
-    const updated = await clientRef.current.rpc<SessionSummary>('session-runtime.updateSession', {
-      sessionId: s.id,
-      title: next.trim(),
-    });
-    setSessions((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+  const handleRenameSubmit = async () => {
+    if (!renameModal || !renameModal.value.trim()) return;
+    const next = renameModal.value.trim();
+    if (renameModal.kind === 'session') {
+      await patchSessionOrg(renameModal.id, { title: next }, '已重命名会话');
+    } else {
+      await patchProjectOrg(renameModal.id, { name: next }, '已重命名项目');
+    }
+    setRenameModal(null);
   };
 
   const handleDeleteSession = async (s: SessionSummary) => {
@@ -816,6 +1023,7 @@ export function App() {
     await clientRef.current.rpc('session-runtime.deleteSession', { sessionId: s.id });
     setSessions((prev) => prev.filter((x) => x.id !== s.id));
     if (activeSessionId === s.id) handleCreateTask();
+    showToast(`已删除会话「${s.title}」`);
   };
 
   const handleRegisterProject = async () => {
@@ -915,6 +1123,7 @@ export function App() {
         workspaceDriver: effectiveDriver,
         ...(sandboxContainerId ? { sandboxContainerId } : {}),
         ...(sandboxAgentDir ? { sandboxAgentDir } : {}),
+        ...(activeProject?.id ? { projectId: activeProject.id } : {}),
         workingDir: effectiveDir,
         ...(createdWorktreeId ? { worktreeId: createdWorktreeId } : {}),
         permissionMode: opts.permissionMode,
@@ -936,6 +1145,12 @@ export function App() {
         ...(opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
       });
       await refreshMetadata(clientRef.current);
+      if (activeSessionIdRef.current !== targetSessionId) {
+        const finished = sessions.find((x) => x.id === targetSessionId);
+        if (!finished?.isMuted) {
+          void patchSessionOrg(targetSessionId, { isUnread: true });
+        }
+      }
       await refreshSessionStats(clientRef.current, targetSessionId);
       if (rpOpen && rpActiveTab === 'diff') await refreshDiff(effectiveDir);
     } catch (err) {
@@ -1213,24 +1428,32 @@ export function App() {
     return out;
   }, [routes]);
 
+  const activeSessions = useMemo(() => sessions.filter((s) => !s.archivedAtMs), [sessions]);
+  const archivedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archivedAtMs)), [sessions]);
+  const activeProjects = useMemo(() => projects.filter((p) => !p.archivedAtMs), [projects]);
+  const archivedProjects = useMemo(() => projects.filter((p) => Boolean(p.archivedAtMs)), [projects]);
+
   const sessionsForProject = useCallback(
     (proj: ProjectSummary) => {
       const key = normalizePathKey(proj.rootPath);
-      return sessions.filter((s) => normalizePathKey(s.workingDir).startsWith(key));
+      return activeSessions.filter((s) => {
+        if (s.projectId) return s.projectId === proj.id;
+        return normalizePathKey(s.workingDir).startsWith(key);
+      });
     },
-    [sessions],
+    [activeSessions],
   );
 
-  const pinnedProjects = useMemo(() => projects.filter((p) => pinnedProjectIds.includes(p.id)), [projects, pinnedProjectIds]);
-  const unpinnedProjects = useMemo(() => projects.filter((p) => !pinnedProjectIds.includes(p.id)), [projects, pinnedProjectIds]);
-  const pinnedSessions = useMemo(() => sessions.filter((s) => pinnedSessionIds.includes(s.id)), [sessions, pinnedSessionIds]);
-  const unpinnedSessions = useMemo(() => sessions.filter((s) => !pinnedSessionIds.includes(s.id)), [sessions, pinnedSessionIds]);
+  const pinnedProjects = useMemo(() => activeProjects.filter((p) => Boolean(p.isPinned)), [activeProjects]);
+  const unpinnedProjects = useMemo(() => activeProjects.filter((p) => !p.isPinned), [activeProjects]);
+  const pinnedSessions = useMemo(() => activeSessions.filter((s) => Boolean(s.isPinned)), [activeSessions]);
+  const unpinnedSessions = useMemo(() => activeSessions.filter((s) => !s.isPinned), [activeSessions]);
 
   const filteredCmdSessions = useMemo(() => {
     const q = cmdQuery.trim().toLowerCase();
-    if (!q) return sessions.slice(0, 8);
-    return sessions.filter((s) => s.title.toLowerCase().includes(q) || s.workingDir.toLowerCase().includes(q));
-  }, [sessions, cmdQuery]);
+    if (!q) return activeSessions.slice(0, 8);
+    return activeSessions.filter((s) => s.title.toLowerCase().includes(q) || s.workingDir.toLowerCase().includes(q));
+  }, [activeSessions, cmdQuery]);
 
   // A3-04: Live FTS5 full-text search across historical session conversations inside Ctrl+K palette
   useEffect(() => {
@@ -1267,68 +1490,128 @@ export function App() {
 
   const topbarBranch = activeWorktree?.branch ?? (activeProject?.isGit ? activeProject.defaultBranch : undefined);
 
-  const pinSvg = (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 17v5" />
-      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+  const moreDotsSvg = (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+      <circle cx="12" cy="5.5" r="1.65" />
+      <circle cx="12" cy="12" r="1.65" />
+      <circle cx="12" cy="18.5" r="1.65" />
+    </svg>
+  );
+  const archiveBoxSvg = (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="2.5" y="4" width="19" height="4" rx="1" />
+      <path d="M4.5 8v10.5a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5V8" />
+      <line x1="10" y1="12.5" x2="14" y2="12.5" />
+    </svg>
+  );
+  const mutedBellSvg = (
+    <svg className="rk-sb-muted-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+      <path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" />
+      <path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7" />
+      <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+      <line x1="2" y1="2" x2="22" y2="22" />
+    </svg>
+  );
+  const secChevronSvg = (
+    <svg className="rk-sb-sec-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+  const rightChevronSvg = (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m9 18 6-6-6-6" />
+    </svg>
+  );
+  const leftChevronSvg = (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="m15 18-6-6 6-6" />
     </svg>
   );
 
+  const openItemCtxMenu = (e: ReactMouseEvent<HTMLButtonElement>, kind: 'session' | 'project', id: string) => {
+    e.stopPropagation();
+    if (ctxMenu && ctxMenu.kind === kind && ctxMenu.id === id) {
+      setCtxMenu(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuW = 234;
+    const estH = 560;
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - menuW - 12));
+    const top = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - estH - 12));
+    setCtxMenu({ kind, id, left, top, moveOpen: false });
+  };
+
+  const openProjectSettingsFor = (proj: ProjectSummary) => {
+    setSettingsProject({
+      id: proj.id,
+      name: proj.name,
+      rootPath: proj.rootPath,
+      ...(proj.repoUrl ? { repoUrl: proj.repoUrl } : {}),
+      ...(proj.sourceKind ? { sourceKind: proj.sourceKind } : {}),
+      defaultDriver: proj.defaultDriver ?? 'local_worktree',
+      defaultBranch: proj.defaultBranch ?? 'main',
+    });
+  };
+
   const renderSessionRow = (s: SessionSummary) => {
-    const isPinned = pinnedSessionIds.includes(s.id);
     const isActive = mainView === 'session' && activeSessionId === s.id;
+    const isMenuOpen = ctxMenu?.kind === 'session' && ctxMenu.id === s.id;
+    const tagVar = getTagCssVar(s.tagColor);
     return (
       <div
         key={s.id}
-        className={`rk-task-row${isActive ? ' active' : ''}`}
+        className={`rk-task-row${isActive ? ' active' : ''}${isMenuOpen ? ' menu-open' : ''}`}
         role="button"
         aria-label={s.title}
         tabIndex={0}
-        onClick={() => handleSelectSession(s.id)}
+        onClick={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            openSessionInNewWindow(s.id);
+            return;
+          }
+          handleSelectSession(s.id);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') handleSelectSession(s.id);
         }}
       >
         <div className="rk-task-row-top">
           <span className="rk-task-row-title">
+            {s.isUnread && <span className="rk-sb-unread-dot" title="未读" />}
             {s.status === 'running' && <span className="rk-task-dot running" />}
+            {tagVar && <span className="rk-sb-tag-dot" style={{ background: tagVar }} title="颜色标签" />}
             <span className="rk-truncate">{s.title}</span>
+            {s.isMuted && mutedBellSvg}
           </span>
-          <span className="rk-task-row-actions">
-            <button
-              type="button"
-              className={`rk-sb-pin-btn${isPinned ? ' is-pinned' : ''}`}
-              title={isPinned ? '取消置顶会话' : '置顶会话'}
-              onClick={(e) => {
-                e.stopPropagation();
-                togglePinSession(s.id);
-              }}
-            >
-              {pinSvg}
-            </button>
-            <button
-              type="button"
-              className="rk-sb-pin-btn"
-              title="重命名会话"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleRenameSession(s);
-              }}
-            >
-              ✎
-            </button>
-            <button
-              type="button"
-              className="rk-sb-pin-btn"
-              title="删除并释放会话"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleDeleteSession(s);
-              }}
-            >
-              ×
-            </button>
-            {s.updatedAtMs && <span className="rk-task-row-time tabular-nums">{formatRelativeTime(s.updatedAtMs)}</span>}
+          <span className="rk-sb-row-right">
+            <span className="rk-sb-row-meta">
+              {s.updatedAtMs && <span className="rk-task-row-time tabular-nums">{formatRelativeTime(s.updatedAtMs)}</span>}
+            </span>
+            <span className="rk-sb-row-actions">
+              <button
+                type="button"
+                className={`rk-sb-row-act-btn${isMenuOpen ? ' active' : ''}`}
+                title="更多选项"
+                aria-label="更多选项"
+                onClick={(e) => openItemCtxMenu(e, 'session', s.id)}
+              >
+                {moreDotsSvg}
+              </button>
+              <button
+                type="button"
+                className="rk-sb-row-act-btn"
+                title="归档会话"
+                aria-label="归档会话"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void patchSessionOrg(s.id, { archivedAtMs: Date.now() }, `已归档「${s.title}」`);
+                }}
+              >
+                {archiveBoxSvg}
+              </button>
+            </span>
           </span>
         </div>
         <div className="rk-task-row-sub font-mono">{s.workingDir}</div>
@@ -1337,19 +1620,21 @@ export function App() {
   };
 
   const renderProjectRow = (p: ProjectSummary) => {
-    const isPinned = pinnedProjectIds.includes(p.id);
     const isExpanded = Boolean(expandedProjectIds[p.id]);
+    const isMenuOpen = ctxMenu?.kind === 'project' && ctxMenu.id === p.id;
     const childSessions = sessionsForProject(p);
+    const tagVar = getTagCssVar(p.tagColor);
     return (
       <div key={p.id} className="rk-sb-folder-wrap">
         <div
-          className={`rk-sb-folder-row${activeProject?.id === p.id ? ' active' : ''}`}
+          className={`rk-sb-folder-row${activeProject?.id === p.id ? ' active' : ''}${isMenuOpen ? ' menu-open' : ''}`}
           role="button"
           aria-label={p.name}
           tabIndex={0}
           onClick={() => {
             setActiveProjectId(p.id);
             setExpandedProjectIds((prev) => ({ ...prev, [p.id]: !prev[p.id] }));
+            if (p.isUnread) void patchProjectOrg(p.id, { isUnread: false });
             if (rpOpen && rpActiveTab === 'files') void loadDirectory(p.rootPath, '');
           }}
           onKeyDown={(e) => {
@@ -1362,32 +1647,42 @@ export function App() {
           <svg className="rk-folder-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
           </svg>
-          <span className="rk-sb-folder-name">{p.name}</span>
-          <span className="rk-sb-nav-meta font-mono">
-            {p.sourceKind === 'git_repo' ? `☁ ${p.defaultBranch || 'git'}` : p.isGit ? p.defaultBranch || 'git' : 'dir'}
+          <span className="rk-sb-folder-name">
+            {p.isUnread && <span className="rk-sb-unread-dot" title="未读" />}
+            {tagVar && <span className="rk-sb-tag-dot" style={{ background: tagVar }} title="颜色标签" />}
+            <span className="rk-truncate">{p.name}</span>
+            {p.isMuted && mutedBellSvg}
           </span>
-          <button
-            type="button"
-            className={`rk-sb-pin-btn${isPinned ? ' is-pinned' : ''}`}
-            title={isPinned ? '取消置顶项目' : '置顶项目'}
-            onClick={(e) => {
-              e.stopPropagation();
-              togglePinProject(p.id);
-            }}
-          >
-            {pinSvg}
-          </button>
-          <button
-            type="button"
-            className="rk-sb-pin-btn"
-            title="移除项目"
-            onClick={(e) => {
-              e.stopPropagation();
-              void handleRemoveProject(p.id);
-            }}
-          >
-            ×
-          </button>
+          <span className="rk-sb-row-right">
+            <span className="rk-sb-row-meta">
+              <span className="rk-sb-nav-meta font-mono">
+                {p.sourceKind === 'git_repo' ? `☁ ${p.defaultBranch || 'git'}` : p.isGit ? p.defaultBranch || 'git' : 'dir'}
+              </span>
+            </span>
+            <span className="rk-sb-row-actions">
+              <button
+                type="button"
+                className={`rk-sb-row-act-btn${isMenuOpen ? ' active' : ''}`}
+                title="更多选项"
+                aria-label="更多选项"
+                onClick={(e) => openItemCtxMenu(e, 'project', p.id)}
+              >
+                {moreDotsSvg}
+              </button>
+              <button
+                type="button"
+                className="rk-sb-row-act-btn"
+                title="归档项目"
+                aria-label="归档项目"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void patchProjectOrg(p.id, { archivedAtMs: Date.now() }, `已归档项目「${p.name}」`);
+                }}
+              >
+                {archiveBoxSvg}
+              </button>
+            </span>
+          </span>
         </div>
         {isExpanded && (
           <div className="rk-sb-nested">
@@ -1397,13 +1692,24 @@ export function App() {
                   key={cs.id}
                   type="button"
                   className={`rk-task-row rk-task-row-compact${activeSessionId === cs.id && mainView === 'session' ? ' active' : ''}`}
-                  onClick={() => handleSelectSession(cs.id)}
+                  onClick={(e) => {
+                    if (e.ctrlKey || e.metaKey) {
+                      e.preventDefault();
+                      openSessionInNewWindow(cs.id);
+                      return;
+                    }
+                    handleSelectSession(cs.id);
+                  }}
                 >
                   <div className="rk-task-row-top">
                     <span className="rk-task-row-title">
+                      {cs.isUnread && <span className="rk-sb-unread-dot" />}
                       {cs.status === 'running' && <span className="rk-task-dot running" />}
                       <span className="rk-truncate">{cs.title}</span>
                     </span>
+                    {cs.updatedAtMs && (
+                      <span className="rk-task-row-time tabular-nums">{formatRelativeTime(cs.updatedAtMs)}</span>
+                    )}
                   </div>
                 </button>
               ))
@@ -1614,17 +1920,18 @@ export function App() {
               <div className="rk-sb-sec-head">
                 <button
                   type="button"
-                  className="rk-sb-sec-btn"
+                  className={`rk-sb-sec-btn${collapsedSections.pinned ? ' collapsed' : ''}`}
                   onClick={() => setCollapsedSections((p) => ({ ...p, pinned: !p.pinned }))}
                 >
-                  置顶 {collapsedSections.pinned ? '›' : '⌄'}
+                  <span>置顶</span>
+                  {secChevronSvg}
                 </button>
                 <span className="tabular-nums">{pinnedProjects.length + pinnedSessions.length}</span>
               </div>
               {!collapsedSections.pinned && (
                 <div className="rk-sb-list">
                   {pinnedProjects.length + pinnedSessions.length === 0 ? (
-                    <div className="rk-sb-empty-hint">悬停任意会话或项目点击图钉即可置顶</div>
+                    <div className="rk-sb-empty-hint">悬停任意会话或项目，点击 ⋮ 即可置顶</div>
                   ) : (
                     <>
                       {pinnedProjects.map(renderProjectRow)}
@@ -1640,17 +1947,20 @@ export function App() {
               <div className="rk-sb-sec-head">
                 <button
                   type="button"
-                  className="rk-sb-sec-btn"
+                  className={`rk-sb-sec-btn${collapsedSections.sessions ? ' collapsed' : ''}`}
                   onClick={() => setCollapsedSections((p) => ({ ...p, sessions: !p.sessions }))}
                 >
-                  会话 {collapsedSections.sessions ? '›' : '⌄'}
+                  <span>会话</span>
+                  {secChevronSvg}
                 </button>
                 <span className="tabular-nums">Solo · {unpinnedSessions.length}</span>
               </div>
               {!collapsedSections.sessions && (
                 <div className="rk-sb-list">
                   {unpinnedSessions.length === 0 ? (
-                    <div className="rk-sb-empty-hint">{sessions.length === 0 ? '暂无历史任务' : '全部会话已置顶'}</div>
+                    <div className="rk-sb-empty-hint">
+                      {activeSessions.length === 0 ? '暂无历史任务' : '全部会话已置顶'}
+                    </div>
                   ) : (
                     unpinnedSessions.map(renderSessionRow)
                   )}
@@ -1663,10 +1973,11 @@ export function App() {
               <div className="rk-sb-sec-head">
                 <button
                   type="button"
-                  className="rk-sb-sec-btn"
+                  className={`rk-sb-sec-btn${collapsedSections.projects ? ' collapsed' : ''}`}
                   onClick={() => setCollapsedSections((p) => ({ ...p, projects: !p.projects }))}
                 >
-                  项目 {collapsedSections.projects ? '›' : '⌄'}
+                  <span>项目</span>
+                  {secChevronSvg}
                 </button>
                 <button type="button" className="rk-sb-sec-action" onClick={() => setAddingProject((v) => !v)}>
                   {addingProject ? '取消' : '+ 添加'}
@@ -1747,13 +2058,78 @@ export function App() {
               {!collapsedSections.projects && (
                 <div className="rk-sb-list">
                   {unpinnedProjects.length === 0 ? (
-                    <div className="rk-sb-empty-hint">{projects.length === 0 ? '默认当前目录 (.)' : '全部项目已置顶'}</div>
+                    <div className="rk-sb-empty-hint">
+                      {activeProjects.length === 0 ? '默认当前目录 (.)' : '全部项目已置顶'}
+                    </div>
                   ) : (
                     unpinnedProjects.map(renderProjectRow)
                   )}
                 </div>
               )}
             </div>
+
+            {/* 4. 已归档 (Collapsible Archive Drawer for 1-Click Restore) */}
+            {archivedProjects.length + archivedSessions.length > 0 && (
+              <div aria-label="已归档列表">
+                <div className="rk-sb-sec-head">
+                  <button
+                    type="button"
+                    className={`rk-sb-sec-btn${collapsedSections.archived ? ' collapsed' : ''}`}
+                    onClick={() => setCollapsedSections((p) => ({ ...p, archived: !p.archived }))}
+                  >
+                    <span>已归档</span>
+                    {secChevronSvg}
+                  </button>
+                  <span className="tabular-nums">{archivedProjects.length + archivedSessions.length}</span>
+                </div>
+                {!collapsedSections.archived && (
+                  <div className="rk-sb-list">
+                    {archivedProjects.map((p) => (
+                      <div key={p.id} className="rk-sb-archived-row">
+                        <span className="rk-truncate">📁 {p.name}</span>
+                        <div className="rk-sb-archived-acts">
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => void patchProjectOrg(p.id, { archivedAtMs: null }, `已恢复项目「${p.name}」`)}
+                          >
+                            恢复
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => void handleRemoveProject(p.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {archivedSessions.map((s) => (
+                      <div key={s.id} className="rk-sb-archived-row">
+                        <span className="rk-truncate">{s.title}</span>
+                        <div className="rk-sb-archived-acts">
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => void patchSessionOrg(s.id, { archivedAtMs: null }, `已恢复会话「${s.title}」`)}
+                          >
+                            恢复
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => void handleDeleteSession(s)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Sticky Bottom Zone: Reminder Pill directly above User Capsule (Cindy Image 1 + Image 3/4) */}
@@ -1766,7 +2142,9 @@ export function App() {
                   <line x1="12" y1="17" x2="12.01" y2="17" />
                 </svg>
                 <span className="tabular-nums rk-truncate">{inboxItems.length} 项权限与待办待处理</span>
-                <span className="rk-chev">›</span>
+                <span className="rk-chev" style={{ display: 'inline-flex', alignItems: 'center' }}>
+                  {rightChevronSvg}
+                </span>
               </button>
             )}
 
@@ -1972,7 +2350,7 @@ export function App() {
           {miniFlyout.mode === 'projects' ? (
             miniFlyout.projectId ? (
               (() => {
-                const proj = projects.find((p) => p.id === miniFlyout.projectId);
+                const proj = activeProjects.find((p) => p.id === miniFlyout.projectId);
                 const list = proj ? sessionsForProject(proj) : [];
                 return (
                   <>
@@ -1982,7 +2360,8 @@ export function App() {
                         className="rk-mf-back-btn"
                         onClick={() => setMiniFlyout({ ...miniFlyout, projectId: null })}
                       >
-                        ‹ {proj?.name ?? '项目'}
+                        {leftChevronSvg}
+                        <span>{proj?.name ?? '项目'}</span>
                       </button>
                       <span className="rk-mf-meta tabular-nums">{list.length} 个任务</span>
                     </div>
@@ -2024,13 +2403,13 @@ export function App() {
               <>
                 <div className="rk-mf-head">
                   <span className="rk-mf-title">项目</span>
-                  <span className="rk-mf-meta tabular-nums">{sessions.length} 个任务</span>
+                  <span className="rk-mf-meta tabular-nums">{activeSessions.length} 个任务</span>
                 </div>
                 <div className="rk-mf-list">
-                  {projects.length === 0 ? (
+                  {activeProjects.length === 0 ? (
                     <div className="rk-sb-empty-hint">默认当前目录 (.)</div>
                   ) : (
-                    projects.map((p) => {
+                    activeProjects.map((p) => {
                       const cnt = sessionsForProject(p).length;
                       return (
                         <button
@@ -2047,7 +2426,7 @@ export function App() {
                           </div>
                           <span className="rk-mf-row-right tabular-nums">
                             <span>{cnt}</span>
-                            <span>›</span>
+                            {rightChevronSvg}
                           </span>
                         </button>
                       );
@@ -2060,13 +2439,13 @@ export function App() {
             <>
               <div className="rk-mf-head">
                 <span className="rk-mf-title">会话</span>
-                <span className="rk-mf-meta tabular-nums">{sessions.length} 个会话</span>
+                <span className="rk-mf-meta tabular-nums">{activeSessions.length} 个会话</span>
               </div>
               <div className="rk-mf-list">
-                {sessions.length === 0 ? (
+                {activeSessions.length === 0 ? (
                   <div className="rk-sb-empty-hint">暂无历史任务</div>
                 ) : (
-                  sessions.map((s) => (
+                  activeSessions.map((s) => (
                     <button
                       key={s.id}
                       type="button"
@@ -2210,7 +2589,7 @@ export function App() {
             availableHarnesses={availableHarnesses}
             modelGroups={routes.map((r) => r.group)}
             modelCatalog={modelCatalog}
-            recentSessions={sessions.map((s) => ({ id: s.id, title: s.title }))}
+            recentSessions={activeSessions.map((s) => ({ id: s.id, title: s.title }))}
             installedApps={hostedInstalls.map((ins) => ({
               appId: ins.appId,
               slug: ins.appSlug ?? ins.appId,
@@ -2372,7 +2751,7 @@ export function App() {
                       </div>
                       <div className="rk-launcher-right">
                         <span className="rk-pill-ok">应用</span>
-                        <span>›</span>
+                        {rightChevronSvg}
                       </div>
                     </button>
                   ))}
@@ -2388,7 +2767,7 @@ export function App() {
                       <div className="rk-launcher-name">文件浏览器</div>
                       <div className="rk-launcher-desc">浏览工作目录中的源码与预览文件</div>
                     </div>
-                    <div className="rk-launcher-right">›</div>
+                    <div className="rk-launcher-right">{rightChevronSvg}</div>
                   </button>
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('diff')}>
@@ -2404,7 +2783,7 @@ export function App() {
                     </div>
                     <div className="rk-launcher-right">
                       <span className="font-mono">Ctrl+D</span>
-                      <span>›</span>
+                      {rightChevronSvg}
                     </div>
                   </button>
 
@@ -2420,7 +2799,7 @@ export function App() {
                     </div>
                     <div className="rk-launcher-right">
                       {inboxItems.length > 0 && <span className="rk-pill-warn tabular-nums">{inboxItems.length}</span>}
-                      <span>›</span>
+                      {rightChevronSvg}
                     </div>
                   </button>
 
@@ -2437,7 +2816,7 @@ export function App() {
                     </div>
                     <div className="rk-launcher-right">
                       <span className="font-mono">Ctrl+`</span>
-                      <span>›</span>
+                      {rightChevronSvg}
                     </div>
                   </button>
 
@@ -2452,7 +2831,7 @@ export function App() {
                       <div className="rk-launcher-name">记忆 · Skills · 外部 MCP</div>
                       <div className="rk-launcher-desc">跨引擎长期记忆、项目技能信任门禁与防投毒 MCP 网关</div>
                     </div>
-                    <div className="rk-launcher-right">›</div>
+                    <div className="rk-launcher-right">{rightChevronSvg}</div>
                   </button>
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('gateway')}>
@@ -2467,7 +2846,7 @@ export function App() {
                     </div>
                     <div className="rk-launcher-right">
                       <span className="tabular-nums">${totalCostUsd.toFixed(3)}</span>
-                      <span>›</span>
+                      {rightChevronSvg}
                     </div>
                   </button>
                 </div>
@@ -2806,6 +3185,470 @@ export function App() {
           </div>
         </aside>
       )}
+
+      {/* ================= SIDEBAR 6-GROUP CONTEXT MENU (Exact Cindy Image 2) ================= */}
+      {ctxMenu &&
+        (() => {
+          const isProj = ctxMenu.kind === 'project';
+          const sessionItem = !isProj ? sessions.find((s) => s.id === ctxMenu.id) : undefined;
+          const projectItem = isProj ? projects.find((p) => p.id === ctxMenu.id) : undefined;
+          const item = sessionItem ?? projectItem;
+          if (!item) return null;
+          const boundProj =
+            projectItem ??
+            (sessionItem?.projectId ? projects.find((p) => p.id === sessionItem.projectId) : undefined) ??
+            (sessionItem
+              ? projects.find((p) => normalizePathKey(sessionItem.workingDir).startsWith(normalizePathKey(p.rootPath)))
+              : undefined) ??
+            activeProject;
+          return (
+            <div
+              ref={ctxMenuRef}
+              className="rk-ctx-menu open"
+              role="menu"
+              style={{ left: `${ctxMenu.left}px`, top: `${ctxMenu.top}px` }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Group 1: Pin / Unread / Rename / Mute */}
+              <div className="rk-ctx-group">
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    const nextPinned = !item.isPinned;
+                    setCtxMenu(null);
+                    if (isProj) {
+                      void patchProjectOrg(item.id, { isPinned: nextPinned }, nextPinned ? '已置顶项目' : '已取消置顶');
+                    } else {
+                      void patchSessionOrg(item.id, { isPinned: nextPinned }, nextPinned ? '已置顶会话' : '已取消置顶');
+                    }
+                  }}
+                >
+                  <span>{item.isPinned ? '取消置顶' : '置顶'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    const nextUnread = !item.isUnread;
+                    setCtxMenu(null);
+                    if (isProj) {
+                      void patchProjectOrg(item.id, { isUnread: nextUnread }, nextUnread ? '已标记为未读' : '已标记为已读');
+                    } else {
+                      void patchSessionOrg(item.id, { isUnread: nextUnread }, nextUnread ? '已标记为未读' : '已标记为已读');
+                    }
+                  }}
+                >
+                  <span>{item.isUnread ? '标记为已读' : '标记为未读'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    setRenameModal({
+                      kind: ctxMenu.kind,
+                      id: item.id,
+                      value: isProj ? projectItem!.name : sessionItem!.title,
+                    });
+                  }}
+                >
+                  <span>重命名</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    const nextMuted = !item.isMuted;
+                    setCtxMenu(null);
+                    if (isProj) {
+                      void patchProjectOrg(item.id, { isMuted: nextMuted }, nextMuted ? '已开启免打扰' : '已恢复提醒');
+                    } else {
+                      void patchSessionOrg(item.id, { isMuted: nextMuted }, nextMuted ? '已开启消息免打扰' : '已恢复消息提醒');
+                    }
+                  }}
+                >
+                  <span>{item.isMuted ? '取消免打扰' : '消息免打扰'}</span>
+                </button>
+              </div>
+
+              <div className="rk-ctx-divider" />
+
+              {/* Group 2: 7-Color Tags + Clear */}
+              <div className="rk-ctx-group">
+                <div className="rk-ctx-tags-head">标签</div>
+                <div className="rk-ctx-tags-row">
+                  {SIDEBAR_TAG_SWATCHES.map((sw) => (
+                    <button
+                      key={sw.key}
+                      type="button"
+                      className={`rk-tag-swatch${item.tagColor === sw.key ? ' active' : ''}`}
+                      style={{ background: sw.cssVar }}
+                      title={`设为${sw.label}色标签`}
+                      aria-label={`${sw.label}色标签`}
+                      onClick={() => {
+                        const nextColor: SidebarTagColor | null = item.tagColor === sw.key ? null : sw.key;
+                        setCtxMenu(null);
+                        if (isProj) {
+                          void patchProjectOrg(item.id, { tagColor: nextColor }, nextColor ? '已更新颜色标签' : '已清除颜色标签');
+                        } else {
+                          void patchSessionOrg(item.id, { tagColor: nextColor }, nextColor ? '已更新颜色标签' : '已清除颜色标签');
+                        }
+                      }}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    className="rk-tag-more"
+                    title="清除标签"
+                    aria-label="清除标签"
+                    onClick={() => {
+                      setCtxMenu(null);
+                      if (isProj) {
+                        void patchProjectOrg(item.id, { tagColor: null }, '已清除颜色标签');
+                      } else {
+                        void patchSessionOrg(item.id, { tagColor: null }, '已清除颜色标签');
+                      }
+                    }}
+                  >
+                    ···
+                  </button>
+                </div>
+              </div>
+
+              <div className="rk-ctx-divider" />
+
+              {/* Group 3: Copy Link/Path, Share, Move to Project, Export */}
+              <div className="rk-ctx-group">
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    const copyVal = isProj
+                      ? projectItem!.repoUrl || projectItem!.rootPath
+                      : `${window.location.origin}${window.location.pathname}?session=${encodeURIComponent(item.id)}`;
+                    setCtxMenu(null);
+                    void navigator.clipboard?.writeText(copyVal).then(
+                      () => showToast(isProj ? '已复制项目路径' : '已复制任务链接'),
+                      () => showToast(copyVal),
+                    );
+                  }}
+                >
+                  <span>{isProj ? '复制项目路径' : '复制任务链接'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    const shareUrl = `${window.location.origin}${window.location.pathname}${isProj ? '' : `?session=${encodeURIComponent(item.id)}`}`;
+                    setCtxMenu(null);
+                    void navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                    showToast('已复制本机链接（Stage D 云端团队版支持成员直连共享）');
+                  }}
+                >
+                  <span>{isProj ? '共享项目' : '共享任务'}</span>
+                </button>
+
+                {!isProj ? (
+                  <div className={`rk-ctx-subwrap${ctxMenu.moveOpen ? ' open' : ''}`}>
+                    <button
+                      type="button"
+                      className="rk-ctx-item"
+                      onClick={() => setCtxMenu((prev) => (prev ? { ...prev, moveOpen: !prev.moveOpen } : null))}
+                    >
+                      <span>移动任务</span>
+                      <span className="rk-ctx-hint" style={{ display: 'inline-flex', alignItems: 'center' }}>
+                        {rightChevronSvg}
+                      </span>
+                    </button>
+                    <div className="rk-ctx-submenu">
+                      {activeProjects.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`rk-ctx-item${sessionItem?.projectId === p.id ? ' active' : ''}`}
+                          onClick={() => {
+                            setCtxMenu(null);
+                            setExpandedProjectIds((prev) => ({ ...prev, [p.id]: true }));
+                            void patchSessionOrg(item.id, { projectId: p.id }, `已移动至项目「${p.name}」`);
+                          }}
+                        >
+                          <span className="rk-truncate">{p.name}</span>
+                        </button>
+                      ))}
+                      {sessionItem?.projectId && (
+                        <button
+                          type="button"
+                          className="rk-ctx-item"
+                          onClick={() => {
+                            setCtxMenu(null);
+                            void patchSessionOrg(item.id, { projectId: null }, '已移出项目归属');
+                          }}
+                        >
+                          <span>移出项目（独立会话）</span>
+                        </button>
+                      )}
+                      {activeProjects.length === 0 && <div className="rk-sb-empty-hint">暂无目标项目</div>}
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="rk-ctx-item"
+                    onClick={() => {
+                      setCtxMenu(null);
+                      setActiveProjectId(projectItem!.id);
+                      openRightTab('files');
+                      void loadDirectory(projectItem!.rootPath, '');
+                    }}
+                  >
+                    <span>浏览项目文件</span>
+                    <span className="rk-ctx-hint" style={{ display: 'inline-flex', alignItems: 'center' }}>
+                      {rightChevronSvg}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (!isProj && sessionItem) {
+                      void handleExportSessionMarkdown(sessionItem);
+                    } else if (projectItem) {
+                      const summary = JSON.stringify(
+                        {
+                          project: projectItem,
+                          sessions: sessionsForProject(projectItem).map((s) => ({ id: s.id, title: s.title, status: s.status })),
+                        },
+                        null,
+                        2,
+                      );
+                      const blob = new Blob([summary], { type: 'application/json;charset=utf-8' });
+                      const href = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = href;
+                      a.download = `${projectItem.name.replace(/[\\/:*?"<>|]+/g, '-')}.project.json`;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      URL.revokeObjectURL(href);
+                      showToast(`已导出项目清单：${projectItem.name}`);
+                    }
+                  }}
+                >
+                  <span>{isProj ? '导出项目...' : '导出任务...'}</span>
+                </button>
+              </div>
+
+              <div className="rk-ctx-divider" />
+
+              {/* Group 4: Side Follow-up & Open in New Window */}
+              <div className="rk-ctx-group">
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (!isProj && sessionItem) handleSelectSession(sessionItem.id);
+                    else if (projectItem) setActiveProjectId(projectItem.id);
+                    openRightTab('files');
+                  }}
+                >
+                  <span>侧边追问</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (!isProj) {
+                      openSessionInNewWindow(item.id);
+                    } else {
+                      const url = new URL(window.location.href);
+                      if (wsToken) url.searchParams.set('token', wsToken);
+                      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+                      showToast('已在新窗口打开工作台');
+                    }
+                  }}
+                >
+                  <span>在新窗口打开</span>
+                  <span className="rk-ctx-hint">Ctrl+点击</span>
+                </button>
+              </div>
+
+              <div className="rk-ctx-divider" />
+
+              {/* Group 5: Project Settings */}
+              <div className="rk-ctx-group">
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (boundProj) {
+                      openProjectSettingsFor(boundProj);
+                    } else {
+                      openRightTab('gateway');
+                      showToast('当前会话未绑定注册项目，已打开工作台设置');
+                    }
+                  }}
+                >
+                  <span>项目设置</span>
+                </button>
+              </div>
+
+              <div className="rk-ctx-divider" />
+
+              {/* Group 6: Archive & Delete */}
+              <div className="rk-ctx-group">
+                <button
+                  type="button"
+                  className="rk-ctx-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (isProj) {
+                      void patchProjectOrg(item.id, { archivedAtMs: Date.now() }, `已归档项目「${projectItem!.name}」`);
+                    } else {
+                      void patchSessionOrg(item.id, { archivedAtMs: Date.now() }, `已归档「${sessionItem!.title}」`);
+                    }
+                  }}
+                >
+                  <span>归档</span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-ctx-item danger"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (isProj) {
+                      void handleRemoveProject(item.id);
+                      showToast(`已移除项目「${projectItem!.name}」`);
+                    } else if (sessionItem) {
+                      void handleDeleteSession(sessionItem);
+                    }
+                  }}
+                >
+                  <span>删除</span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* ================= RENAME MODAL ================= */}
+      {renameModal && (
+        <div className="rk-modal-backdrop" onClick={() => setRenameModal(null)}>
+          <div className="rk-modal-card" style={{ width: 400 }} onClick={(e) => e.stopPropagation()}>
+            <div className="rk-approval-head">
+              <strong className="rk-card-title">{renameModal.kind === 'session' ? '重命名任务会话' : '重命名项目'}</strong>
+            </div>
+            <input
+              autoFocus
+              className="rk-field"
+              value={renameModal.value}
+              onChange={(e) => setRenameModal({ ...renameModal, value: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRenameSubmit();
+              }}
+            />
+            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="rk-btn-outline" onClick={() => setRenameModal(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="rk-btn-solid"
+                disabled={!renameModal.value.trim()}
+                onClick={() => void handleRenameSubmit()}
+              >
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= PROJECT SETTINGS MODAL ================= */}
+      {settingsProject && (
+        <div className="rk-modal-backdrop" onClick={() => setSettingsProject(null)}>
+          <div className="rk-modal-card" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="rk-approval-head">
+              <strong className="rk-card-title">项目设置</strong>
+              <span className="rk-pill">
+                {settingsProject.sourceKind === 'git_repo' ? '云端 Git 仓库' : '本地目录'}
+              </span>
+            </div>
+            <div className="rk-ws-path-box font-mono">{settingsProject.repoUrl || settingsProject.rootPath}</div>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
+              <span>项目名称</span>
+              <input
+                className="rk-field"
+                value={settingsProject.name}
+                onChange={(e) => setSettingsProject({ ...settingsProject, name: e.target.value })}
+              />
+            </label>
+            <div className="rk-form-row">
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
+                <span>默认执行驱动</span>
+                <select
+                  className="rk-field"
+                  value={settingsProject.defaultDriver}
+                  onChange={(e) =>
+                    setSettingsProject({ ...settingsProject, defaultDriver: e.target.value as WorkspaceDriverKind })
+                  }
+                >
+                  <option value="local_worktree">本地 Worktree</option>
+                  <option
+                    value="docker_sandbox"
+                    disabled={!driverCapabilities.find((c) => c.kind === 'docker_sandbox')?.available}
+                  >
+                    Docker 沙箱
+                  </option>
+                </select>
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
+                <span>默认分支</span>
+                <input
+                  className="rk-field font-mono"
+                  value={settingsProject.defaultBranch}
+                  onChange={(e) => setSettingsProject({ ...settingsProject, defaultBranch: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="rk-btn-outline" onClick={() => setSettingsProject(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="rk-btn-solid"
+                disabled={!settingsProject.name.trim()}
+                onClick={async () => {
+                  await patchProjectOrg(
+                    settingsProject.id,
+                    {
+                      name: settingsProject.name.trim(),
+                      defaultDriver: settingsProject.defaultDriver,
+                      defaultBranch: settingsProject.defaultBranch.trim() || 'main',
+                    },
+                    '已保存项目设置',
+                  );
+                  setSettingsProject(null);
+                }}
+              >
+                保存设置
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= SUBTLE TOAST FEEDBACK ================= */}
+      <div className={`rk-toast${toastMsg ? ' show' : ''}`} role="status" aria-live="polite">
+        {toastMsg}
+      </div>
 
       {/* ================= COMMAND PALETTE (⌘K) ================= */}
       {cmdOpen && (
