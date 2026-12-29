@@ -3,6 +3,7 @@ import {
   UI_SESSION_MANIFEST,
   buildScrubberItems,
   buildSparklineSvgPaths,
+  computeAnchoredPopoverPos,
   computeFisheyeWidthPx,
   formatCompactTokens,
   formatDurationMinSec,
@@ -129,5 +130,40 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
     const spark = buildSparklineSvgPaths([30, 120, 180, 95, 190]);
     expect(spark.linePoints.split(' ')).toHaveLength(5);
     expect(spark.areaPoints.split(' ')).toHaveLength(7);
+  });
+
+  it('anchors composer popovers directly to trigger buttons and clamps inside short viewports without clipping', () => {
+    // Centered new-task screen on 900p viewport: opens cleanly below model button, right-aligned
+    const newTaskPos = computeAnchoredPopoverPos(
+      { left: 780, right: 980, top: 430, bottom: 458 },
+      { width: 416, height: 410 },
+      { width: 1440, height: 900 },
+      { align: 'right', preferSide: 'below' },
+    );
+    expect(newTaskPos.side).toBe('below');
+    expect(newTaskPos.top).toBe(466);
+    expect(newTaskPos.left).toBe(980 - 416);
+    expect(newTaskPos.top + Math.min(410, newTaskPos.maxHeight)).toBeLessThanOrEqual(900 - 12);
+
+    // Short 720p viewport on centered new-task screen: never clips off top (<12) or bottom (>708)
+    const shortPos = computeAnchoredPopoverPos(
+      { left: 780, right: 980, top: 340, bottom: 368 },
+      { width: 416, height: 410 },
+      { width: 1280, height: 720 },
+      { align: 'right', preferSide: 'below' },
+    );
+    expect(shortPos.top).toBeGreaterThanOrEqual(12);
+    expect(shortPos.top + Math.min(410, shortPos.maxHeight)).toBeLessThanOrEqual(720 - 12);
+
+    // Bottom-docked active chat screen: opens cleanly above model button
+    const chatPos = computeAnchoredPopoverPos(
+      { left: 780, right: 980, top: 820, bottom: 848 },
+      { width: 416, height: 410 },
+      { width: 1440, height: 900 },
+      { align: 'right', preferSide: 'above' },
+    );
+    expect(chatPos.side).toBe('above');
+    expect(chatPos.top).toBe(820 - 8 - 410);
+    expect(chatPos.left).toBe(980 - 416);
   });
 });

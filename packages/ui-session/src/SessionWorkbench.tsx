@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type MouseEvent } from 'react';
 import {
   microsToUsd,
   type PermissionMode,
@@ -311,6 +311,37 @@ export function buildSparklineSvgPaths(
   return { linePoints, areaPoints };
 }
 
+export function computeAnchoredPopoverPos(
+  anchor: { left: number; right: number; top: number; bottom: number },
+  pop: { width: number; height: number },
+  viewport: { width: number; height: number },
+  opts: { align: 'left' | 'right'; preferSide: 'above' | 'below'; gap?: number; margin?: number },
+): { left: number; top: number; maxHeight: number; side: 'above' | 'below' } {
+  const gap = opts.gap ?? 8;
+  const margin = opts.margin ?? 12;
+  const spaceAbove = Math.max(0, anchor.top - margin - gap);
+  const spaceBelow = Math.max(0, viewport.height - anchor.bottom - margin - gap);
+
+  let side: 'above' | 'below';
+  if (opts.preferSide === 'below') {
+    side = spaceBelow >= pop.height || spaceBelow >= spaceAbove ? 'below' : 'above';
+  } else {
+    side = spaceAbove >= pop.height || spaceAbove >= spaceBelow ? 'above' : 'below';
+  }
+
+  const availH = side === 'below' ? spaceBelow : spaceAbove;
+  const maxHeight = Math.max(180, Math.min(Math.floor(availH), Math.max(180, viewport.height - margin * 2)));
+  const effectiveH = Math.min(pop.height, maxHeight);
+  const rawTop = side === 'below' ? anchor.bottom + gap : anchor.top - gap - effectiveH;
+  const top = Math.max(margin, Math.min(rawTop, Math.max(margin, viewport.height - effectiveH - margin)));
+
+  const effectiveW = Math.min(pop.width, Math.max(180, viewport.width - margin * 2));
+  const rawLeft = opts.align === 'right' ? anchor.right - effectiveW : anchor.left;
+  const left = Math.max(margin, Math.min(rawLeft, Math.max(margin, viewport.width - effectiveW - margin)));
+
+  return { left: Math.round(left), top: Math.round(top), maxHeight, side };
+}
+
 function describeToolAction(toolName: string, input?: unknown): { verb: string; target: string } {
   const lower = toolName.toLowerCase();
   const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
@@ -592,6 +623,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
   // Cindy Composer Popovers & Search State
   const [openPop, setOpenPop] = useState<OpenPopover>(null);
+  const [popPos, setPopPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+  const popAnchorRef = useRef<HTMLElement | null>(null);
+  const activePopRef = useRef<HTMLDivElement | null>(null);
   const [plusQuery, setPlusQuery] = useState('');
   const [plusFileHits, setPlusFileHits] = useState<string[]>([]);
   const [modelSearch, setModelSearch] = useState('');
@@ -754,6 +788,70 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       document.removeEventListener('keydown', onKey);
     };
   }, []);
+
+  const getAnchoredPopConfig = (kind: 'plus' | 'perm' | 'model' | 'effort') => {
+    const estSize: Record<'plus' | 'perm' | 'model' | 'effort', { width: number; height: number; align: 'left' | 'right' }> = {
+      plus: { width: 344, height: 340, align: 'left' },
+      perm: { width: 268, height: 170, align: 'left' },
+      model: { width: 416, height: 410, align: 'right' },
+      effort: { width: 292, height: 145, align: 'right' },
+    };
+    return {
+      ...estSize[kind],
+      preferSide: (activeSession ? 'above' : 'below') as 'above' | 'below',
+    };
+  };
+
+  const toggleAnchoredPop = (kind: 'plus' | 'perm' | 'model' | 'effort', anchorEl: HTMLElement) => {
+    if (openPop === kind) {
+      setOpenPop(null);
+      setPopPos(null);
+      popAnchorRef.current = null;
+      return;
+    }
+    popAnchorRef.current = anchorEl;
+    const cfg = getAnchoredPopConfig(kind);
+    const r = anchorEl.getBoundingClientRect();
+    const pos = computeAnchoredPopoverPos(
+      { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+      { width: cfg.width, height: cfg.height },
+      { width: window.innerWidth, height: window.innerHeight },
+      { align: cfg.align, preferSide: cfg.preferSide },
+    );
+    setPopPos({ left: pos.left, top: pos.top, maxHeight: pos.maxHeight });
+    setOpenPop(kind);
+  };
+
+  // Re-measure anchored composer popover after DOM layout & on window resize so it never clips or drifts
+  useLayoutEffect(() => {
+    if (openPop !== 'plus' && openPop !== 'perm' && openPop !== 'model' && openPop !== 'effort') {
+      return;
+    }
+    const recompute = () => {
+      const anchor = popAnchorRef.current;
+      const pop = activePopRef.current;
+      if (!anchor || !pop) return;
+      const cfg = getAnchoredPopConfig(openPop);
+      const ar = anchor.getBoundingClientRect();
+      const pr = pop.getBoundingClientRect();
+      const targetH = openPop === 'model' ? Math.max(cfg.height, pr.height) : pr.height || cfg.height;
+      const targetW = pr.width || cfg.width;
+      const next = computeAnchoredPopoverPos(
+        { left: ar.left, right: ar.right, top: ar.top, bottom: ar.bottom },
+        { width: targetW, height: targetH },
+        { width: window.innerWidth, height: window.innerHeight },
+        { align: cfg.align, preferSide: cfg.preferSide },
+      );
+      setPopPos((prev) =>
+        prev && prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight
+          ? prev
+          : { left: next.left, top: next.top, maxHeight: next.maxHeight },
+      );
+    };
+    recompute();
+    window.addEventListener('resize', recompute);
+    return () => window.removeEventListener('resize', recompute);
+  }, [openPop, activeSession?.id, plusQuery, modelSearch]);
 
   const effectiveHarness = activeSession?.harness ?? harness;
   const effectiveModelGroup = activeSession?.modelGroup ?? modelGroup;
@@ -1246,7 +1344,12 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
       {/* POPOVER 1: "+" Universal Context / Search / Plugins Menu */}
       {openPop === 'plus' && (
-        <div className="rk-popover rk-plus-popover" role="menu">
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-plus-popover"
+          role="menu"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
           <div className="rk-pop-search-wrap">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
               <circle cx="11" cy="11" r="7" />
@@ -1398,7 +1501,12 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
       {/* POPOVER 2: Permission Lock Popover */}
       {openPop === 'perm' && (
-        <div className="rk-popover rk-perm-popover" role="menu">
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-perm-popover"
+          role="menu"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
           <div className="rk-pop-group-label">会话执行权限（宿主硬门禁）</div>
           {(
             [
@@ -1422,7 +1530,13 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
       {/* POPOVER 3: Two-Pane Harness/Provider + Model Picker */}
       {openPop === 'model' && (
-        <div className="rk-popover rk-model-popover" role="dialog" aria-label="选择执行引擎与模型">
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-model-popover"
+          role="dialog"
+          aria-label="选择执行引擎与模型"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
           <div className="rk-mp-body">
             <div className="rk-mp-rail">
               <button
@@ -1529,7 +1643,13 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
       {/* POPOVER 4: Reasoning Effort 4-Step Slider Card */}
       {openPop === 'effort' && (
-        <div className="rk-popover rk-effort-popover" role="dialog" aria-label="调节推理强度">
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-effort-popover"
+          role="dialog"
+          aria-label="调节推理强度"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
           <div className="rk-eff-head">
             <span className="rk-eff-label">推理强度</span>
             <span className="rk-eff-value">
@@ -1590,7 +1710,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
             className={`rk-c-icon-btn${openPop === 'plus' ? ' active' : ''}`}
             title="添加文件、截图、搜索任务或引用托管应用"
             aria-label="添加上下文或插件"
-            onClick={() => setOpenPop((p) => (p === 'plus' ? null : 'plus'))}
+            onClick={(e) => toggleAnchoredPop('plus', e.currentTarget)}
           >
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
               <path d="M12 5v14M5 12h14" />
@@ -1603,7 +1723,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               className={`rk-c-icon-btn${openPop === 'perm' ? ' active' : ''}`}
               title={`会话权限档位：${PERMISSION_LABELS[effectivePermission]}`}
               aria-label="权限档位选择"
-              onClick={() => setOpenPop((p) => (p === 'perm' ? null : 'perm'))}
+              onClick={(e) => toggleAnchoredPop('perm', e.currentTarget)}
             >
               {isLockedPerm ? (
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
@@ -1623,7 +1743,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               className={`rk-new-perm-btn${openPop === 'perm' ? ' active' : ''}`}
               title={`会话权限档位：${PERMISSION_LABELS[effectivePermission]}`}
               aria-label="权限档位选择"
-              onClick={() => setOpenPop((p) => (p === 'perm' ? null : 'perm'))}
+              onClick={(e) => toggleAnchoredPop('perm', e.currentTarget)}
             >
               {isLockedPerm ? (
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
@@ -1651,9 +1771,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               className="rk-me-model-btn"
               title="切换执行引擎与模型"
               aria-label="Harness 与模型选择"
-              onClick={() => {
+              onClick={(e) => {
                 setModelRailFilter(effectiveHarness);
-                setOpenPop((p) => (p === 'model' ? null : 'model'));
+                toggleAnchoredPop('model', e.currentTarget);
               }}
             >
               {activeSession ? (
@@ -1676,7 +1796,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               className={`rk-me-effort-btn${openPop === 'effort' ? ' active' : ''}`}
               title="调节推理强度"
               aria-label="推理强度"
-              onClick={() => setOpenPop((p) => (p === 'effort' ? null : 'effort'))}
+              onClick={(e) => toggleAnchoredPop('effort', e.currentTarget)}
             >
               {!activeSession && <span className="rk-new-effort-pi">π</span>}
               <span>{activeEffortMeta.label}</span>
