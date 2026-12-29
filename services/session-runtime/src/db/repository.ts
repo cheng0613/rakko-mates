@@ -11,6 +11,7 @@ import {
   type ReasoningEffort,
   type RuntimeKind,
   type SessionCheckpointRecord,
+  type SessionKind,
   type SessionSearchHit,
   type SessionWorkLedger,
   type SidebarTagColor,
@@ -37,6 +38,8 @@ export interface SessionRecord {
   workingDir: string;
   worktreeId?: string;
   projectId?: string;
+  sessionKind?: SessionKind;
+  teammateSlug?: string;
   isPinned?: boolean;
   archivedAtMs?: number;
   isUnread?: boolean;
@@ -296,6 +299,8 @@ export class SessionRuntimeRepository {
       'ALTER TABLE sr_sessions ADD COLUMN is_unread INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE sr_sessions ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE sr_sessions ADD COLUMN tag_color TEXT',
+      "ALTER TABLE sr_sessions ADD COLUMN session_kind TEXT DEFAULT 'chat'",
+      'ALTER TABLE sr_sessions ADD COLUMN teammate_slug TEXT',
     ];
     for (const sql of extraCols) {
       try {
@@ -354,9 +359,9 @@ export class SessionRuntimeRepository {
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
            model_group, reasoning_effort, node_id, workspace_driver, sandbox_container_id, sandbox_agent_dir, working_dir, worktree_id,
-           project_id, is_pinned, archived_at_ms, is_unread, is_muted, tag_color,
+           project_id, session_kind, teammate_slug, is_pinned, archived_at_ms, is_unread, is_muted, tag_color,
            permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -376,6 +381,8 @@ export class SessionRuntimeRepository {
         rec.workingDir,
         rec.worktreeId ?? null,
         rec.projectId ?? null,
+        rec.sessionKind ?? 'chat',
+        rec.teammateSlug ?? null,
         rec.isPinned ? 1 : 0,
         rec.archivedAtMs ?? null,
         rec.isUnread ? 1 : 0,
@@ -1083,6 +1090,8 @@ export class SessionRuntimeRepository {
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
       ...(row.project_id ? { projectId: String(row.project_id) } : {}),
+      ...(row.session_kind ? { sessionKind: row.session_kind as SessionKind } : {}),
+      ...(row.teammate_slug ? { teammateSlug: String(row.teammate_slug) } : {}),
       ...(Number(row.is_pinned) === 1 ? { isPinned: true } : {}),
       ...(row.archived_at_ms !== null && row.archived_at_ms !== undefined ? { archivedAtMs: Number(row.archived_at_ms) } : {}),
       ...(Number(row.is_unread) === 1 ? { isUnread: true } : {}),

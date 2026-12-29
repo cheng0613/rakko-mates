@@ -4,7 +4,18 @@ import { OrcaWorktreeModeSchema } from './orca.js';
 import { ReasoningEffortSchema, RuntimeKindSchema } from './runtime.js';
 import { WorkflowVisibilitySchema } from './workflow.js';
 
-/** Stage B2-02: AI Digital Teammates & Reusable TeamBlueprints (Spec 02 §5). */
+/** Stage B2-02 / B2.5-01: AI & Human Unified Teammates, Project Bindings & TeamBlueprints (Spec 02 §5). */
+export const TeammateKindSchema = z.enum(['ai', 'human']);
+export type TeammateKind = z.infer<typeof TeammateKindSchema>;
+
+export const HumanTeammateProfileSchema = z.object({
+  userId: z.string().min(1).optional(),
+  email: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  notifyChannel: z.enum(['inbox', 'im', 'email']).default('inbox'),
+});
+export type HumanTeammateProfile = z.infer<typeof HumanTeammateProfileSchema>;
+
 export const TeammateRoleCategorySchema = z.enum([
   'lead',
   'developer',
@@ -33,6 +44,7 @@ export const TeammateRecordSchema = z.object({
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/, 'Invalid teammate slug'),
   displayName: z.string().min(1),
   avatar: z.string().optional(),
+  kind: TeammateKindSchema.default('ai'),
   roleCategory: TeammateRoleCategorySchema,
   visibility: WorkflowVisibilitySchema,
   version: z.number().int().positive(),
@@ -46,12 +58,28 @@ export const TeammateRecordSchema = z.object({
   cuaEnabled: z.boolean().default(false),
   readProjectMemory: z.boolean().default(true),
   writeProjectMemory: z.boolean().default(false),
+  wikiWritePaths: z.array(z.string().min(1)).default(['wiki/**']),
   dedicatedMemoryScope: z.string().optional(),
+  humanProfile: HumanTeammateProfileSchema.optional(),
   createdBy: z.string().min(1),
   createdAtMs: z.number().int(),
   updatedAtMs: z.number().int(),
 });
 export type TeammateRecord = z.infer<typeof TeammateRecordSchema>;
+
+export const ProjectTeammateBindingSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  teammateId: z.string().min(1),
+  teammateSlug: z.string().min(1),
+  roleOverride: z.string().optional(),
+  wikiWritePathsOverride: z.array(z.string().min(1)).optional(),
+  addedBy: z.string().min(1),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type ProjectTeammateBinding = z.infer<typeof ProjectTeammateBindingSchema>;
 
 export const TeamBlueprintMemberSchema = z.object({
   teammateSlug: z.string().min(1),

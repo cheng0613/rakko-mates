@@ -31,7 +31,8 @@ export const NODE_TYPE_LABELS: Record<WorkflowNodeType, string> = {
 function summarizeNodeSubtitle(node: WorkflowNode): string {
   const cfg = node.config ?? {};
   if (node.type === 'teammate_agent') {
-    return typeof cfg.teammateSlug === 'string' && cfg.teammateSlug ? `@${cfg.teammateSlug}` : 'Pi Agent';
+    const base = typeof cfg.teammateSlug === 'string' && cfg.teammateSlug ? `@${cfg.teammateSlug}` : 'Pi Agent';
+    return cfg.contextMode === 'resume_on_rework' ? `${base} · 返工续接` : base;
   }
   if (node.type === 'orca_team') {
     return typeof cfg.teamBlueprintSlug === 'string' && cfg.teamBlueprintSlug ? `班底: ${cfg.teamBlueprintSlug}` : '并行小队';
@@ -42,6 +43,12 @@ function summarizeNodeSubtitle(node: WorkflowNode): string {
     return kind;
   }
   if (node.type === 'human_gate') {
+    const slugs = Array.isArray(cfg.approverTeammateSlugs)
+      ? cfg.approverTeammateSlugs.filter((s): s is string => typeof s === 'string' && s.length > 0)
+      : typeof cfg.approverTeammateSlug === 'string' && cfg.approverTeammateSlug
+        ? [cfg.approverTeammateSlug]
+        : [];
+    if (slugs.length > 0) return `👤 ${slugs.map((s) => `@${s}`).join(', ')}`;
     return String(cfg.mode ?? 'approve_reject');
   }
   return NODE_TYPE_LABELS[node.type];

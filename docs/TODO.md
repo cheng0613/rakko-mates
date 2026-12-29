@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.1` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
-> **v2.1 修订说明（ADR-0003）**：Stage A（A1–A4）已 100% 收官；Stage B 内部重排为 **B0（轻量项目资产中枢与 FTS5 知识库）→ B1（Cindy 对齐版 Pi Orca 协同）→ B2（LoopForge 式自有 SOP 编排 + Scheduler）→ B3（轻量 Browser CDP + 单品真拆）**。
+> **文档版本**：`v2.2` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
+> **v2.2 修订说明**：在 B2 与 B3 之间增设 **B2.5（项目三要素工作台 + Project LLM Wiki + AI/真人统一伙伴 + 画布右侧 Flow Copilot 编排助手）**，先收口项目→编排→试跑→知识库核心闭环，再推进 B3（`browser_cdp` 与 `standalone-shell` 单品真拆）。
 
 ---
 
@@ -83,6 +83,13 @@
 - [x] **B2-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
 - [x] **B2-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
 
+### B2.5 · 项目三要素空间 × Project LLM Wiki × 伙伴即节点 × 画布编排助手
+> 详见 [docs/plans/stage-b2-5-project-wiki-and-copilot.md](./plans/stage-b2-5-project-wiki-and-copilot.md)。
+- [x] **B2.5-01 · 统一项目/伙伴/SOP/Wiki 契约**：`Project` 扩展默认入口模式（`workflow / orca / chat`）与上云预留标记；`Teammate` 统一 `kind: 'ai' | 'human'` 与 `wikiWritePaths` / 项目伙伴绑定；`Workflow` 归属 `projectId` 与验真试跑标记（`lastVerifiedRunId`）；`human_gate` 支持指派真人伙伴；`KnowledgeMemoryPort` 增补 Project LLM Wiki 契约
+- [x] **B2.5-02 · Project LLM Wiki 与伙伴运行期闭环**：`services/knowledge-memory` 落地 `raw/`（`asset://`）+ `wiki/`（`index.md` + `[[双链]]` + FTS5 + 伙伴写路径校验 + 一键导出 `.rakko/wiki/`）+ `log.md` + `wiki_lint`；`runAgentNode` 全量生效 `boundSkills / allowedMcpTools / worktreeMode / dedicatedMemoryScope / resume_on_rework`；Pi 工具链挂载 `wiki_read/write/search/lint` 并自动注入 ≤3KB `wiki/index.md`
+- [x] **B2.5-03 · 画布右侧「编排助手（Flow Copilot）」后端工具链**：受管 Pi 会话按需挂载 `copilot_list_teammates / copilot_create_teammate / copilot_get_workflow_draft / copilot_apply_workflow_draft / copilot_trigger_test_run`（强制 Reuse-First 优先复用已有伙伴，缺失新建）；支持草稿试跑与验真发布
+- [x] **B2.5-04 · 项目向导、三要素空间与画布 Copilot UI**：两步新建项目向导（命名/Git/本地或云端 → 选 Orca 或 SOP 编排）；统一「项目空间（流程 · 伙伴 · 知识库 LLM Wiki · 对话/Orca）」；画布左侧伙伴池 + 顶部试跑验真栏 + 右侧 Flow Copilot 对话框；外部对话一键沉淀为伙伴；项目可移植包导出（为 Stage C/D 平滑上云铺路）
+
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 - [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）
 - [ ] **B3-02 · `apps/standalone-shell` 首次真拆单品打包验收（原 `M2-05`）**：验证任一模块（如 `services/orca-coordinator` + `packages/ui-orca` 或 `services/app-hosting` + `packages/ui-app-hosting`）脱离总壳独立打包运行（**UX-08、SVC-05、SVC-08**），并完成 Playwright E2E（4 Worker ≥ 55 FPS）
@@ -119,6 +126,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.2` | `2026-12-29` | 增设 **B2.5（项目三要素空间 + Project LLM Wiki + AI/真人统一伙伴 + 画布右侧 Flow Copilot）**，置于 B2 之后、B3 之前优先收口核心研发编排体验 |
 | `v2.1` | `2026-12-29` | 对齐 ADR-0003：Stage B 重排为 B0（项目资产中枢 + 轻量 FTS5 KB）→ B1（Cindy 对齐版 Pi Orca）→ B2（LoopForge SOP + Scheduler）→ B3（轻量 CDP + 单品真拆） |
 | `v2.0` | `2026-12-29` | 对齐 ADR-0002：将剩余任务重排为 Stage A–D（双模工作区、P0 断点与 Pi 深度控制力、轻量生态核前置、LoopForge 自有编排优先、纳入 `apps/desktop`、Dify/重型 CUA/重型 KB 移至 Stage D） |
 | `v1.1` | `2026-12-28` | 同步已完成基线（M0/M1/M3-03/M4-03），聚焦 v0.1 模块切片 |

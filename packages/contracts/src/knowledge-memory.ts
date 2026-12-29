@@ -285,3 +285,83 @@ export const ProjectContextEntrySchema = z.object({
   updatedAtMs: z.number().int(),
 });
 export type ProjectContextEntry = z.infer<typeof ProjectContextEntrySchema>;
+
+/** B2.5: Project LLM Wiki (raw/ assets + wiki/ linked Markdown + log.md) contracts. */
+export const WikiPageRecordSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  /** Canonical normalized path inside project wiki, e.g. "wiki/index.md", "wiki/features/auth.md" */
+  path: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().default(''),
+  content: z.string(),
+  /** Extracted [[wiki-link]] targets */
+  links: z.array(z.string()).default([]),
+  /** Referenced raw/ asset:// URIs */
+  sourceAssetUris: z.array(z.string()).default([]),
+  tags: z.array(z.string()).default([]),
+  version: z.number().int().positive(),
+  updatedBy: z.string().min(1),
+  updatedByTeammate: z.string().optional(),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type WikiPageRecord = z.infer<typeof WikiPageRecordSchema>;
+
+export const WikiLogActionSchema = z.enum(['create', 'update', 'delete', 'lint', 'export']);
+export type WikiLogAction = z.infer<typeof WikiLogActionSchema>;
+
+export const WikiLogEntrySchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  action: WikiLogActionSchema,
+  pagePath: z.string().min(1),
+  summary: z.string(),
+  actor: z.string().min(1),
+  teammateSlug: z.string().optional(),
+  sourceRunId: z.string().optional(),
+  createdAtMs: z.number().int(),
+});
+export type WikiLogEntry = z.infer<typeof WikiLogEntrySchema>;
+
+export const WikiSearchHitSchema = z.object({
+  pageId: z.string().min(1),
+  path: z.string().min(1),
+  title: z.string().min(1),
+  snippet: z.string(),
+  rank: z.number(),
+  updatedAtMs: z.number().int(),
+});
+export type WikiSearchHit = z.infer<typeof WikiSearchHitSchema>;
+
+export const WikiLintIssueKindSchema = z.enum(['broken_link', 'orphan_page', 'unreferenced_asset', 'missing_index']);
+export type WikiLintIssueKind = z.infer<typeof WikiLintIssueKindSchema>;
+
+export const WikiLintIssueSchema = z.object({
+  kind: WikiLintIssueKindSchema,
+  pagePath: z.string().min(1),
+  target: z.string().optional(),
+  message: z.string().min(1),
+});
+export type WikiLintIssue = z.infer<typeof WikiLintIssueSchema>;
+
+export const WikiLintReportSchema = z.object({
+  projectId: z.string().min(1),
+  checkedPages: z.number().int().nonnegative(),
+  checkedAssets: z.number().int().nonnegative(),
+  issues: z.array(WikiLintIssueSchema),
+  checkedAtMs: z.number().int(),
+});
+export type WikiLintReport = z.infer<typeof WikiLintReportSchema>;
+
+export const WikiIndexPromptBlockSchema = z.object({
+  projectId: z.string().min(1),
+  pageCount: z.number().int().nonnegative(),
+  assetCount: z.number().int().nonnegative(),
+  promptBlock: z.string(),
+  truncated: z.boolean(),
+  bytes: z.number().int().nonnegative(),
+});
+export type WikiIndexPromptBlock = z.infer<typeof WikiIndexPromptBlockSchema>;

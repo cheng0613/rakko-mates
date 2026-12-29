@@ -36,6 +36,7 @@ export default function (pi: ExtensionAPI) {
   const kmUrl = process.env.RAKKO_KM_URL;
   const orcaUrl = process.env.RAKKO_ORCA_URL;
   const orcaRole = process.env.RAKKO_ORCA_ROLE ?? "";
+  const copilotUrl = process.env.RAKKO_COPILOT_URL;
   const appendixPath = process.env.RAKKO_SYSTEM_APPENDIX_PATH;
 
   if (proxyUrl) {
@@ -487,6 +488,65 @@ export default function (pi: ExtensionAPI) {
       },
       "/context/list",
     );
+
+    // Stage B2.5: Project LLM Wiki tools (shared across all project agents & SOP nodes)
+    registerKmTool(
+      "wiki_read",
+      "Read Project Wiki Page",
+      "Read a Markdown page from the shared Project LLM Wiki (e.g. wiki/index.md, wiki/architecture.md).",
+      "wiki_read(path): read a shared project wiki page.",
+      {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+      "/wiki/read",
+    );
+
+    registerKmTool(
+      "wiki_write",
+      "Write Project Wiki Page",
+      "Create or update a Markdown page in the shared Project LLM Wiki. Use [[page]] links and asset:// URIs to connect docs and raw/ files. Path permissions are enforced by host policy.",
+      "wiki_write(path, content, title?, summary?, tags?, logSummary?): write or update a project wiki page.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          content: { type: "string" },
+          title: { type: "string" },
+          summary: { type: "string" },
+          tags: { type: "array", items: { type: "string" } },
+          logSummary: { type: "string" },
+        },
+        required: ["path", "content"],
+      },
+      "/wiki/write",
+    );
+
+    registerKmTool(
+      "wiki_search",
+      "Search Project Wiki",
+      "Search pages in the shared Project LLM Wiki by keywords (FTS5 + CJK).",
+      "wiki_search(query, limit?): search project wiki pages.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      "/wiki/search",
+    );
+
+    registerKmTool(
+      "wiki_lint",
+      "Lint Project Wiki",
+      "Check the Project LLM Wiki for missing index, broken [[links]], orphan pages, and unreferenced raw/ static assets.",
+      "wiki_lint(): audit project wiki links and raw/ asset references.",
+      { type: "object", properties: {} },
+      "/wiki/lint",
+    );
   }
 
   // Stage B1: Cindy-aligned Orca Multi-Agent Collaboration tools (Host-authenticated via sessionToken)
@@ -806,6 +866,124 @@ export default function (pi: ExtensionAPI) {
       );
     }
   }
+
+  // Stage B2.5: Flow Copilot tools (only mounted for sessionKind === 'flow_copilot')
+  if (copilotUrl && typeof (pi as any).registerTool === "function") {
+    const callCopilot = async (endpoint: string, body: Record<string, unknown>) => {
+      const resp = await fetch(copilotUrl + endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { code?: string; message?: string } };
+      if (!resp.ok || !json.ok) {
+        const prefix = json.error && json.error.code ? "[" + json.error.code + "] " : "";
+        throw new Error(prefix + ((json.error && json.error.message) || ("Copilot error HTTP " + resp.status)));
+      }
+      return json.result;
+    };
+
+    const registerCopilotTool = (
+      name: string,
+      description: string,
+      parameters: Record<string, unknown>,
+      endpoint: string,
+    ) => {
+      (pi as any).registerTool({
+        name,
+        label: name,
+        description,
+        promptSnippet: name + ": " + description,
+        parameters,
+        async execute(_id: string, params: Record<string, unknown>) {
+          const result = await callCopilot(endpoint, params ?? {});
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+        },
+      });
+    };
+
+    registerCopilotTool(
+      "copilot_list_teammates",
+      "ALWAYS call this first to search existing AI & Human teammates in the workspace before creating new ones (Reuse-First).",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          kind: { type: "string", enum: ["ai", "human"] },
+        },
+      },
+      "/teammates/list",
+    );
+
+    registerCopilotTool(
+      "copilot_create_teammate",
+      "Create a missing AI or Human teammate and bind it to the current project. Only call after copilot_list_teammates confirms no suitable teammate exists.",
+      {
+        type: "object",
+        properties: {
+          slug: { type: "string" },
+          displayName: { type: "string" },
+          kind: { type: "string", enum: ["ai", "human"] },
+          roleCategory: { type: "string", enum: ["lead", "developer", "reviewer", "tester", "cua", "analyst", "custom"] },
+          personaPrompt: { type: "string" },
+          modelRoute: { type: "string" },
+          permissionMode: { type: "string", enum: ["read-only", "workspace-write", "full-access"] },
+          worktreeMode: { type: "string", enum: ["shared_root", "isolated_worktree", "cua_sandbox"] },
+          boundSkills: { type: "array", items: { type: "string" } },
+          wikiWritePaths: { type: "array", items: { type: "string" } },
+          humanProfile: {
+            type: "object",
+            properties: {
+              email: { type: "string" },
+              title: { type: "string" },
+              notifyChannel: { type: "string", enum: ["inbox", "im", "email"] },
+            },
+          },
+        },
+        required: ["slug", "displayName"],
+      },
+      "/teammates/create",
+    );
+
+    registerCopilotTool(
+      "copilot_get_workflow_draft",
+      "Read the current project workflows and active canvas draft DSL.",
+      { type: "object", properties: { slug: { type: "string" } } },
+      "/workflow/get",
+    );
+
+    registerCopilotTool(
+      "copilot_apply_workflow_draft",
+      "Validate and push a complete WorkflowDslV1 draft directly to the user's canvas in real time. Every teammate_agent node should reference a reused or newly created teammateSlug; human approval nodes should use human_gate with approverTeammateSlugs.",
+      {
+        type: "object",
+        properties: {
+          summary: { type: "string" },
+          dsl: { type: "object" },
+          reusedTeammateSlugs: { type: "array", items: { type: "string" } },
+          createdTeammateSlugs: { type: "array", items: { type: "string" } },
+        },
+        required: ["summary", "dsl"],
+      },
+      "/workflow/apply-draft",
+    );
+
+    registerCopilotTool(
+      "copilot_trigger_test_run",
+      "Execute a test run (isTestRun=true) of the provided or latest proposed workflow draft to verify all nodes work before publishing.",
+      {
+        type: "object",
+        properties: {
+          dsl: { type: "object" },
+          inputs: { type: "object" },
+        },
+      },
+      "/workflow/test-run",
+    );
+  }
 }
 `;
 }
@@ -906,6 +1084,7 @@ export class PiAdapter implements AgentAdapter {
       if (input.kmEndpointUrl) dockerArgs.push('-e', `RAKKO_KM_URL=${input.kmEndpointUrl}`);
       if (input.orcaEndpointUrl) dockerArgs.push('-e', `RAKKO_ORCA_URL=${input.orcaEndpointUrl}`);
       if (input.orcaRole) dockerArgs.push('-e', `RAKKO_ORCA_ROLE=${input.orcaRole}`);
+      if (input.copilotEndpointUrl) dockerArgs.push('-e', `RAKKO_COPILOT_URL=${input.copilotEndpointUrl}`);
       if (cAppendixPath) dockerArgs.push('-e', `RAKKO_SYSTEM_APPENDIX_PATH=${cAppendixPath}`);
       if (input.reasoningEffort) dockerArgs.push('-e', `RAKKO_REASONING_EFFORT=${input.reasoningEffort}`);
 
@@ -962,6 +1141,9 @@ export class PiAdapter implements AgentAdapter {
       }
       if (input.orcaRole) {
         childEnv.RAKKO_ORCA_ROLE = input.orcaRole;
+      }
+      if (input.copilotEndpointUrl) {
+        childEnv.RAKKO_COPILOT_URL = input.copilotEndpointUrl;
       }
       if (hostAppendixPath) {
         childEnv.RAKKO_SYSTEM_APPENDIX_PATH = hostAppendixPath;

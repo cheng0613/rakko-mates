@@ -90,6 +90,7 @@ export const WorkflowRecordSchema = z.object({
   id: z.string().min(1),
   orgId: z.string().min(1),
   workspaceId: z.string().min(1),
+  projectId: z.string().min(1).optional(),
   slug: z.string().min(1),
   name: z.string().min(1),
   version: z.number().int().positive(),
@@ -99,11 +100,27 @@ export const WorkflowRecordSchema = z.object({
   status: WorkflowDefinitionStatusSchema,
   visibility: WorkflowVisibilitySchema,
   definition: WorkflowDslV1Schema,
+  lastVerifiedRunId: z.string().min(1).optional(),
+  lastVerifiedAtMs: z.number().int().optional(),
   createdBy: z.string().min(1),
   createdAtMs: z.number().int(),
   updatedAtMs: z.number().int(),
 });
 export type WorkflowRecord = z.infer<typeof WorkflowRecordSchema>;
+
+export const WorkflowNodeContextModeSchema = z.enum(['fresh', 'resume_on_rework']);
+export type WorkflowNodeContextMode = z.infer<typeof WorkflowNodeContextModeSchema>;
+
+export const WorkflowDraftProposalSchema = z.object({
+  proposalId: z.string().min(1),
+  projectId: z.string().optional(),
+  workflowSlug: z.string().optional(),
+  summary: z.string().min(1),
+  dsl: WorkflowDslV1Schema,
+  createdTeammateSlugs: z.array(z.string()).default([]),
+  reusedTeammateSlugs: z.array(z.string()).default([]),
+});
+export type WorkflowDraftProposal = z.infer<typeof WorkflowDraftProposalSchema>;
 
 export const WorkflowRunStatusSchema = z.enum([
   'queued',
@@ -137,6 +154,7 @@ export const WorkflowStepRunRecordSchema = z.object({
   nodeType: WorkflowNodeTypeSchema,
   attempt: z.number().int().positive(),
   status: WorkflowStepStatusSchema,
+  sessionId: z.string().min(1).optional(),
   reusedFromStepId: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
@@ -162,6 +180,7 @@ export const WorkflowRunRecordSchema = z.object({
   rootRunId: z.string().min(1),
   callStackDepth: z.number().int().nonnegative(),
   actorUserId: z.string().min(1),
+  isTestRun: z.boolean().default(false),
   status: WorkflowRunStatusSchema,
   inputs: z.record(z.unknown()).default({}),
   definitionSnapshot: WorkflowDslV1Schema,
