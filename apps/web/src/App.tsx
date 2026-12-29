@@ -208,7 +208,7 @@ export function App() {
 
   // Right Side Panel: Multi-tab (Hosted Apps + Inspector Tools) + Resizable (300..780px)
   const [rpOpen, setRpOpen] = useState(false);
-  const [rpWidth, setRpWidth] = useState(400);
+  const [rpWidth, setRpWidth] = useState(360);
   const [rpResizing, setRpResizing] = useState(false);
   const [rpActiveTab, setRpActiveTab] = useState<RightPanelTabId>('launcher');
   const [rpOpenTabs, setRpOpenTabs] = useState<OpenRightTab[]>([]);
@@ -2064,7 +2064,7 @@ export function App() {
                 title="加宽 / 还原面板宽度"
                 onClick={() => {
                   const maxW = getRightPanelMaxAllowed();
-                  setRpWidth((cur) => (cur < maxW - 60 ? Math.min(640, maxW) : 380));
+                  setRpWidth((cur) => (cur < maxW - 60 ? Math.min(640, maxW) : 360));
                 }}
               >
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">

@@ -1,12 +1,28 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { DARK_TOKENS, DESIGN_SYSTEM_TOKENS, LIGHT_TOKENS, buildThemeCss } from './index.js';
+import {
+  DARK_TOKENS,
+  DESIGN_SYSTEM_SIZE_TOKENS,
+  DESIGN_SYSTEM_TOKENS,
+  LIGHT_TOKENS,
+  SIZE_TOKENS,
+  buildThemeCss,
+} from './index.js';
+
+const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('@rakko/design-system', () => {
-  it('defines matching Light and Dark values for all 32 semantic tokens', () => {
+  it('defines matching Light/Dark values for all 32 color tokens and all 40 size tokens', () => {
     expect(DESIGN_SYSTEM_TOKENS).toHaveLength(32);
+    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(40);
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(LIGHT_TOKENS[token]).toBeTruthy();
       expect(DARK_TOKENS[token]).toBeTruthy();
+    }
+    for (const token of DESIGN_SYSTEM_SIZE_TOKENS) {
+      expect(SIZE_TOKENS[token]).toBeTruthy();
     }
     const css = buildThemeCss();
     expect(css).toContain('[data-theme="light"]');
@@ -14,6 +30,19 @@ describe('@rakko/design-system', () => {
     expect(css).toContain('--surface:');
     expect(css).toContain('--surface-panel:');
     expect(css).toContain('--ink-solid:');
-    expect(css).toContain('--shadow-menu:');
+    expect(css).toContain('--font-size-base: 14px;');
+    expect(css).toContain('--size-topbar-h: 44px;');
+    expect(css).toContain('--size-rp-w: 360px;');
+  });
+
+  it('keeps static tokens.css strictly in sync with TS token definitions', () => {
+    const tokensCss = fs.readFileSync(path.join(pkgRoot, 'tokens.css'), 'utf8');
+    for (const token of DESIGN_SYSTEM_SIZE_TOKENS) {
+      expect(tokensCss).toContain(`${token}: ${SIZE_TOKENS[token]};`);
+    }
+    for (const token of DESIGN_SYSTEM_TOKENS) {
+      expect(tokensCss).toContain(`${token}: ${LIGHT_TOKENS[token]};`);
+      expect(tokensCss).toContain(`${token}: ${DARK_TOKENS[token]};`);
+    }
   });
 });

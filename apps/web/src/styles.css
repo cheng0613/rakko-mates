@@ -215,13 +215,13 @@
 
 .rk-field {
   width: 100%;
-  height: 33px;
+  height: var(--size-ctrl-input);
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
   background: var(--surface);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   outline: none;
 }
 .rk-field:focus {
@@ -572,11 +572,11 @@
   flex-shrink: 0;
 }
 .rk-task-row-time {
-  font-size: 11px;
+  font-size: var(--font-size-xs);
   color: var(--text-tertiary);
 }
 .rk-task-row-sub {
-  font-size: 11px;
+  font-size: var(--font-size-caption);
   color: var(--text-tertiary);
   white-space: nowrap;
   overflow: hidden;
@@ -593,8 +593,8 @@
 }
 
 .rk-sb-pin-btn {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border-radius: 5px;
   border: none;
   background: transparent;
@@ -604,7 +604,7 @@
   color: var(--text-tertiary);
   opacity: 0;
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--font-size-xs);
   transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
 }
 .rk-task-row:hover .rk-sb-pin-btn,
@@ -854,8 +854,8 @@
 }
 .rk-mini-warn-btn {
   width: 34px;
-  height: 28px;
-  border-radius: 99px;
+  height: var(--size-ctrl-md);
+  border-radius: var(--radius-pill);
   background: var(--surface-elevated);
   border: 1px solid var(--status-warning-border);
   color: var(--status-warning);
@@ -869,11 +869,11 @@
 .rk-mini-flyout {
   position: fixed;
   left: 72px;
-  width: 288px;
+  width: var(--size-flyout-w);
   max-height: 430px;
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
-  border-radius: 18px;
+  border-radius: var(--radius-composer);
   box-shadow: var(--shadow-menu);
   padding: 13px 8px 10px;
   z-index: 60;
@@ -948,7 +948,7 @@
   flex-shrink: 0;
 }
 .rk-mf-row-name {
-  font-size: 13.5px;
+  font-size: var(--font-size-base);
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
@@ -956,17 +956,18 @@
   text-overflow: ellipsis;
 }
 .rk-mf-row-sub {
-  font-size: 11px;
+  font-size: var(--font-size-caption);
   color: var(--text-tertiary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  margin-top: 1px;
 }
 .rk-mf-row-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 7px;
+  font-size: var(--font-size-ui-sm);
   color: var(--text-tertiary);
   flex-shrink: 0;
 }
@@ -984,13 +985,13 @@
 }
 
 .rk-topbar {
-  height: 44px;
+  height: var(--size-topbar-h);
   padding: 0 16px;
   border-bottom: 1px solid var(--border-default);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   flex-shrink: 0;
   background: var(--surface);
 }
@@ -1001,13 +1002,13 @@
   min-width: 0;
 }
 .rk-topbar-title {
-  font-size: 13.5px;
+  font-size: var(--font-size-ui-lg);
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 440px;
+  max-width: 420px;
 }
 .rk-branch-tag {
   display: inline-flex;
@@ -1057,24 +1058,24 @@
 .rk-canvas {
   flex: 1;
   overflow-y: auto;
-  padding: 24px 28px 18px 52px;
+  padding: 24px 28px 18px 56px;
   scroll-behavior: smooth;
 }
 .rk-canvas-inner {
-  max-width: 740px;
+  max-width: var(--size-chat-col-max);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 24px;
 }
 
 /* Left-Edge Fisheye Turn Scrubber */
 .rk-scrubber {
   position: absolute;
   left: 0;
-  top: 14px;
-  bottom: 14px;
-  width: 42px;
+  top: 16px;
+  bottom: 16px;
+  width: var(--size-scrubber-w);
   z-index: 25;
   display: flex;
   flex-direction: column;
@@ -1095,7 +1096,7 @@
   display: none;
 }
 .rk-scrubber-tick {
-  width: 32px;
+  width: 34px;
   height: 12px;
   border: none;
   background: transparent;
@@ -1123,12 +1124,12 @@
 
 .rk-scrubber-preview {
   position: absolute;
-  left: 48px;
-  width: 348px;
+  left: 50px;
+  width: 356px;
   max-width: calc(100% - 64px);
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
-  border-radius: 16px;
+  border-radius: var(--radius-popover);
   box-shadow: var(--shadow-menu);
   padding: 13px 15px 14px;
   z-index: 35;
@@ -1138,9 +1139,9 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   color: var(--text-secondary);
-  margin-bottom: 8px;
+  margin-bottom: 9px;
 }
 .rk-sp-sep {
   color: var(--text-tertiary);
@@ -1148,13 +1149,13 @@
 .rk-sp-prompt {
   border: 1px solid var(--border-subtle);
   background: var(--surface-elevated);
-  border-radius: 10px;
-  padding: 8px 11px;
-  font-size: 13px;
+  border-radius: 11px;
+  padding: 9px 11px;
+  font-size: var(--font-size-ui-lg);
   font-weight: 600;
   line-height: 1.48;
   color: var(--text-primary);
-  margin-bottom: 8px;
+  margin-bottom: 9px;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -1240,7 +1241,7 @@
 .rk-thread {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 24px;
 }
 .rk-msg-user-wrap {
   display: flex;
@@ -1248,14 +1249,14 @@
   scroll-margin-top: 20px;
 }
 .rk-msg-user {
-  max-width: 80%;
+  max-width: 78%;
   padding: 9px 15px;
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-card);
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: var(--font-size-base);
+  line-height: var(--line-height-base);
   color: var(--text-primary);
   transition: border-color 220ms ease, box-shadow 220ms ease;
 }
@@ -1294,20 +1295,20 @@
 .rk-step-card {
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
-  border-radius: 13px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
-  max-width: 480px;
+  max-width: 440px;
   overflow: hidden;
 }
 .rk-step-card-head {
-  padding: 9px 13px;
-  font-size: 13px;
+  padding: 10px 14px;
+  font-size: var(--font-size-ui);
   font-weight: 600;
   color: var(--text-primary);
   cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 .rk-step-card-head:hover {
   background: var(--surface-panel);
@@ -1317,7 +1318,7 @@
   font-weight: 500;
 }
 .rk-step-card-body {
-  padding: 8px 13px 11px;
+  padding: 10px 14px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -1327,7 +1328,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   color: var(--text-secondary);
 }
 .rk-step-icon-ok {
@@ -1471,11 +1472,11 @@
    Cindy-Exact Docked Composer & 5 Popovers
    ========================================================= */
 .rk-composer-dock {
-  padding: 0 28px 10px 52px;
+  padding: 0 28px 10px 56px;
   flex-shrink: 0;
 }
 .rk-composer-wrap {
-  max-width: 740px;
+  max-width: var(--size-chat-col-max);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -1483,7 +1484,7 @@
   position: relative;
 }
 .rk-inline-toast {
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   color: var(--text-secondary);
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
@@ -1495,9 +1496,9 @@
 .rk-composer-box {
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
-  border-radius: 18px;
+  border-radius: var(--radius-composer);
   box-shadow: var(--shadow-composer);
-  padding: 12px 14px 10px 16px;
+  padding: 13px 14px 10px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1517,12 +1518,13 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
+  height: var(--size-ctrl-xs);
   padding: 0 8px;
   border-radius: 7px;
   background: var(--surface-chip);
   border: 1px solid var(--border-default);
-  font-size: 11.5px;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
   color: var(--text-primary);
 }
 .rk-ctx-chip button,
@@ -1545,12 +1547,12 @@
   outline: none;
   resize: none;
   background: transparent;
-  font-size: 14px;
+  font-size: var(--font-size-base);
   line-height: 1.5;
   color: var(--text-primary);
   font-family: inherit;
-  min-height: 26px;
-  max-height: 150px;
+  min-height: 28px;
+  max-height: 140px;
 }
 .rk-composer-input::placeholder {
   color: var(--text-placeholder);
@@ -1760,15 +1762,15 @@
 }
 .rk-plus-item {
   width: 100%;
-  height: 35px;
+  height: var(--size-ctrl-row);
   padding: 0 10px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   border: none;
   background: transparent;
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 13px;
+  font-size: var(--font-size-ui-lg);
   color: var(--text-primary);
   cursor: pointer;
   text-align: left;
@@ -1778,7 +1780,7 @@
 }
 .rk-plus-hint {
   margin-left: auto;
-  font-size: 11.5px;
+  font-size: var(--font-size-sm);
   color: var(--text-tertiary);
 }
 .rk-plus-divider {
@@ -1800,7 +1802,7 @@
 
 .rk-perm-popover {
   left: 36px;
-  width: 274px;
+  width: 268px;
   padding: 8px;
   gap: 2px;
 }
@@ -1814,7 +1816,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   color: var(--text-primary);
   cursor: pointer;
   text-align: left;
@@ -1836,10 +1838,10 @@
 
 /* Two-Pane Harness / Provider + Model Picker */
 .rk-model-popover {
-  right: 40px;
+  right: 44px;
   width: 416px;
   max-width: calc(100vw - 48px);
-  height: 396px;
+  height: 410px;
   overflow: hidden;
 }
 .rk-mp-body {
@@ -1859,8 +1861,8 @@
 }
 .rk-mp-rail-btn {
   width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  height: var(--size-ctrl-row);
+  border-radius: var(--radius-md);
   border: none;
   background: transparent;
   display: flex;
@@ -1912,13 +1914,13 @@
   color: var(--text-secondary);
 }
 .rk-mp-group-quota {
-  font-size: 11.5px;
+  font-size: var(--font-size-sm);
   color: var(--text-tertiary);
 }
 .rk-mp-model-row {
   width: 100%;
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   border: none;
   background: transparent;
   display: flex;
@@ -1937,23 +1939,25 @@
 .rk-mp-model-left {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
 }
 .rk-mp-model-name {
-  font-size: 13px;
+  font-size: var(--font-size-ui-lg);
   font-weight: 500;
+  line-height: 1.35;
   color: var(--text-primary);
 }
 .rk-mp-model-sub {
-  font-size: 11px;
+  font-size: var(--font-size-caption);
   color: var(--text-tertiary);
   margin-top: 1px;
 }
 .rk-mp-model-tag {
-  font-size: 11.5px;
+  font-size: var(--font-size-sm);
   color: var(--text-tertiary);
   flex-shrink: 0;
+  padding-top: 1px;
 }
 .rk-mp-footer {
   height: 40px;
@@ -1983,7 +1987,7 @@
 /* Reasoning Effort 4-Step Slider Card */
 .rk-effort-popover {
   right: 76px;
-  width: 288px;
+  width: 292px;
   padding: 15px 18px 14px;
   gap: 14px;
 }
@@ -2297,7 +2301,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px;
+  padding: 18px 16px;
   display: flex;
   flex-direction: column;
 }
@@ -2313,21 +2317,21 @@
 
 /* Cindy "添加面板" Launcher */
 .rk-launcher-eyebrow {
-  font-size: 11.5px;
+  font-size: var(--font-size-caption);
   color: var(--text-tertiary);
   margin-bottom: 4px;
 }
 .rk-launcher-title {
-  font-size: 20px;
+  font-size: var(--font-size-title);
   font-weight: 600;
   margin: 0 0 6px;
   letter-spacing: -0.015em;
 }
 .rk-launcher-sub {
-  font-size: 12.5px;
+  font-size: var(--font-size-ui-sm);
   color: var(--text-secondary);
   line-height: 1.5;
-  margin: 0 0 16px;
+  margin: 0 0 18px;
 }
 .rk-launcher-list {
   display: flex;
@@ -2336,13 +2340,13 @@
 }
 .rk-launcher-item {
   width: 100%;
-  padding: 10px;
-  border-radius: 10px;
+  padding: 11px 10px;
+  border-radius: var(--radius-md);
   border: none;
   background: transparent;
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 12px;
   text-align: left;
   cursor: pointer;
 }
@@ -2350,8 +2354,8 @@
   background: var(--surface-hover);
 }
 .rk-launcher-ic {
-  width: 28px;
-  height: 28px;
+  width: var(--size-ctrl-sm);
+  height: var(--size-ctrl-sm);
   border-radius: 7px;
   display: flex;
   align-items: center;
@@ -2364,27 +2368,29 @@
   min-width: 0;
 }
 .rk-launcher-name {
-  font-size: 13.5px;
+  font-size: var(--font-size-ui-lg);
   font-weight: 600;
+  line-height: 1.3;
   color: var(--text-primary);
 }
 .rk-launcher-desc {
-  font-size: 11.5px;
+  font-size: var(--font-size-sm);
+  line-height: 1.35;
   color: var(--text-tertiary);
 }
 .rk-launcher-right {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 11px;
+  gap: 8px;
+  font-size: var(--font-size-xs);
   color: var(--text-tertiary);
   flex-shrink: 0;
 }
 .rk-launcher-foot {
-  margin-top: 16px;
+  margin-top: 20px;
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
-  font-size: 11.5px;
+  font-size: var(--font-size-caption);
   color: var(--text-tertiary);
 }
 
@@ -2434,15 +2440,15 @@
 .rk-card {
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
-  border-radius: 13px;
-  padding: 14px 16px;
+  border-radius: var(--radius-xl);
+  padding: 16px 18px;
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .rk-section-label {
-  font-size: 12px;
+  font-size: var(--font-size-sm);
   color: var(--text-tertiary);
 }
 .rk-section-head {
@@ -2461,7 +2467,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
+  font-size: var(--font-size-ui-sm);
   color: var(--text-description);
   cursor: pointer;
   text-align: left;
@@ -2523,8 +2529,8 @@
   padding: 24px 28px 36px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  max-width: 980px;
+  gap: 20px;
+  max-width: var(--size-page-col-max);
   width: 100%;
   margin: 0 auto;
 }
@@ -2641,7 +2647,7 @@
   max-width: 92vw;
   background: var(--surface-elevated);
   border: 1px solid var(--border-default);
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-menu);
   overflow: hidden;
 }
@@ -2796,22 +2802,23 @@
 /* Shared Form & App Hosting Compatibility Classes */
 .rk-input,
 .rk-select {
-  height: 32px;
+  height: var(--size-ctrl-input);
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
-  background: var(--surface-elevated);
+  background: var(--surface);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   outline: none;
   min-width: 0;
 }
 .rk-input:focus,
 .rk-select:focus {
-  border-color: var(--border-strong);
+  border-color: var(--border-focus);
+  background: var(--surface-elevated);
 }
 .rk-card-title {
-  font-size: 13px;
+  font-size: var(--font-size-base);
   font-weight: 600;
   color: var(--text-primary);
 }
