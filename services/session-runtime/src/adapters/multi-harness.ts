@@ -1,7 +1,13 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ID_PREFIXES, createPrefixedId, type PermissionMode, type RuntimeKind } from '@rakko/contracts';
+import {
+  ID_PREFIXES,
+  createPrefixedId,
+  type PermissionMode,
+  type RuntimeKind,
+  type TurnImageAttachment,
+} from '@rakko/contracts';
 import { redactString } from '@rakko/service-kit';
 import {
   AgentStartupStoppedError,
@@ -105,6 +111,8 @@ export class FakeHarnessAdapter implements AgentAdapter {
   private readonly scripts: FakeTurnScript[];
   private scriptCursor = 0;
   readonly receivedPrompts: string[] = [];
+  readonly receivedImages: TurnImageAttachment[][] = [];
+  readonly receivedSystemAppendices: string[] = [];
   readonly receivedSteers: string[] = [];
 
   constructor(opts?: {
@@ -125,6 +133,7 @@ export class FakeHarnessAdapter implements AgentAdapter {
 
   async startSession(input: StartAdapterSessionInput): Promise<AdapterSessionHandle> {
     if (input.startupSignal?.aborted) throw new AgentStartupStoppedError();
+    if (input.systemAppendix) this.receivedSystemAppendices.push(input.systemAppendix);
     const nativeSessionId = input.resumeNativeSessionId ?? `fake_${this.kind}_${createPrefixedId(ID_PREFIXES.session)}`;
     const self = this;
 
@@ -135,6 +144,7 @@ export class FakeHarnessAdapter implements AgentAdapter {
 
       async sendTurn(turnId, prompt, onEvent, opts) {
         self.receivedPrompts.push(prompt);
+        self.receivedImages.push(opts?.images ? [...opts.images] : []);
         const script = self.scripts[Math.min(self.scriptCursor++, self.scripts.length - 1)] ?? { deltas: ['OK'] };
         onEvent({
           type: 'turn.started',

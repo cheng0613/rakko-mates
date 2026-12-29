@@ -11,6 +11,7 @@ import {
   StrictLfJsonlFramer,
   ToolLoopGuard,
   buildDynamicUserPreface,
+  buildPiBridgeExtensionSource,
   buildStableSystemPrefix,
   createSessionRuntimeService,
   evaluateToolPermission,
@@ -350,6 +351,93 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       await expect(svc.getSession(ctx, { sessionId: s.id })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     } finally {
       await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage A1 (A2-01..03): forwards multimodal images, injects AGENTS.md, persists session approvals across restart, delivers async answers, and expires orphan approvals', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-sr-a1-'));
+    const dbFile = path.join(tmpDir, 'sr.sqlite');
+    fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# Project Rules\nAlways preserve micro-USD precision.\n', 'utf8');
+
+    const fake1 = new FakeHarnessAdapter({ kind: 'pi', scripts: [{ deltas: ['Vision OK'] }, { deltas: ['Followup OK'] }] });
+    const repo1 = new SessionRuntimeRepository(dbFile);
+    const svc1 = createSessionRuntimeService({ repository: repo1, adapters: { pi: fake1 } });
+    const ctx = makeCtx();
+
+    try {
+      // Verify Pi bridge extension exposes image input, before_agent_start, and ask_user_question_async
+      const bridgeSrc = buildPiBridgeExtensionSource('standard');
+      expect(bridgeSrc).toContain('input: ["text", "image"]');
+      expect(bridgeSrc).toContain('before_agent_start');
+      expect(bridgeSrc).toContain('ask_user_question_async');
+
+      const s = await svc1.createSession(ctx, {
+        title: 'Stage A1 Session',
+        harness: 'pi',
+        workingDir: tmpDir,
+        workspaceDriver: 'docker_sandbox',
+      });
+      expect(s.workspaceDriver).toBe('docker_sandbox');
+
+      const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      await svc1.sendTurn(ctx, {
+        sessionId: s.id,
+        prompt: 'Look at this image',
+        attachments: [{ name: 'shot.png', mimeType: 'image/png', dataUrl: `data:image/png;base64,${tinyPngB64}` }],
+      });
+
+      // Multimodal image extracted cleanly + AGENTS.md auto-injected into systemAppendix
+      expect(fake1.receivedImages[0]).toEqual([{ type: 'image', mimeType: 'image/png', data: tinyPngB64 }]);
+      expect(fake1.receivedSystemAppendices[0]).toContain('Always preserve micro-USD precision.');
+      expect(fake1.receivedSystemAppendices[0]).toContain('Docker 隔离沙箱');
+
+      // Async question answer while idle gets prepended into the next turn
+      const q = await svc1.askAsyncQuestion(ctx, {
+        sessionId: s.id,
+        prompt: 'Pick theme?',
+        options: ['Light', 'Dark'],
+      });
+      await svc1.answerAsyncQuestion(ctx, { questionId: q.id, answer: 'Dark' });
+      await svc1.sendTurn(ctx, { sessionId: s.id, prompt: 'Continue' });
+      expect(fake1.receivedPrompts[1]).toContain('[User answered async question "Pick theme?"]: Dark');
+
+      // Grant session-scoped tool allowlist, then restart service on same SQLite DB
+      const apr1 = await svc1.evaluateAndRecordToolCall(ctx, {
+        sessionId: s.id,
+        toolName: 'read_file',
+        toolInput: { path: '../outside.md' },
+      });
+      expect(apr1.allow).toBe(false);
+      await svc1.resolveApproval(ctx, { approvalId: apr1.approval!.id, decision: 'approved', scope: 'session' });
+
+      // Create an orphan pending approval before shutdown
+      const orphanApr = await svc1.evaluateAndRecordToolCall(ctx, {
+        sessionId: s.id,
+        toolName: 'bash',
+        toolInput: { command: 'git push origin main' },
+      });
+      expect(orphanApr.allow).toBe(false);
+      expect(orphanApr.reason).toContain('sandbox boundary');
+      await svc1.close();
+
+      // Reopen on same DB -> session allowlist MUST survive restart, orphan pending approval MUST be expired
+      const repo2 = new SessionRuntimeRepository(dbFile);
+      const svc2 = createSessionRuntimeService({ repository: repo2, adapters: { pi: new FakeHarnessAdapter() } });
+      try {
+        await svc2.reconcileOrphanSessions(new Set());
+        expect(await svc2.listPendingApprovals(ctx, { sessionId: s.id })).toHaveLength(0);
+
+        const afterRestart = await svc2.evaluateAndRecordToolCall(ctx, {
+          sessionId: s.id,
+          toolName: 'read_file',
+          toolInput: { path: '../another-outside.md' },
+        });
+        expect(afterRestart.allow).toBe(true);
+      } finally {
+        await svc2.close();
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

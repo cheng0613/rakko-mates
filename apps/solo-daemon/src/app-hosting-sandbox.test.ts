@@ -169,6 +169,21 @@ describe('Solo Daemon Isolated App Sandbox & Capability Bridge (APP-05 / APP-08 
       expect(byokRes.usedVisitorByok).toBe(true);
       expect(receivedByokAuth).toBe(`Bearer ${byokSecret}`);
 
+      // A2-04: Live SSE streaming over /api/app-bridge/v1/ai/stream (with in-memory BYOK)
+      const streamChunks: string[] = [];
+      const streamRes = await sdk.ai.stream(
+        {
+          tier: 'fast',
+          messages: [{ role: 'user', content: 'stream me' }],
+          visitorByokKey: byokSecret,
+        },
+        (chunk) => {
+          if (chunk.kind === 'text_delta' && chunk.text) streamChunks.push(chunk.text);
+        },
+      );
+      expect(streamChunks.join('')).toBe('BYOK_OK_RESPONSE');
+      expect(streamRes.usedVisitorByok).toBe(true);
+
       // Verify zero DB persistence of visitor BYOK key
       const shareRows = daemon.db.db.prepare('SELECT * FROM app_share_links').all();
       expect(JSON.stringify(shareRows)).not.toContain(byokSecret);
@@ -230,6 +245,26 @@ describe('Solo Daemon Isolated App Sandbox & Capability Bridge (APP-05 / APP-08 
         expect(draftOk.status).toBe(200);
         const draftJson = (await draftOk.json()) as { ok: boolean; result: { previewUrl: string } };
         expect(draftJson.result.previewUrl).toContain(daemon.sandboxOrigin);
+
+        // A2-02: Verify /api/runtime/question authenticates via sessionToken and persists async question
+        const qRes = await fetch(`${daemon.baseUrl}/api/runtime/question`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-rakko-session-token': sessionToken },
+          body: JSON.stringify({ prompt: 'Deploy draft?', options: ['Yes', 'No'] }),
+        });
+        expect(qRes.status).toBe(200);
+        const qJson = (await qRes.json()) as { ok: boolean; result: { id: string; sessionId: string; options: string[] } };
+        expect(qJson.ok).toBe(true);
+        expect(qJson.result.sessionId).toBe('ses_forge_test');
+        expect(qJson.result.options).toEqual(['Yes', 'No']);
+        const pendingQs = await daemon.sessionRuntime.listPendingQuestions(ctx, { sessionId: 'ses_forge_test' });
+        expect(pendingQs.some((q) => q.id === qJson.result.id)).toBe(true);
+
+        // A2-04: Verify /_rakko/bridge.js includes ai.stream + in-memory BYOK modal
+        const bridgeRes = await fetch(`${daemon.sandboxOrigin}/_rakko/bridge.js`);
+        const bridgeBody = await bridgeRes.text();
+        expect(bridgeBody).toContain('openByokDialog');
+        expect(bridgeBody).toContain('/api/app-bridge/v1/ai/stream');
       } finally {
         fs.rmSync(forgeDir, { recursive: true, force: true });
       }

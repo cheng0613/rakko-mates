@@ -359,18 +359,46 @@ export function encodeClientResponse(protocol: ModelProtocol, resp: CanonicalLlm
   };
 }
 
+function parseDataImageUrl(url: string): { mimeType: string; data: string } | null {
+  const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(url.trim());
+  if (!m || !m[1] || !m[2]) return null;
+  return { mimeType: m[1], data: m[2] };
+}
+
+function extractOpenAiContentParts(
+  content: unknown,
+): Array<{ kind: 'text'; text: string } | { kind: 'image'; url: string }> {
+  if (typeof content === 'string') {
+    return content ? [{ kind: 'text', text: content }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const out: Array<{ kind: 'text'; text: string } | { kind: 'image'; url: string }> = [];
+  for (const part of content) {
+    if (typeof part === 'string') {
+      if (part) out.push({ kind: 'text', text: part });
+      continue;
+    }
+    if (!part || typeof part !== 'object') continue;
+    const rec = part as Record<string, unknown>;
+    if (typeof rec.text === 'string' && rec.text) {
+      out.push({ kind: 'text', text: rec.text });
+    } else if (rec.type === 'image_url') {
+      const urlVal =
+        typeof rec.image_url === 'string'
+          ? rec.image_url
+          : rec.image_url && typeof rec.image_url === 'object' && typeof (rec.image_url as { url?: unknown }).url === 'string'
+            ? (rec.image_url as { url: string }).url
+            : '';
+      if (urlVal) out.push({ kind: 'image', url: urlVal });
+    }
+  }
+  return out;
+}
+
 function flattenContentText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((part) => {
-      if (typeof part === 'string') return part;
-      if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
-        return (part as { text: string }).text;
-      }
-      return '';
-    })
-    .filter(Boolean)
+  return extractOpenAiContentParts(content)
+    .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
+    .map((p) => p.text)
     .join('\n');
 }
 
@@ -423,8 +451,21 @@ export function translateOpenAiChatRequestForProtocol(
         };
       }
       const blocks: Array<Record<string, unknown>> = [];
-      const text = flattenContentText(m.content);
-      if (text) blocks.push({ type: 'text', text });
+      for (const part of extractOpenAiContentParts(m.content)) {
+        if (part.kind === 'text') {
+          blocks.push({ type: 'text', text: part.text });
+        } else {
+          const parsedData = parseDataImageUrl(part.url);
+          if (parsedData) {
+            blocks.push({
+              type: 'image',
+              source: { type: 'base64', media_type: parsedData.mimeType, data: parsedData.data },
+            });
+          } else if (/^https?:\/\//i.test(part.url)) {
+            blocks.push({ type: 'image', source: { type: 'url', url: part.url } });
+          }
+        }
+      }
       const toolCalls = Array.isArray(m.tool_calls) ? (m.tool_calls as Array<Record<string, unknown>>) : [];
       for (const tc of toolCalls) {
         const fn = (tc.function ?? {}) as Record<string, unknown>;
@@ -453,9 +494,15 @@ export function translateOpenAiChatRequestForProtocol(
         description: t.function?.description ?? '',
         input_schema: t.function?.parameters ?? { type: 'object', properties: {} },
       }));
+    const requestedMaxTokens =
+      typeof reqBody.max_tokens === 'number'
+        ? reqBody.max_tokens
+        : typeof reqBody.max_completion_tokens === 'number'
+          ? reqBody.max_completion_tokens
+          : 8192;
     return {
       model: modelId,
-      max_tokens: typeof reqBody.max_tokens === 'number' ? reqBody.max_tokens : 4096,
+      max_tokens: requestedMaxTokens,
       ...(systemText ? { system: systemText } : {}),
       messages,
       ...(tools.length > 0 ? { tools } : {}),
@@ -476,8 +523,18 @@ export function translateOpenAiChatRequestForProtocol(
       });
       return { role: 'user', parts };
     }
-    const text = flattenContentText(m.content);
-    if (text) parts.push({ text });
+    for (const part of extractOpenAiContentParts(m.content)) {
+      if (part.kind === 'text') {
+        parts.push({ text: part.text });
+      } else {
+        const parsedData = parseDataImageUrl(part.url);
+        if (parsedData) {
+          parts.push({ inlineData: { mimeType: parsedData.mimeType, data: parsedData.data } });
+        } else if (/^https?:\/\//i.test(part.url)) {
+          parts.push({ fileData: { fileUri: part.url } });
+        }
+      }
+    }
     const toolCalls = Array.isArray(m.tool_calls) ? (m.tool_calls as Array<Record<string, unknown>>) : [];
     for (const tc of toolCalls) {
       const fn = (tc.function ?? {}) as Record<string, unknown>;
@@ -503,7 +560,11 @@ export function translateOpenAiChatRequestForProtocol(
     contents,
     ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
     generationConfig: {
-      ...(typeof reqBody.max_tokens === 'number' ? { maxOutputTokens: reqBody.max_tokens } : {}),
+      ...(typeof reqBody.max_tokens === 'number'
+        ? { maxOutputTokens: reqBody.max_tokens }
+        : typeof reqBody.max_completion_tokens === 'number'
+          ? { maxOutputTokens: reqBody.max_completion_tokens }
+          : {}),
       ...(typeof reqBody.temperature === 'number' ? { temperature: reqBody.temperature } : {}),
     },
   };

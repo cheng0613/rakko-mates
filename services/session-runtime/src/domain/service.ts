@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   ID_PREFIXES,
   RakkoError,
@@ -6,6 +8,8 @@ import {
   type ReasoningEffort,
   type RequestContext,
   type RuntimeKind,
+  type TurnImageAttachment,
+  type WorkspaceDriverKind,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
 import { probeBinaryDetails } from '../adapters/multi-harness.js';
@@ -26,11 +30,45 @@ import {
 } from '../db/repository.js';
 import { buildHandoverSnapshot, type HandoverLayer2Summary } from '../handover.js';
 import { ToolLoopGuard, evaluateToolPermission } from '../policy/guards.js';
+import type { PiRuntimeVersionManager } from '../runtimes/runtime-manager.js';
+
+const MAX_PROJECT_RULES_BYTES = 16 * 1024;
+const DATA_IMAGE_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
+
+function loadProjectSystemAppendix(session: SessionRecord): string | undefined {
+  const sections: string[] = [];
+  if (session.workspaceDriver || session.worktreeId) {
+    const mode = session.workspaceDriver === 'docker_sandbox'
+      ? 'Docker 隔离沙箱'
+      : session.worktreeId
+        ? 'Git Worktree 隔离分支'
+        : '本地目录';
+    sections.push(`[Rakko Workspace Context]\nWorking Directory: ${session.workingDir}\nExecution Mode: ${mode}\nPermission Mode: ${session.permissionMode}`);
+  }
+  const absDir = path.resolve(session.workingDir);
+  for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
+    const candidate = path.join(absDir, filename);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const raw = fs.readFileSync(candidate, 'utf8').trim();
+        if (raw) {
+          const clipped = raw.length > MAX_PROJECT_RULES_BYTES ? `${raw.slice(0, MAX_PROJECT_RULES_BYTES)}\n... [truncated]` : raw;
+          sections.push(`[Project Instructions (${filename})]\n${clipped}`);
+          break;
+        }
+      }
+    } catch {
+      // Ignore unreadable instruction files
+    }
+  }
+  return sections.length > 0 ? sections.join('\n\n') : undefined;
+}
 
 export interface RuntimeSessionBindings {
   proxyAuth?: { baseUrl: string; sessionToken: string };
   policyEndpointUrl?: string;
   forgeEndpointUrl?: string;
+  questionEndpointUrl?: string;
 }
 
 export interface SessionAuditEvent {
@@ -43,6 +81,7 @@ export interface SessionAuditEvent {
 export interface SessionRuntimeServiceDeps {
   repository: SessionRuntimeRepository;
   adapters: Partial<Record<RuntimeKind, AgentAdapter>>;
+  runtimeManager?: PiRuntimeVersionManager;
   managedPiInstalled?: boolean;
   managedPiVersion?: string;
   idleHandleTtlMs?: number;
@@ -62,6 +101,7 @@ export interface CreateSessionInput {
   modelGroup?: string;
   reasoningEffort?: ReasoningEffort;
   nodeId?: string;
+  workspaceDriver?: WorkspaceDriverKind;
   workingDir: string;
   worktreeId?: string;
   permissionMode?: PermissionMode;
@@ -72,6 +112,7 @@ export interface UpdateSessionInput {
   title?: string;
   modelGroup?: string;
   reasoningEffort?: ReasoningEffort;
+  workspaceDriver?: WorkspaceDriverKind;
   permissionMode?: PermissionMode;
   workingDir?: string;
   worktreeId?: string;
@@ -157,6 +198,9 @@ export interface SessionRuntimeService {
     input: { questionId: string; answer: string },
   ): Promise<AsyncQuestionRecord>;
   listPendingQuestions(ctx: RequestContext, input?: { sessionId?: string }): Promise<AsyncQuestionRecord[]>;
+  listRuntimeVersions(): Promise<ReturnType<PiRuntimeVersionManager['listInstalledVersions']>>;
+  setActiveRuntimeVersion(version: string): Promise<ReturnType<PiRuntimeVersionManager['setActiveManagedVersion']>>;
+  rollbackRuntimeVersion(): Promise<ReturnType<PiRuntimeVersionManager['rollback']>>;
   /** Step 4 of the 6-step startup/crash reconciliation protocol (SEC-03). */
   reconcileOrphanSessions(aliveSessionIds: ReadonlySet<string>): Promise<string[]>;
   close(): Promise<void>;
@@ -166,6 +210,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
   const {
     repository,
     adapters,
+    runtimeManager,
     managedPiInstalled,
     managedPiVersion = '1.10.0',
     idleHandleTtlMs = 15 * 60 * 1000,
@@ -199,6 +244,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     }
   >();
   const pendingHandoverPrompts = new Map<string, string>();
+  const pendingQuestionAnswers = new Map<string, string[]>();
   const loopGuards = new Map<string, ToolLoopGuard>();
   const sessionAllowedTools = new Map<string, Set<string>>();
   const approvalWaiters = new Map<
@@ -287,16 +333,19 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     }
     const bindings = resolveRuntimeBindings ? await resolveRuntimeBindings(ctx, session) : {};
     const effectiveProxy = proxyAuth ?? bindings.proxyAuth;
+    const systemAppendix = loadProjectSystemAppendix(session);
     const handle = await adapter.startSession({
       sessionId: session.id,
       workingDir: session.workingDir,
       modelRef: { providerId: 'rakko-proxy', modelId: session.modelGroup },
       ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
       permissionMode: session.permissionMode,
+      ...(systemAppendix ? { systemAppendix } : {}),
       ...(session.nativeSessionId ? { resumeNativeSessionId: session.nativeSessionId } : {}),
       ...(effectiveProxy ? { proxyAuth: effectiveProxy } : {}),
       ...(bindings.policyEndpointUrl ? { policyEndpointUrl: bindings.policyEndpointUrl } : {}),
       ...(bindings.forgeEndpointUrl ? { forgeEndpointUrl: bindings.forgeEndpointUrl } : {}),
+      ...(bindings.questionEndpointUrl ? { questionEndpointUrl: bindings.questionEndpointUrl } : {}),
     });
     activeHandles.set(session.id, {
       handle,
@@ -360,6 +409,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         modelGroup: input.modelGroup ?? 'standard',
         ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
         nodeId: input.nodeId ?? 'local',
+        ...(input.workspaceDriver ? { workspaceDriver: input.workspaceDriver } : {}),
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
@@ -399,6 +449,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.modelGroup !== undefined ? { modelGroup: input.modelGroup } : {}),
         ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(input.workspaceDriver !== undefined ? { workspaceDriver: input.workspaceDriver } : {}),
         ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
         ...(input.workingDir !== undefined ? { workingDir: input.workingDir } : {}),
         ...(input.worktreeId !== undefined ? { worktreeId: input.worktreeId } : {}),
@@ -551,14 +602,26 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         throw err;
       }
 
-      // Build attachment appendix so text/code excerpts or image filenames are visible to every harness
+      // Extract real multimodal image payloads + text excerpts for harnesses (A2-01)
       let promptWithAttachments = input.prompt;
+      const imageAttachments: TurnImageAttachment[] = [];
       if (input.attachments?.length) {
-        const blocks = input.attachments.map((att) =>
-          att.textExcerpt
-            ? `[Attached file: ${att.name} (${att.mimeType})]\n${att.textExcerpt}`
-            : `[Attached media: ${att.name} (${att.mimeType})]`,
-        );
+        const blocks: string[] = [];
+        for (const att of input.attachments) {
+          if (att.dataUrl) {
+            const matched = DATA_IMAGE_RE.exec(att.dataUrl.trim());
+            if (matched && matched[1] && matched[2]) {
+              imageAttachments.push({ type: 'image', mimeType: matched[1], data: matched[2] });
+              blocks.push(`[Attached image: ${att.name} (${matched[1]})]`);
+              continue;
+            }
+          }
+          blocks.push(
+            att.textExcerpt
+              ? `[Attached file: ${att.name} (${att.mimeType})]\n${att.textExcerpt}`
+              : `[Attached media: ${att.name} (${att.mimeType})]`,
+          );
+        }
         promptWithAttachments = `${input.prompt}\n\n${blocks.join('\n\n')}`;
       }
 
@@ -571,10 +634,20 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         throw err;
       }
 
-      // Prepend pending cross-harness handover snapshot on the first turn after switch (RT-08)
+      // Prepend pending cross-harness handover snapshot & any answered async questions
+      const prefaces: string[] = [];
       const handoverPreface = pendingHandoverPrompts.get(session.id);
-      const effectivePrompt = handoverPreface ? `${handoverPreface}\n\n${promptWithAttachments}` : promptWithAttachments;
-      if (handoverPreface) pendingHandoverPrompts.delete(session.id);
+      if (handoverPreface) {
+        prefaces.push(handoverPreface);
+        pendingHandoverPrompts.delete(session.id);
+      }
+      const queuedAnswers = pendingQuestionAnswers.get(session.id);
+      if (queuedAnswers?.length) {
+        prefaces.push(queuedAnswers.join('\n'));
+        pendingQuestionAnswers.delete(session.id);
+      }
+      const effectivePrompt =
+        prefaces.length > 0 ? `${prefaces.join('\n\n')}\n\n${promptWithAttachments}` : promptWithAttachments;
 
       let guard = loopGuards.get(session.id);
       if (!guard) {
@@ -623,7 +696,14 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
               failureMessage = ev.message;
             }
           },
-          ...(input.dispatchEpoch !== undefined ? [{ dispatchEpoch: input.dispatchEpoch }] : []),
+          ...(input.dispatchEpoch !== undefined || imageAttachments.length > 0
+            ? [
+                {
+                  ...(input.dispatchEpoch !== undefined ? { dispatchEpoch: input.dispatchEpoch } : {}),
+                  ...(imageAttachments.length > 0 ? { images: imageAttachments } : {}),
+                },
+              ]
+            : []),
         );
       } catch (err) {
         turnState.outcome = 'failed';
@@ -797,12 +877,21 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     async evaluateAndRecordToolCall(ctx, input) {
       const session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
-      const allowSet = sessionAllowedTools.get(session.id);
+      let allowSet = sessionAllowedTools.get(session.id);
+      if (!allowSet) {
+        const persisted = repository.listSessionAllowedTools(session.id);
+        if (persisted.length > 0) {
+          allowSet = new Set(persisted);
+          sessionAllowedTools.set(session.id, allowSet);
+        }
+      }
+      const isIsolatedSandbox = Boolean(session.worktreeId) || session.workspaceDriver === 'docker_sandbox';
       const verdict = evaluateToolPermission({
         permissionMode: session.permissionMode,
         workingDir: session.workingDir,
         toolName: input.toolName,
         input: input.toolInput,
+        isIsolatedSandbox,
         ...(allowSet ? { sessionAllowedTools: allowSet } : {}),
       });
       if (verdict.decision === 'allow') {
@@ -873,10 +962,11 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       if (input.decision === 'approved' && input.scope === 'session') {
         let allowSet = sessionAllowedTools.get(rec.sessionId);
         if (!allowSet) {
-          allowSet = new Set();
+          allowSet = new Set(repository.listSessionAllowedTools(rec.sessionId));
           sessionAllowedTools.set(rec.sessionId, allowSet);
         }
         allowSet.add(rec.toolName.toLowerCase());
+        repository.addSessionAllowedTool(rec.sessionId, rec.toolName.toLowerCase());
       }
       await persistEvent(ctx, rec.sessionId, 'approval.resolved', { ...rec, scope: input.scope ?? 'once' }, 'system');
       await auditSafe(ctx, {
@@ -916,11 +1006,41 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       const q = repository.answerAsyncQuestion(input.questionId, input.answer);
       if (!q) throw new RakkoError('NOT_FOUND', `Question "${input.questionId}" not found`, { traceId: ctx.traceId });
       await persistEvent(ctx, q.sessionId, 'question.async.answered', q, 'system');
+      const answerNote = `[User answered async question "${q.prompt}"]: ${input.answer}`;
+      // Deliver directly into active turn if running & steer-capable, otherwise queue for next turn
+      const activeEntry = activeHandles.get(q.sessionId);
+      if (activeEntry && activeRuns.has(q.sessionId) && activeEntry.handle.steer) {
+        try {
+          await activeEntry.handle.steer(answerNote);
+        } catch {
+          const list = pendingQuestionAnswers.get(q.sessionId) ?? [];
+          list.push(answerNote);
+          pendingQuestionAnswers.set(q.sessionId, list);
+        }
+      } else {
+        const list = pendingQuestionAnswers.get(q.sessionId) ?? [];
+        list.push(answerNote);
+        pendingQuestionAnswers.set(q.sessionId, list);
+      }
       return q;
     },
 
     async listPendingQuestions(_ctx, input) {
       return repository.listPendingQuestions(input?.sessionId);
+    },
+
+    async listRuntimeVersions() {
+      return runtimeManager ? runtimeManager.listInstalledVersions() : [];
+    },
+
+    async setActiveRuntimeVersion(version) {
+      if (!runtimeManager) throw new RakkoError('NOT_FOUND', 'Managed Pi runtime version manager is not configured');
+      return runtimeManager.setActiveManagedVersion(version);
+    },
+
+    async rollbackRuntimeVersion() {
+      if (!runtimeManager) throw new RakkoError('NOT_FOUND', 'Managed Pi runtime version manager is not configured');
+      return runtimeManager.rollback();
     },
 
     async reconcileOrphanSessions(aliveSessionIds) {
@@ -936,6 +1056,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         });
         orphaned.push(s.id);
       }
+      repository.expireOrphanPendingApprovals(aliveSessionIds);
       return orphaned;
     },
 
@@ -1024,4 +1145,9 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   registry.register('session-runtime', 'listPendingQuestions', (ctx, i) =>
     service.listPendingQuestions(ctx, i as { sessionId?: string } | undefined),
   );
+  registry.register('session-runtime', 'listRuntimeVersions', () => service.listRuntimeVersions());
+  registry.register('session-runtime', 'setActiveRuntimeVersion', (_ctx, i) =>
+    service.setActiveRuntimeVersion((i as { version: string }).version),
+  );
+  registry.register('session-runtime', 'rollbackRuntimeVersion', () => service.rollbackRuntimeVersion());
 }

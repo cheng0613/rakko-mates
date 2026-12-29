@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { ID_PREFIXES, RakkoError, createPrefixedId, type RequestContext } from '@rakko/contracts';
+import {
+  ID_PREFIXES,
+  RakkoError,
+  createPrefixedId,
+  type ProjectSourceKind,
+  type RequestContext,
+  type WorkspaceDriverCapability,
+  type WorkspaceDriverKind,
+} from '@rakko/contracts';
 import type { ServiceRegistry } from '@rakko/service-kit';
 import { WorkspaceNodeRepository, type ProjectRecord, type WorktreeRecord } from '../db/repository.js';
 import {
@@ -19,6 +28,15 @@ import {
   type WorktreeDiffResult,
 } from '../git-worktree.js';
 import { PtyManager, type PtySessionInfo } from '../pty-manager.js';
+import {
+  ensureGitRepoCloned,
+  isIsolatedSandboxDriver,
+  listWorkspaceDriverCapabilities,
+  normalizeGitRepoUrl,
+  resolveGitRepoCachePath,
+  startDockerSandboxContainer,
+  stopDockerSandboxContainer,
+} from '../workspace-driver.js';
 
 export interface WorkspaceNodeServiceDeps {
   repository: WorkspaceNodeRepository;
@@ -27,9 +45,44 @@ export interface WorkspaceNodeServiceDeps {
   ptyManager?: PtyManager;
 }
 
+export interface RegisterProjectInput {
+  sourceKind?: ProjectSourceKind;
+  rootPath?: string;
+  repoUrl?: string;
+  gitProviderId?: string;
+  defaultBranch?: string;
+  defaultDriver?: WorkspaceDriverKind;
+  nodeId?: string;
+  name?: string;
+  cloneNow?: boolean;
+}
+
+export interface PrepareWorkspaceRunInput {
+  projectId?: string;
+  workingDir?: string;
+  repoUrl?: string;
+  driver?: WorkspaceDriverKind;
+  useWorktree?: boolean;
+  branch?: string;
+  baseRef?: string;
+  workerLabel?: string;
+  teamShortId?: string;
+}
+
+export interface PreparedWorkspaceRun {
+  workingDir: string;
+  nodeId: string;
+  driver: WorkspaceDriverKind;
+  isolated: boolean;
+  worktreeId?: string;
+  branch?: string;
+  containerId?: string;
+}
+
 export interface CreateWorktreeInput {
   reqId?: string;
   repoRoot: string;
+  driver?: WorkspaceDriverKind;
   teamShortId?: string;
   workerLabel?: string;
   branch?: string;
@@ -41,9 +94,11 @@ export interface WorkspaceNodeService {
   readonly ptyManager: PtyManager;
   readonly localNodeId: string;
   listNodes(ctx: RequestContext): Promise<Array<{ nodeId: string; kind: 'local'; ownership: 'personal'; status: 'online' }>>;
+  getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
   listProjects(ctx: RequestContext): Promise<ProjectRecord[]>;
-  registerProject(ctx: RequestContext, input: { rootPath: string; name?: string }): Promise<ProjectRecord>;
+  registerProject(ctx: RequestContext, input: RegisterProjectInput): Promise<ProjectRecord>;
   removeProject(ctx: RequestContext, input: { projectId: string }): Promise<{ removed: boolean }>;
+  prepareWorkspaceRun(ctx: RequestContext, input: PrepareWorkspaceRunInput): Promise<PreparedWorkspaceRun>;
   listDirectory(
     ctx: RequestContext,
     input: { rootDir: string; relSubdir?: string; maxEntries?: number },
@@ -71,7 +126,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
   const ptyManager = deps.ptyManager ?? new PtyManager();
   const localNodeId = deps.localNodeId ?? createPrefixedId(ID_PREFIXES.node);
 
-  return {
+  const service: WorkspaceNodeService = {
     repository,
     ptyManager,
     localNodeId,
@@ -80,18 +135,65 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       return [{ nodeId: localNodeId, kind: 'local', ownership: 'personal', status: 'online' }];
     },
 
+    async getDriverCapabilities(_ctx, input) {
+      return listWorkspaceDriverCapabilities(Boolean(input?.forceRefresh));
+    },
+
     async listProjects(ctx) {
       return repository.listProjects(ctx.workspaceId);
     },
 
     async registerProject(ctx, input) {
+      const sourceKind: ProjectSourceKind = input.sourceKind ?? (input.repoUrl ? 'git_repo' : 'local_dir');
+      const nodeId = input.nodeId ?? localNodeId;
+
+      if (sourceKind === 'git_repo') {
+        const repoUrl = normalizeGitRepoUrl(input.repoUrl ?? '');
+        const cacheDir = input.rootPath?.trim()
+          ? path.resolve(input.rootPath.trim()).replaceAll('\\', '/')
+          : resolveGitRepoCachePath(worktreesRoot, repoUrl);
+        let defaultBranch = input.defaultBranch?.trim() || 'main';
+        if (input.cloneNow) {
+          const cloned = ensureGitRepoCloned({
+            repoUrl,
+            cacheDir,
+            ...(input.defaultBranch?.trim() ? { branch: input.defaultBranch.trim() } : {}),
+          });
+          defaultBranch = cloned.defaultBranch;
+        }
+        const inferredName =
+          repoUrl
+            .replace(/\.git$/i, '')
+            .split(/[\\/]/)
+            .filter(Boolean)
+            .pop() || 'git-project';
+        return repository.upsertProject({
+          workspaceId: ctx.workspaceId,
+          name: input.name?.trim() || inferredName,
+          sourceKind: 'git_repo',
+          nodeId,
+          rootPath: cacheDir,
+          repoUrl,
+          ...(input.gitProviderId ? { gitProviderId: input.gitProviderId } : {}),
+          defaultDriver: input.defaultDriver ?? 'local_worktree',
+          isGit: true,
+          defaultBranch,
+        });
+      }
+
+      if (!input.rootPath?.trim()) {
+        throw new RakkoError('INVALID_PARAMS', 'Local project requires rootPath');
+      }
       const absRoot = path.resolve(input.rootPath);
       const probe = probeGitRepo(absRoot);
       const name = input.name?.trim() || path.basename(absRoot) || absRoot;
       return repository.upsertProject({
         workspaceId: ctx.workspaceId,
         name,
+        sourceKind: 'local_dir',
+        nodeId,
         rootPath: absRoot.replaceAll('\\', '/'),
+        defaultDriver: input.defaultDriver ?? 'local_worktree',
         isGit: probe.isGit,
         ...(probe.defaultBranch ? { defaultBranch: probe.defaultBranch } : {}),
       });
@@ -99,6 +201,76 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
     async removeProject(ctx, input) {
       return { removed: repository.removeProject(ctx.workspaceId, input.projectId) };
+    },
+
+    async prepareWorkspaceRun(ctx, input) {
+      const project = input.projectId ? repository.getProject(ctx.workspaceId, input.projectId) : undefined;
+      const driver: WorkspaceDriverKind = input.driver ?? project?.defaultDriver ?? 'local_worktree';
+
+      if (driver === 'cloud_runner' || driver === 'ssh') {
+        throw new RakkoError(
+          'NODE_OFFLINE',
+          `Workspace driver "${driver}" requires an active Stage D remote node. Switch to local_worktree or docker_sandbox.`,
+        );
+      }
+
+      const repoUrl = input.repoUrl ?? project?.repoUrl;
+      let baseDir = input.workingDir?.trim() || project?.rootPath || '.';
+
+      // Materialize cloud Git repo into local cache on demand before running or branching worktree
+      if (repoUrl && (project?.sourceKind === 'git_repo' || input.repoUrl)) {
+        const cacheDir = project?.rootPath || resolveGitRepoCachePath(worktreesRoot, normalizeGitRepoUrl(repoUrl));
+        const resolvedBranch = input.baseRef ?? project?.defaultBranch;
+        const ensured = ensureGitRepoCloned({
+          repoUrl,
+          cacheDir,
+          ...(resolvedBranch ? { branch: resolvedBranch } : {}),
+        });
+        baseDir = ensured.cacheDir;
+      }
+
+      const wantsIsolation = Boolean(input.useWorktree) || driver === 'docker_sandbox' || Boolean(repoUrl);
+      if (!wantsIsolation) {
+        return {
+          workingDir: path.resolve(baseDir).replaceAll('\\', '/'),
+          nodeId: project?.nodeId ?? localNodeId,
+          driver: 'local_worktree',
+          isolated: false,
+        };
+      }
+
+      const absBase = path.resolve(baseDir);
+      const isGitRepo = fs.existsSync(absBase) && probeGitRepo(absBase).isGit;
+      let worktree: WorktreeRecord | undefined;
+      if (isGitRepo) {
+        worktree = await service.createWorktree(ctx, {
+          repoRoot: absBase,
+          driver,
+          ...(input.teamShortId ? { teamShortId: input.teamShortId } : {}),
+          ...(input.workerLabel ? { workerLabel: input.workerLabel } : {}),
+          ...(input.branch ? { branch: input.branch } : {}),
+          ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+        });
+      }
+
+      const effectiveHostDir = worktree?.path ?? absBase.replaceAll('\\', '/');
+      let containerId = worktree?.containerId;
+      if (driver === 'docker_sandbox' && !containerId) {
+        const started = startDockerSandboxContainer({
+          hostWorktreePath: effectiveHostDir,
+          label: input.workerLabel ?? 'session',
+        });
+        containerId = started.containerId;
+      }
+
+      return {
+        workingDir: effectiveHostDir,
+        nodeId: worktree?.nodeId ?? project?.nodeId ?? localNodeId,
+        driver,
+        isolated: isIsolatedSandboxDriver(driver, Boolean(worktree)),
+        ...(worktree ? { worktreeId: worktree.id, branch: worktree.branch } : {}),
+        ...(containerId ? { containerId } : {}),
+      };
     },
 
     async listDirectory(_ctx, input) {
@@ -120,6 +292,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         if (existing) return existing;
       }
 
+      const driver: WorkspaceDriverKind = input.driver ?? 'local_worktree';
       const mainRoot = resolveMainRepoRoot(input.repoRoot);
       const repoHash = crypto.createHash('sha256').update(mainRoot).digest('hex').slice(0, 8);
       const teamShort = (input.teamShortId ?? 'solo').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -135,11 +308,32 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         ...(input.baseRef ? { baseRef: input.baseRef } : {}),
       });
 
+      let containerId: string | undefined;
+      if (driver === 'docker_sandbox') {
+        try {
+          containerId = startDockerSandboxContainer({
+            hostWorktreePath: created.worktreePath,
+            label: `${teamShort}-${label}`,
+          }).containerId;
+        } catch (err) {
+          // Compensate cleanly: remove freshly created worktree if Docker startup fails
+          await removeGitWorktree({
+            repoRoot: mainRoot,
+            worktreePath: created.worktreePath,
+            branch: created.branch,
+            deleteBranch: true,
+          }).catch(() => {});
+          throw err;
+        }
+      }
+
       return repository.insertWorktree({
         ...(reqId ? { reqId } : {}),
         orgId: ctx.orgId,
         workspaceId: ctx.workspaceId,
         nodeId: localNodeId,
+        driver,
+        ...(containerId ? { containerId } : {}),
         repoRoot: mainRoot,
         branch: created.branch,
         baseCommitSha: created.baseCommitSha,
@@ -189,7 +383,8 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
     async removeWorktree(_ctx, input) {
       const rec = repository.getWorktree(input.worktreeId);
       if (!rec) return { removed: true };
-      // Close any PTY handles bound to this worktree BEFORE removing directory (WN-04).
+      // Stop any bound Docker container and close PTY handles BEFORE removing directory (WN-04).
+      stopDockerSandboxContainer(rec.containerId);
       await ptyManager.closeByWorktree(rec.id);
       const res = await removeGitWorktree({
         repoRoot: rec.repoRoot,
@@ -210,16 +405,24 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       repository.close();
     },
   };
+
+  return service;
 }
 
 export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, service: WorkspaceNodeService): void {
   registry.register('workspace-node', 'listNodes', (ctx) => service.listNodes(ctx));
+  registry.register('workspace-node', 'getDriverCapabilities', (ctx, i) =>
+    service.getDriverCapabilities(ctx, i as { forceRefresh?: boolean } | undefined),
+  );
   registry.register('workspace-node', 'listProjects', (ctx) => service.listProjects(ctx));
   registry.register('workspace-node', 'registerProject', (ctx, i) =>
-    service.registerProject(ctx, i as { rootPath: string; name?: string }),
+    service.registerProject(ctx, i as RegisterProjectInput),
   );
   registry.register('workspace-node', 'removeProject', (ctx, i) =>
     service.removeProject(ctx, i as { projectId: string }),
+  );
+  registry.register('workspace-node', 'prepareWorkspaceRun', (ctx, i) =>
+    service.prepareWorkspaceRun(ctx, i as PrepareWorkspaceRunInput),
   );
   registry.register('workspace-node', 'listDirectory', (ctx, i) =>
     service.listDirectory(ctx, i as { rootDir: string; relSubdir?: string; maxEntries?: number }),

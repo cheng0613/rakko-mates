@@ -4,8 +4,11 @@ import {
   type AttentionInboxItem,
   type HostedAppInstallSummary,
   type PermissionMode,
+  type ProjectSourceKind,
   type ReasoningEffort,
   type RuntimeKind,
+  type WorkspaceDriverCapability,
+  type WorkspaceDriverKind,
 } from '@rakko/contracts';
 import type { ThemeMode } from '@rakko/design-system';
 import {
@@ -66,7 +69,11 @@ interface AuditLogEntry {
 interface ProjectSummary {
   id: string;
   name: string;
+  sourceKind?: ProjectSourceKind;
+  nodeId?: string;
   rootPath: string;
+  repoUrl?: string;
+  defaultDriver?: WorkspaceDriverKind;
   isGit: boolean;
   defaultBranch?: string;
 }
@@ -220,8 +227,13 @@ export function App() {
 
   // Workspace projects & worktrees
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [driverCapabilities, setDriverCapabilities] = useState<WorkspaceDriverCapability[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const [newProjectTab, setNewProjectTab] = useState<ProjectSourceKind>('local_dir');
   const [newProjectPath, setNewProjectPath] = useState('');
+  const [newProjectRepoUrl, setNewProjectRepoUrl] = useState('');
+  const [newProjectBranch, setNewProjectBranch] = useState('main');
+  const [newProjectDriver, setNewProjectDriver] = useState<WorkspaceDriverKind>('local_worktree');
   const [addingProject, setAddingProject] = useState(false);
   const [worktrees, setWorktrees] = useState<WorktreeSummary[]>([]);
 
@@ -376,10 +388,19 @@ export function App() {
   const openHostedAppInSidePanel = useCallback(
     (appId: string) => {
       const ins = hostedInstalls.find((i) => i.appId === appId);
-      const label = ins?.appName ?? ins?.appSlug ?? '托管应用';
+      if (!ins) {
+        // Draft/uninstalled app from Pi rakko_app_forge: navigate to App Hosting workbench for permission review & install (APP-04)
+        setMainView('apps');
+        setAppWorkbenchTab('market');
+        if (clientRef.current && wsState === 'connected') {
+          void refreshMetadata(clientRef.current);
+        }
+        return;
+      }
+      const label = ins.appName ?? ins.appSlug ?? '托管应用';
       openRightTab(`app:${appId}`, label);
     },
-    [hostedInstalls, openRightTab],
+    [hostedInstalls, openRightTab, wsState],
   );
 
   // Global keyboard shortcuts: Ctrl+K (Cmd Palette), Ctrl+D (Diff), Ctrl+` (Terminal)
@@ -595,7 +616,7 @@ export function App() {
   };
 
   const refreshMetadata = async (client: RakkoWsClient) => {
-    const [r, l, h, s, aprs, qs, provList, activeProv, projs, wts, audits, appCfg, appInstalls, ctxInfo] =
+    const [r, l, h, s, aprs, qs, provList, activeProv, projs, wts, audits, appCfg, appInstalls, ctxInfo, drvCaps] =
       await Promise.all([
         client.rpc<RouteSummary[]>('model-gateway.listRoutes'),
         client.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', { limit: 30 }),
@@ -611,6 +632,7 @@ export function App() {
         client.rpc<{ sandboxOrigin: string }>('app-hosting.getRuntimeConfig').catch(() => ({ sandboxOrigin: '' })),
         client.rpc<HostedAppInstallSummary[]>('app-hosting.listInstalls').catch(() => []),
         client.rpc<{ workspaceId: string }>('identity-team.resolveContext').catch(() => null),
+        client.rpc<WorkspaceDriverCapability[]>('workspace-node.getDriverCapabilities').catch(() => []),
       ]);
     setRoutes(r);
     setLedger(l);
@@ -622,6 +644,7 @@ export function App() {
     setProjects(projs);
     setWorktrees(wts);
     setAuditLogs(audits);
+    setDriverCapabilities(drvCaps);
     if (appCfg.sandboxOrigin) setSandboxOrigin(appCfg.sandboxOrigin);
     setHostedInstalls(appInstalls);
     if (activeProv) {
@@ -768,13 +791,31 @@ export function App() {
   };
 
   const handleRegisterProject = async () => {
-    const p = newProjectPath.trim();
-    if (!p || !clientRef.current || wsState !== 'connected') return;
+    if (!clientRef.current || wsState !== 'connected') return;
     try {
-      const proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', { rootPath: p });
+      let proj: ProjectSummary;
+      if (newProjectTab === 'git_repo') {
+        const repoUrl = newProjectRepoUrl.trim();
+        if (!repoUrl) return;
+        proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
+          sourceKind: 'git_repo',
+          repoUrl,
+          defaultBranch: newProjectBranch.trim() || 'main',
+          defaultDriver: newProjectDriver,
+        });
+      } else {
+        const p = newProjectPath.trim();
+        if (!p) return;
+        proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
+          sourceKind: 'local_dir',
+          rootPath: p,
+          defaultDriver: newProjectDriver,
+        });
+      }
       setProjects((prev) => [proj, ...prev.filter((x) => x.id !== proj.id)]);
       setActiveProjectId(proj.id);
       setNewProjectPath('');
+      setNewProjectRepoUrl('');
       setAddingProject(false);
     } catch (err) {
       window.alert(`添加项目失败：${err instanceof Error ? err.message : String(err)}`);
@@ -795,6 +836,7 @@ export function App() {
     reasoningEffort?: ReasoningEffort;
     workingDir: string;
     useWorktree: boolean;
+    workspaceDriver?: WorkspaceDriverKind;
     permissionMode: PermissionMode;
     attachments: PromptAttachment[];
   }) => {
@@ -803,16 +845,32 @@ export function App() {
     let targetSessionId = activeSession?.id ?? '';
     let effectiveDir = opts.workingDir || '.';
     let createdWorktreeId: string | undefined;
+    let effectiveDriver: WorkspaceDriverKind = opts.workspaceDriver ?? activeProject?.defaultDriver ?? 'local_worktree';
 
     if (!targetSessionId) {
-      if (opts.useWorktree) {
-        const wt = await clientRef.current.rpc<WorktreeSummary>('workspace-node.createWorktree', {
-          repoRoot: effectiveDir,
+      const needsPrepare =
+        opts.useWorktree || effectiveDriver === 'docker_sandbox' || activeProject?.sourceKind === 'git_repo';
+      if (needsPrepare) {
+        const prepared = await clientRef.current.rpc<{
+          workingDir: string;
+          nodeId: string;
+          driver: WorkspaceDriverKind;
+          worktreeId?: string;
+          branch?: string;
+        }>('workspace-node.prepareWorkspaceRun', {
+          ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+          workingDir: effectiveDir,
+          driver: effectiveDriver,
+          useWorktree: opts.useWorktree,
           workerLabel: opts.harness,
         });
-        effectiveDir = wt.path;
-        createdWorktreeId = wt.id;
-        setWorktrees((prev) => [wt, ...prev]);
+        effectiveDir = prepared.workingDir;
+        effectiveDriver = prepared.driver;
+        createdWorktreeId = prepared.worktreeId;
+        if (prepared.worktreeId) {
+          const wts = await clientRef.current.rpc<WorktreeSummary[]>('workspace-node.listWorktrees');
+          setWorktrees(wts);
+        }
       }
 
       const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
@@ -820,6 +878,7 @@ export function App() {
         harness: opts.harness,
         modelGroup: opts.modelGroup,
         ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+        workspaceDriver: effectiveDriver,
         workingDir: effectiveDir,
         ...(createdWorktreeId ? { worktreeId: createdWorktreeId } : {}),
         permissionMode: opts.permissionMode,
@@ -1178,7 +1237,9 @@ export function App() {
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
           </svg>
           <span className="rk-sb-folder-name">{p.name}</span>
-          <span className="rk-sb-nav-meta font-mono">{p.isGit ? p.defaultBranch || 'git' : 'dir'}</span>
+          <span className="rk-sb-nav-meta font-mono">
+            {p.sourceKind === 'git_repo' ? `☁ ${p.defaultBranch || 'git'}` : p.isGit ? p.defaultBranch || 'git' : 'dir'}
+          </span>
           <button
             type="button"
             className={`rk-sb-pin-btn${isPinned ? ' is-pinned' : ''}`}
@@ -1479,19 +1540,75 @@ export function App() {
                 </button>
               </div>
               {addingProject && (
-                <div className="rk-project-add">
-                  <input
-                    className="rk-field font-mono"
-                    placeholder="输入本地项目目录绝对路径..."
-                    value={newProjectPath}
-                    onChange={(e) => setNewProjectPath(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleRegisterProject();
-                    }}
-                  />
-                  <button type="button" className="rk-btn-solid" onClick={() => void handleRegisterProject()}>
-                    确认
-                  </button>
+                <div className="rk-project-add" style={{ flexDirection: 'column', gap: 6 }}>
+                  <div className="rk-new-ws-seg" role="tablist" aria-label="项目来源">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={newProjectTab === 'local_dir'}
+                      className={`rk-new-ws-opt${newProjectTab === 'local_dir' ? ' active' : ''}`}
+                      onClick={() => setNewProjectTab('local_dir')}
+                    >
+                      本地目录
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={newProjectTab === 'git_repo'}
+                      className={`rk-new-ws-opt${newProjectTab === 'git_repo' ? ' active' : ''}`}
+                      onClick={() => setNewProjectTab('git_repo')}
+                    >
+                      云端 Git 仓库
+                    </button>
+                  </div>
+                  {newProjectTab === 'local_dir' ? (
+                    <input
+                      className="rk-field font-mono"
+                      placeholder="输入本地项目目录绝对路径..."
+                      value={newProjectPath}
+                      onChange={(e) => setNewProjectPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleRegisterProject();
+                      }}
+                    />
+                  ) : (
+                    <>
+                      <input
+                        className="rk-field font-mono"
+                        placeholder="https://github.com/org/repo.git"
+                        value={newProjectRepoUrl}
+                        onChange={(e) => setNewProjectRepoUrl(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleRegisterProject();
+                        }}
+                      />
+                      <input
+                        className="rk-field font-mono"
+                        placeholder="默认分支（默认 main）"
+                        value={newProjectBranch}
+                        onChange={(e) => setNewProjectBranch(e.target.value)}
+                      />
+                    </>
+                  )}
+                  <div className="rk-capsules" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <select
+                      className="rk-field"
+                      aria-label="默认执行驱动"
+                      value={newProjectDriver}
+                      onChange={(e) => setNewProjectDriver(e.target.value as WorkspaceDriverKind)}
+                    >
+                      <option value="local_worktree">本地 Worktree</option>
+                      <option
+                        value="docker_sandbox"
+                        disabled={!driverCapabilities.find((c) => c.kind === 'docker_sandbox')?.available}
+                      >
+                        Docker 沙箱
+                      </option>
+                    </select>
+                    <button type="button" className="rk-btn-solid" onClick={() => void handleRegisterProject()}>
+                      确认
+                    </button>
+                  </div>
                 </div>
               )}
               {!collapsedSections.projects && (
@@ -1951,6 +2068,10 @@ export function App() {
             activeSession={activeSession}
             defaultWorkingDir={activeProject?.rootPath ?? '.'}
             defaultIsGit={activeProject?.isGit ?? true}
+            defaultSourceKind={activeProject?.sourceKind ?? 'local_dir'}
+            defaultDriver={activeProject?.defaultDriver ?? 'local_worktree'}
+            {...(activeProject?.repoUrl ? { defaultRepoUrl: activeProject.repoUrl } : {})}
+            driverCapabilities={driverCapabilities}
             {...(activeProject?.name ? { activeProjectName: activeProject.name } : {})}
             {...(topbarBranch ? { worktreeBranch: topbarBranch } : {})}
             availableHarnesses={availableHarnesses}

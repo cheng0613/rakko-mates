@@ -86,6 +86,8 @@ export interface WorkspaceNodePort {
   listProjects: PortMethod;
   registerProject: PortMethod;
   removeProject: PortMethod;
+  getDriverCapabilities: PortMethod;
+  prepareWorkspaceRun: PortMethod;
   listDirectory: PortMethod;
   readFilePreview: PortMethod;
   createWorktree: PortMethod;
@@ -127,6 +129,7 @@ export interface SessionRuntimePort {
   appendEvent: PortMethod;
   listEvents: PortMethod;
   resolveApproval: PortMethod;
+  askAsyncQuestion: PortMethod;
   answerAsyncQuestion: PortMethod;
   listRuntimeVersions: PortMethod;
   setActiveRuntimeVersion: PortMethod;

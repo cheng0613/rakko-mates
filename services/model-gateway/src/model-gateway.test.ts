@@ -12,6 +12,7 @@ import {
   encodeClientResponse,
   encodeUpstreamRequest,
   resolveModelPricing,
+  translateOpenAiChatRequestForProtocol,
   type CanonicalLlmRequest,
   type CanonicalStreamChunk,
   type ProviderRouteSpec,
@@ -457,5 +458,42 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
     } finally {
       repo.close();
     }
+  });
+
+  it('A2-01: preserves multimodal base64 & URL images across Anthropic and Gemini protocol bridges', () => {
+    const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const reqBody = {
+      model: 'standard',
+      max_completion_tokens: 12000,
+      messages: [
+        { role: 'system', content: 'Be helpful.' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Inspect this screenshot' },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${b64}` } },
+            { type: 'image_url', image_url: { url: 'https://example.com/ui.png' } },
+          ],
+        },
+      ],
+    };
+
+    const anthropic = translateOpenAiChatRequestForProtocol('anthropic-messages', 'claude-sonnet-4', reqBody, true);
+    expect(anthropic.max_tokens).toBe(12000);
+    const aMsgs = anthropic.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    expect(aMsgs[0]?.content).toEqual([
+      { type: 'text', text: 'Inspect this screenshot' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } },
+      { type: 'image', source: { type: 'url', url: 'https://example.com/ui.png' } },
+    ]);
+
+    const gemini = translateOpenAiChatRequestForProtocol('gemini-native', 'gemini-2.5-pro', reqBody, false);
+    const gContents = gemini.contents as Array<{ parts: Array<Record<string, unknown>> }>;
+    expect(gContents[0]?.parts).toEqual([
+      { text: 'Inspect this screenshot' },
+      { inlineData: { mimeType: 'image/png', data: b64 } },
+      { fileData: { fileUri: 'https://example.com/ui.png' } },
+    ]);
+    expect((gemini.generationConfig as { maxOutputTokens?: number }).maxOutputTokens).toBe(12000);
   });
 });

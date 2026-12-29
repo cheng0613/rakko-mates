@@ -1,4 +1,4 @@
-import type { PermissionMode, ReasoningEffort, RuntimeKind } from '@rakko/contracts';
+import type { PermissionMode, ReasoningEffort, RuntimeKind, TurnImageAttachment } from '@rakko/contracts';
 
 export interface AdapterCapabilities {
   supportsSteer: boolean;
@@ -36,6 +36,7 @@ export interface StartAdapterSessionInput {
   proxyAuth?: { baseUrl: string; sessionToken: string };
   policyEndpointUrl?: string;
   forgeEndpointUrl?: string;
+  questionEndpointUrl?: string;
   resumeNativeSessionId?: string;
   startupSignal?: AbortSignal;
 }
@@ -64,7 +65,7 @@ export interface AdapterSessionHandle {
     turnId: string,
     prompt: string,
     onEvent: (event: CanonicalAgentEvent) => void,
-    opts?: { dispatchEpoch?: number },
+    opts?: { dispatchEpoch?: number; images?: TurnImageAttachment[] },
   ): Promise<void>;
   steer?(message: string): Promise<{ accepted: boolean; reason?: string }>;
   compact?(customInstructions?: string): Promise<{ compacted: boolean; summary?: string }>;

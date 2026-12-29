@@ -36,15 +36,15 @@
 > 目标：在不动摇单体零运维体验的前提下，修完所有 P0 真断点、定型「本地 Worktree × 云端容器沙箱」双模工作区、拉齐 Pi 会话深度控制力，并前置 External MCP / Skills / 长期记忆，把产品做到日常可重度使用的企业级桌面 Agent 水准。
 
 ### A1 · 双模工作区底座（本地目录 × 云端 Git 容器沙箱）
-- [ ] **A1-01 · 双模工作区契约与数据模型**：升级 `@rakko/contracts`、`wn_projects`、`wn_worktrees` 与 `sr_sessions`，正式区分项目来源（`sourceKind: 'local_dir' | 'git_repo'`、关联 Git 仓库 URL/分支/Provider）与执行落点（`nodeId` + `workspaceDriver: 'local_worktree' | 'docker_sandbox' | 'cloud_runner' | 'ssh'`）（参考方案 08、11）
-- [ ] **A1-02 · 统一 `WorkspaceDriver` 抽象与双驱动实现**：将 `workspace-node` 的目录浏览、读文件、Diff、Revert、Worktree 与 PTY 统一收口到 `WorkspaceDriver`；实现 `LocalWorktreeDriver`（默认）与 `DockerSandboxDriver`（检测 Docker 可用性、拉仓/挂载隔离运行与清理），接入 `GIT_ASKPASS` 防钓鱼校验与**沙箱内外分层审批**
-- [ ] **A1-03 · 双模工作区选取 UI**：升级「添加项目」弹窗为双 Tab（「本地工作区」与「云端 Git 仓库工作区」），并在输入框底部胶囊栏清晰展示/切换当前执行驱动（`本机目录` / `本机 Worktree` / `容器沙箱`）
+- [x] **A1-01 · 双模工作区契约与数据模型**：升级 `@rakko/contracts`、`wn_projects`、`wn_worktrees` 与 `sr_sessions`，正式区分项目来源（`sourceKind: 'local_dir' | 'git_repo'`、关联 Git 仓库 URL/分支/Provider）与执行落点（`nodeId` + `workspaceDriver: 'local_worktree' | 'docker_sandbox' | 'cloud_runner' | 'ssh'`）（参考方案 08、11）
+- [x] **A1-02 · 统一 `WorkspaceDriver` 抽象与双驱动实现**：将 `workspace-node` 的目录浏览、读文件、Diff、Revert、Worktree 与 PTY 统一收口到 `WorkspaceDriver`；实现 `LocalWorktreeDriver`（默认）与 `DockerSandboxDriver`（检测 Docker 可用性、拉仓/挂载隔离运行与清理），接入 `GIT_ASKPASS` 防钓鱼校验与**沙箱内外分层审批**
+- [x] **A1-03 · 双模工作区选取 UI**：升级「添加项目」弹窗为双 Tab（「本地工作区」与「云端 Git 仓库工作区」），并在输入框底部胶囊栏清晰展示/切换当前执行驱动（`本机目录` / `本机 Worktree` / `容器沙箱`）
 
 ### A2 · P0 真断点全面修补（Module 1 & Module 2 收口）
-- [ ] **A2-01 · 真多模态读图全链路**：打通前端粘贴/拖图 → `SessionRuntimePort.sendTurn(images)` → `PiAdapter` RPC `images` → `model-gateway/protocol-bridge` 三协议多模态消息块保留 + 透传动态 `maxTokens` / `reasoningEffort`（**RT-04**）
-- [ ] **A2-02 · `ask_user_question_async` 接通 Pi 工具链**：在 `rakko-pi-bridge` 正式注册 `ask_user_question_async` 工具与 `solo-daemon` 宿主端点，落库并推送前端异步提问栏，回答后回写结果唤醒/继续 Pi
-- [ ] **A2-03 · Pi 运行时可靠性补全**：修复 `PiRuntimeVersionManager` 脱离 `process.cwd()` 写死的路径解析（按模块根目录/配置解析）；自动读取项目 `AGENTS.md` / `systemAppendix` 注入 Pi；持久化 `sr_approvals` 与补全 6 步启动/崩溃对账（**RT-01、RT-02、SEC-03**）
-- [ ] **A2-04 · Module 2 闭环收口**：Pi 调 `app_pack_draft` 时在聊天气泡自动渲染结构化「应用预览卡 + 一键右侧沙箱打开」；为 `@rakko/app-sdk` 与 `app-sandbox-server` 补齐 `rakko.ai.stream` SSE 流式接口与独立分享态内置访客 BYOK 弹窗（**APP-06、APP-10**）
+- [x] **A2-01 · 真多模态读图全链路**：打通前端粘贴/拖图 → `SessionRuntimePort.sendTurn(images)` → `PiAdapter` RPC `images` → `model-gateway/protocol-bridge` 三协议多模态消息块保留 + 透传动态 `maxTokens` / `reasoningEffort`（**RT-04**）
+- [x] **A2-02 · `ask_user_question_async` 接通 Pi 工具链**：在 `rakko-pi-bridge` 正式注册 `ask_user_question_async` 工具与 `solo-daemon` 宿主端点，落库并推送前端异步提问栏，回答后回写结果唤醒/继续 Pi
+- [x] **A2-03 · Pi 运行时可靠性补全**：修复 `PiRuntimeVersionManager` 脱离 `process.cwd()` 写死的路径解析（按模块根目录/配置解析）；自动读取项目 `AGENTS.md` / `systemAppendix` 注入 Pi；持久化 `sr_approvals` 与补全 6 步启动/崩溃对账（**RT-01、RT-02、SEC-03**）
+- [x] **A2-04 · Module 2 闭环收口**：Pi 调 `app_pack_draft` 时在聊天气泡自动渲染结构化「应用预览卡 + 一键右侧沙箱打开」；为 `@rakko/app-sdk` 与 `app-sandbox-server` 补齐 `rakko.ai.stream` SSE 流式接口与独立分享态内置访客 BYOK 弹窗（**APP-06、APP-10**）
 
 ### A3 · Pi 深度控制力与日常体验（对标 Cindy）
 - [ ] **A3-01 · Auto-Compaction 自动压缩与工作台账**：Token 逼近上下文阈值时自动触发压缩，并提取结构化工作台账（修改文件、执行命令、结论）持久化注入新上下文
