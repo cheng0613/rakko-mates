@@ -506,6 +506,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const chunks: Buffer[] = [];
           for await (const c of req) chunks.push(c as Buffer);
           const reqBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          const rawEffort = req.headers['x-rakko-reasoning-effort'];
+          if (
+            typeof rawEffort === 'string' &&
+            reqBody.reasoning_effort === undefined &&
+            (rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' || rawEffort === 'xhigh')
+          ) {
+            reqBody.reasoning_effort = rawEffort === 'xhigh' ? 'high' : rawEffort;
+          }
           const { token, candidates } = modelGateway.resolveRoutesForProxy(
             rawSessionToken,
             typeof reqBody.model === 'string' ? reqBody.model : undefined,

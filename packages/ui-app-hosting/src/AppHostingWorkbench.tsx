@@ -25,6 +25,8 @@ export interface AppHostingWorkbenchProps {
   theme: 'light' | 'dark';
   sandboxOrigin: string;
   activeAppId?: string | null;
+  externalTab?: 'market' | 'space' | 'publish' | 'manage';
+  launchInSidePanel?: boolean;
   onSelectActiveApp?: (appId: string | null) => void;
   onInstallsChanged?: (installs: HostedAppInstallSummary[]) => void;
   invokeRpc: AppRpcInvoker;
@@ -54,11 +56,17 @@ export function AppHostingWorkbench({
   theme,
   sandboxOrigin,
   activeAppId,
+  externalTab,
+  launchInSidePanel = false,
   onSelectActiveApp,
   onInstallsChanged,
   invokeRpc,
 }: AppHostingWorkbenchProps) {
-  const [tab, setTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
+  const [tab, setTab] = useState<'market' | 'space' | 'publish' | 'manage'>(externalTab ?? 'market');
+
+  useEffect(() => {
+    if (externalTab) setTab(externalTab);
+  }, [externalTab]);
   const [apps, setApps] = useState<HostedAppSummary[]>([]);
   const [installs, setInstalls] = useState<HostedAppInstallSummary[]>([]);
   const [spaces, setSpaces] = useState<AppSpaceSummary[]>([]);
@@ -562,8 +570,8 @@ export function AppHostingWorkbench({
     }
   };
 
-  // ---- View 1: Sandboxed Active Hosted App Stage ----
-  if (activeApp && activeInstall && activeRelease && sandboxOrigin) {
+  // ---- View 1: Inline Sandboxed Active Hosted App Stage (only when NOT launching in side panel) ----
+  if (!launchInSidePanel && activeApp && activeInstall && activeRelease && sandboxOrigin) {
     const latestOnChannel = activeApp.channels[activeInstall.channelFollow];
     const hasUpdate = Boolean(latestOnChannel && latestOnChannel !== activeInstall.installedVersion);
     return (
@@ -643,43 +651,42 @@ export function AppHostingWorkbench({
     );
   }
 
-  // ---- View 2: App Hosting Market, Publish Wizard & Share Control Center ----
+  // ---- View 2: App Hosting Market, Space & Share Control Center (Cindy Warm Aesthetic) ----
   return (
     <div className="rk-app-view">
-      <div className="rk-session-bar">
-        <div className="rk-session-bar-left">
-          <strong>应用托管与分发市场</strong>
-          <span className="rk-badge font-mono">{sandboxOrigin || 'sandbox 待就绪'}</span>
+      <div className="rk-app-page-header">
+        <div>
+          <div className="rk-app-eyebrow">应用插件托管与分发中心</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <strong className="rk-app-page-title">应用托管与分发市场</strong>
+            <span className="rk-pill font-mono">{sandboxOrigin || 'sandbox 待就绪'}</span>
+          </div>
         </div>
-        <div className="rk-session-bar-right">
+        <div className="rk-seg-tabs" role="tablist">
           <button
             type="button"
-            className="rk-capsule"
-            data-accent={tab === 'market' ? 'true' : undefined}
+            className={`rk-seg-tab${tab === 'market' ? ' active' : ''}`}
             onClick={() => setTab('market')}
           >
             市场与已装 ({apps.length})
           </button>
           <button
             type="button"
-            className="rk-capsule"
-            data-accent={tab === 'space' ? 'true' : undefined}
+            className={`rk-seg-tab${tab === 'space' ? ' active' : ''}`}
             onClick={() => setTab('space')}
           >
             Space 与 GitHub/GitLab ({gitBindings.length})
           </button>
           <button
             type="button"
-            className="rk-capsule"
-            data-accent={tab === 'publish' ? 'true' : undefined}
+            className={`rk-seg-tab${tab === 'publish' ? ' active' : ''}`}
             onClick={() => setTab('publish')}
           >
             打包 / 导入
           </button>
           <button
             type="button"
-            className="rk-capsule"
-            data-accent={tab === 'manage' ? 'true' : undefined}
+            className={`rk-seg-tab${tab === 'manage' ? ' active' : ''}`}
             onClick={() => setTab('manage')}
           >
             版本 / 数据 / 分享

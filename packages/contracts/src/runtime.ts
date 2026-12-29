@@ -3,6 +3,9 @@ import { z } from 'zod';
 export const RuntimeKindSchema = z.enum(['pi', 'claude-code', 'codex', 'opencode', 'acp', 'cua-external']);
 export type RuntimeKind = z.infer<typeof RuntimeKindSchema>;
 
+export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const ManagedRuntimeManifestSchema = z.object({
   runtime: z.literal('pi'),
   package: z.string().min(1),
