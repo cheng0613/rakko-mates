@@ -2154,8 +2154,14 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     },
 
     async contextSnapshotDiff(ctx, input) {
+      const projectId = input.projectId.trim();
       const fromSnap = await service.contextSnapshotGet(ctx, { snapshotId: input.fromSnapshotId });
       const toSnap = await service.contextSnapshotGet(ctx, { snapshotId: input.toSnapshotId });
+      if (fromSnap.projectId !== projectId || toSnap.projectId !== projectId) {
+        throw new RakkoError('NOT_FOUND', `Context snapshot does not belong to project "${projectId}"`, {
+          traceId: ctx.traceId,
+        });
+      }
       const allPaths = new Set<string>([...Object.keys(fromSnap.wikiManifest), ...Object.keys(toSnap.wikiManifest)]);
       const wikiChanges: ContextSnapshotDiffItem[] = [];
       for (const p of [...allPaths].sort()) {
@@ -2220,6 +2226,11 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         totalSourcesChecked += 1;
         if (input.asOfSnapshotId) {
           const snap = await service.contextSnapshotGet(ctx, { snapshotId: input.asOfSnapshotId });
+          if (snap.projectId !== projectId) {
+            throw new RakkoError('NOT_FOUND', `Context snapshot "${input.asOfSnapshotId}" not found in project`, {
+              traceId: ctx.traceId,
+            });
+          }
           for (const [pagePath, ver] of Object.entries(snap.wikiManifest)) {
             const rev = repository.getWikiRevision(ctx.workspaceId, projectId, pagePath, ver);
             if (!rev) continue;

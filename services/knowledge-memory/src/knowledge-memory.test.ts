@@ -983,6 +983,29 @@ process.stdin.on('data', (chunk) => {
       expect(reverted.page.version).toBe(3);
       expect(reverted.page.content).toContain('Uses SQLite WAL.');
       expect((await svc.wikiHistory(ctx, { projectId, path: 'wiki/architecture.md' })).map((h) => h.version)).toEqual([3, 2, 1]);
+
+      // 7. Review #5 & #9: Cross-project snapshot isolation + LIKE wildcard escaping in revision search
+      const otherProjectId = 'prj_b26_other';
+      await expect(
+        svc.contextSnapshotDiff(ctx, { projectId: otherProjectId, fromSnapshotId: snap1.id, toSnapshotId: snap2.id }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(
+        svc.projectContextLocate(ctx, { projectId: otherProjectId, query: 'SQLite', asOfSnapshotId: snap1.id }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/tokens.md',
+        title: 'Tokens',
+        content: 'authXtoken should not match underscore search',
+      });
+      const escapedSearch = await svc.projectContextLocate(ctx, {
+        projectId,
+        query: 'auth_token',
+        sources: ['wiki_history'],
+        includeHistory: true,
+      });
+      expect(escapedSearch.hits).toHaveLength(0);
     } finally {
       repo.close();
     }

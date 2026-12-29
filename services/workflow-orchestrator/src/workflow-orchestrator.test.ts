@@ -544,6 +544,23 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
       expect(snapshotsCreated.length).toBeGreaterThanOrEqual(2); // pin_on_run_start + autoSnapshotOnComplete
       expect(streamTopics.some((e) => e.topic === 'workflow.step.updated')).toBe(true);
 
+      // 5b. Review #1 & #2: rejecting paused sub_workflow back to a parent node cancels child & re-runs parent,
+      //     and cancelling a paused parent run cascades cancellation to the active child run!
+      const pausedForReject = await svc.startRun(ctx, { slugOrId: 'master-release', projectId });
+      const rejectChildId = pausedForReject.steps.find((s) => s.nodeId === 'call_qa')?.childRunId!;
+      const rejectedParent = await svc.resolveHumanGate(ctx, {
+        runId: pausedForReject.run.id,
+        decision: 'reject_to_node',
+        targetNodeId: 'call_qa',
+        comment: 'Re-run QA sub-workflow',
+      });
+      expect((await svc.getRun(ctx, { runId: rejectChildId })).run.status).toBe('cancelled');
+      expect(rejectedParent.run.status).toBe('waiting_human');
+
+      const cancelChildId = rejectedParent.steps.filter((s) => s.nodeId === 'call_qa').at(-1)?.childRunId!;
+      await svc.cancelRun(ctx, { runId: rejectedParent.run.id, reason: 'User clicked stop' });
+      expect((await svc.getRun(ctx, { runId: cancelChildId })).run.status).toBe('cancelled');
+
       // 6. Single-node isolated execution with Pin Mock upstream output ($0 upstream cost)
       const single = await svc.runSingleNode(ctx, {
         slugOrId: 'master-release',

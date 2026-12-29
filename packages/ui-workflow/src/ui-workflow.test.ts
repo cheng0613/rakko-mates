@@ -6,6 +6,7 @@ import {
   createStarterLoopForgeDsl,
   dslToReactFlow,
   dslToYamlText,
+  stableStringify,
   yamlTextToDsl,
 } from './index.js';
 
@@ -76,5 +77,10 @@ describe('@rakko/ui-workflow (B2-04 · UX-04 / SVC-08)', () => {
     expect(nodes[0]!.data.overlayBadges).toEqual(['+2 Skill', '+1 MCP', '+1 Plugin', 'Wiki ×1', '写回 Wiki']);
     expect(nodes[1]!.data.subtitle).toBe('↳ qa-smoke v2');
     expect(nodes[1]!.data.highlighted).toBe(true);
+
+    // Review #7: stableStringify ignores object key ordering and undefined fields
+    expect(stableStringify({ b: 2, a: { y: 1, x: 0 }, u: undefined })).toBe(
+      stableStringify({ a: { x: 0, y: 1 }, b: 2 }),
+    );
   });
 });

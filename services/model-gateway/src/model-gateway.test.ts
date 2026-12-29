@@ -444,7 +444,7 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
 
       const { sessionToken } = await svc2.issueSessionToken(ctx, {
         sessionId: 'ses_proxy_1',
-        allowedGroups: ['standard', 'expert'],
+        allowedGroups: ['fast', 'standard', 'expert'],
       });
       const resolvedStd = svc2.resolveRouteForProxy(sessionToken, 'standard');
       expect(resolvedStd.route.apiKey).toBe('sk-super-secret-encrypted-key');
@@ -452,6 +452,19 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       const resolvedExp = svc2.resolveRouteForProxy(sessionToken, 'expert');
       expect(resolvedExp.route.modelId).toBe('claude-opus-4');
       expect(resolvedExp.route.protocol).toBe('anthropic-messages');
+
+      // Review #4: Updating global 'all' provider later must NEVER hijack group-specific 'expert' override!
+      await svc2.saveProviderConfig(ctx, {
+        providerId: 'global-fallback',
+        modelGroup: 'all',
+        protocol: 'openai-chat',
+        baseUrl: 'http://127.0.0.1:9997/v1',
+        apiKey: 'sk-global-key',
+        modelId: 'gpt-4o-global',
+      });
+      expect(svc2.resolveRouteForProxy(sessionToken, 'expert').route.modelId).toBe('claude-opus-4');
+      expect(svc2.resolveRouteForProxy(sessionToken, 'fast').route.modelId).toBe('gpt-4o-global');
+      await svc2.deleteProviderConfig(ctx, { providerId: 'global-fallback' });
 
       await svc2.deleteProviderConfig(ctx, { providerId: 'expert-claude' });
       expect(await svc2.listProviderConfigs(ctx)).toHaveLength(1);
