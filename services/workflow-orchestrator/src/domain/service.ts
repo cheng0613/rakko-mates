@@ -1,0 +1,1406 @@
+import { execFile } from 'node:child_process';
+import { z } from 'zod';
+import {
+  HumanGateDecisionSchema,
+  ID_PREFIXES,
+  RakkoError,
+  WorkflowDslV1Schema,
+  WorkflowVisibilitySchema,
+  createPrefixedId,
+  usdToMicros,
+  type CallContext,
+  type HumanGateDecision,
+  type RequestContext,
+  type TeamBlueprintRecord,
+  type TeammateRecord,
+  type WorkflowDslV1,
+  type WorkflowNode,
+  type WorkflowRecord,
+  type WorkflowRunRecord,
+  type WorkflowStepRunRecord,
+  type WorkflowVisibility,
+} from '@rakko/contracts';
+import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
+import {
+  computeDownstreamNodes,
+  computeUpstreamAncestors,
+  evaluateEdgeCondition,
+  evaluateSafeTemplate,
+  guardNestedCall,
+  validateWorkflowGraph,
+} from '@rakko/state-machines';
+import { WorkflowOrchestratorRepository } from '../db/repository.js';
+import { workflowDslToYaml, yamlToWorkflowDsl } from '../dsl-yaml.js';
+
+/** Cross-service runtime hooks injected by assembly shell (solo-daemon or HttpRpcTransport). Zero cross-service imports! */
+export interface WorkflowRuntimeDeps {
+  resolveTeammate?(ctx: RequestContext, slug: string): Promise<TeammateRecord | null>;
+  resolveTeamBlueprint?(ctx: RequestContext, slug: string): Promise<TeamBlueprintRecord | null>;
+  runAgentNode?(
+    ctx: RequestContext,
+    input: {
+      runId: string;
+      nodeId: string;
+      prompt: string;
+      workingDir: string;
+      projectId?: string;
+      teammate?: TeammateRecord | null;
+      modelGroup?: string;
+      callContext: CallContext;
+    },
+  ): Promise<{ text: string; output?: unknown; costMicros?: number; sessionId?: string; previewAssetUris?: string[] }>;
+  runOrcaTeamNode?(
+    ctx: RequestContext,
+    input: {
+      runId: string;
+      nodeId: string;
+      goal: string;
+      workingDir: string;
+      projectId?: string;
+      teamBlueprintSlug?: string;
+      blueprint?: TeamBlueprintRecord | null;
+      initialTasks?: unknown[];
+      callContext: CallContext;
+    },
+  ): Promise<{ teamId: string; summary: string; worktreeBranches?: string[]; costMicros?: number }>;
+  runShellCommand?(
+    ctx: RequestContext,
+    input: { command: string; cwd: string; timeoutSec?: number },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  runHttpRequest?(
+    ctx: RequestContext,
+    input: { url: string; method?: string; headers?: Record<string, string>; body?: unknown },
+  ): Promise<{ status: number; ok: boolean; body: unknown }>;
+  runMcpTool?(
+    ctx: RequestContext,
+    input: { serverId: string; toolName: string; arguments?: Record<string, unknown> },
+  ): Promise<unknown>;
+  runCuaAction?(
+    ctx: RequestContext,
+    input: { runId: string; nodeId: string; prompt: string; url?: string },
+  ): Promise<{ status: string; screenshots?: string[]; extractedData?: unknown }>;
+  putProjectAsset?(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      name: string;
+      textContent: string;
+      sourceRunId: string;
+      sourceNodeId: string;
+      indexInKb?: boolean;
+    },
+  ): Promise<{ id: string; uri: string }>;
+  extractPreviewToSandbox?(
+    ctx: RequestContext,
+    input: {
+      runId: string;
+      nodeId: string;
+      projectId?: string;
+      title: string;
+      htmlContent: string;
+    },
+  ): Promise<{ previewUrl: string; appId?: string; assetUri?: string }>;
+}
+
+export interface WorkflowOrchestratorServiceOptions {
+  repository: WorkflowOrchestratorRepository;
+  runtime?: WorkflowRuntimeDeps;
+  eventBus?: EventBus;
+  onRunStreamEvent?: (runId: string, topic: string, data: unknown) => void;
+}
+
+export interface WorkflowRunDetail {
+  run: WorkflowRunRecord;
+  steps: WorkflowStepRunRecord[];
+}
+
+export interface WorkflowOrchestratorService {
+  readonly repository: WorkflowOrchestratorRepository;
+  saveWorkflow(
+    ctx: RequestContext,
+    input: {
+      definition?: WorkflowDslV1 | undefined;
+      yaml?: string | undefined;
+      name?: string | undefined;
+      visibility?: WorkflowVisibility | undefined;
+      publish?: boolean | undefined;
+    },
+  ): Promise<{ workflow: WorkflowRecord; yaml: string }>;
+  listWorkflows(
+    ctx: RequestContext,
+    input?: { includeAllVersions?: boolean | undefined },
+  ): Promise<WorkflowRecord[]>;
+  getWorkflow(
+    ctx: RequestContext,
+    input: { slugOrId: string; version?: number | undefined },
+  ): Promise<{ workflow: WorkflowRecord; yaml: string }>;
+  deleteWorkflow(ctx: RequestContext, input: { slugOrId: string }): Promise<{ deleted: boolean }>;
+  publishWorkflow(ctx: RequestContext, input: { workflowId: string }): Promise<WorkflowRecord>;
+  validateWorkflow(
+    ctx: RequestContext,
+    input: { definition?: WorkflowDslV1 | undefined; yaml?: string | undefined },
+  ): Promise<{ valid: true; topoOrder: string[]; definition: WorkflowDslV1; yaml: string }>;
+  setDefaultVersion(ctx: RequestContext, input: { slug: string; version: number }): Promise<WorkflowRecord>;
+
+  startRun(
+    ctx: RequestContext,
+    input: {
+      slugOrId: string;
+      version?: number | undefined;
+      inputs?: Record<string, unknown> | undefined;
+      projectId?: string | undefined;
+      workingDir?: string | undefined;
+      workspaceRunId?: string | undefined;
+      budgetCapMicros?: number | undefined;
+    },
+  ): Promise<WorkflowRunDetail>;
+  getRun(ctx: RequestContext, input: { runId: string }): Promise<WorkflowRunDetail>;
+  listRuns(
+    ctx: RequestContext,
+    input?: { workflowSlug?: string | undefined; limit?: number | undefined },
+  ): Promise<WorkflowRunRecord[]>;
+  cancelRun(ctx: RequestContext, input: { runId: string; reason?: string | undefined }): Promise<WorkflowRunDetail>;
+  resumeRun(
+    ctx: RequestContext,
+    input: { runId: string; recoverCancelledSiblings?: boolean | undefined; extraBudgetMicros?: number | undefined },
+  ): Promise<WorkflowRunDetail>;
+  resolveHumanGate(
+    ctx: RequestContext,
+    input: {
+      runId: string;
+      nodeId?: string | undefined;
+      decision: HumanGateDecision;
+      targetNodeId?: string | undefined;
+      comment?: string | undefined;
+      formData?: Record<string, unknown> | undefined;
+    },
+  ): Promise<WorkflowRunDetail>;
+  rejectToNode(
+    ctx: RequestContext,
+    input: { runId: string; targetNodeId: string; reason?: string | undefined },
+  ): Promise<WorkflowRunDetail>;
+  replayFromNode(
+    ctx: RequestContext,
+    input: {
+      parentRunId: string;
+      fromNodeId: string;
+      overrideConfig?: Record<string, unknown> | undefined;
+      overrideInputs?: Record<string, unknown> | undefined;
+    },
+  ): Promise<WorkflowRunDetail>;
+  bindWorkspaceRun(
+    ctx: RequestContext,
+    input: { runId: string; workingDir?: string | undefined; workspaceRunId?: string | undefined },
+  ): Promise<WorkflowRunRecord>;
+}
+
+async function defaultShellExec(command: string, cwd: string, timeoutSec = 120): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const isWin = process.platform === 'win32';
+    const file = isWin ? (process.env.ComSpec || 'cmd.exe') : 'sh';
+    const args = isWin ? ['/d', '/s', '/c', command] : ['-c', command];
+    execFile(
+      file,
+      args,
+      { cwd, timeout: timeoutSec * 1000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ exitCode: 0, stdout: String(stdout), stderr: String(stderr) });
+          return;
+        }
+        const code = typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code?: unknown }).code) : 1;
+        resolve({ exitCode: code === 0 ? 1 : code, stdout: String(stdout), stderr: String(stderr || err.message) });
+      },
+    );
+  });
+}
+
+function validateSimpleOutputSchema(output: unknown, schema: Record<string, unknown> | undefined): string | null {
+  if (!schema) return null;
+  if (schema.type === 'object') {
+    if (!output || typeof output !== 'object' || Array.isArray(output)) {
+      return 'Expected JSON object output';
+    }
+    const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+    const obj = output as Record<string, unknown>;
+    for (const key of required) {
+      if (!(key in obj) || obj[key] === undefined) {
+        return `Missing required output field "${key}"`;
+      }
+    }
+  }
+  return null;
+}
+
+export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServiceOptions): WorkflowOrchestratorService {
+  const { repository, eventBus, onRunStreamEvent } = opts;
+  const runtime: WorkflowRuntimeDeps = opts.runtime ?? {};
+  const cancelledRuns = new Set<string>();
+
+  const emitRunUpdated = (ctx: RequestContext, run: WorkflowRunRecord, currentStepIds: string[]) => {
+    const payload = {
+      runId: run.id,
+      status: run.status,
+      currentStepIds,
+      spentMicros: run.spentMicros,
+    };
+    onRunStreamEvent?.(run.id, 'workflow.run.updated', payload);
+    if (eventBus) {
+      void eventBus.publish({
+        eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+        topic: 'workflow.run.updated',
+        aggregateId: run.id,
+        aggregateVersion: run.updatedAtMs,
+        orgId: ctx.orgId,
+        workspaceId: run.workspaceId,
+        traceId: ctx.traceId,
+        occurredAt: Date.now(),
+        payload,
+      });
+    }
+  };
+
+  const emitHumanGateWaiting = (
+    ctx: RequestContext,
+    run: WorkflowRunRecord,
+    stepRunId: string,
+    approverRoles: string[],
+  ) => {
+    const payload = { runId: run.id, stepRunId, approverRoles };
+    onRunStreamEvent?.(run.id, 'workflow.human_gate.waiting', payload);
+    if (eventBus) {
+      void eventBus.publish({
+        eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+        topic: 'workflow.human_gate.waiting',
+        aggregateId: run.id,
+        aggregateVersion: run.updatedAtMs,
+        orgId: ctx.orgId,
+        workspaceId: run.workspaceId,
+        traceId: ctx.traceId,
+        occurredAt: Date.now(),
+        payload,
+      });
+    }
+  };
+
+  const getRunOrThrow = (ctx: RequestContext, runId: string): WorkflowRunRecord => {
+    const run = repository.getRunById(runId);
+    if (!run || run.workspaceId !== ctx.workspaceId) {
+      throw new RakkoError('NOT_FOUND', `Workflow run "${runId}" not found`, { traceId: ctx.traceId });
+    }
+    return run;
+  };
+
+  const buildTemplateScope = (run: WorkflowRunRecord, latestSteps: Map<string, WorkflowStepRunRecord>): Record<string, unknown> => {
+    const nodesScope: Record<string, unknown> = {};
+    for (const [nodeId, step] of latestSteps.entries()) {
+      nodesScope[nodeId] = {
+        status: step.status,
+        output: step.output ?? {},
+        error: step.error,
+        previewAssetUris: step.previewAssetUris,
+      };
+    }
+    return {
+      inputs: run.inputs,
+      nodes: nodesScope,
+      env: {
+        WORKSPACE_ID: run.workspaceId,
+        PROJECT_ID: run.projectId ?? '',
+        WORKING_DIR: run.workingDir,
+        RUN_ID: run.id,
+      },
+    };
+  };
+
+  /** Executes one workflow node with retry, safe templating, budget accounting, and LoopForge artifact/preview hooks. */
+  const executeSingleNode = async (
+    ctx: RequestContext,
+    run: WorkflowRunRecord,
+    node: WorkflowNode,
+    latestSteps: Map<string, WorkflowStepRunRecord>,
+  ): Promise<WorkflowStepRunRecord> => {
+    const prevAttempt = latestSteps.get(node.id)?.attempt ?? 0;
+    const retryCfg = (node.config.retry as { maxAttempts?: number; backoffMs?: number } | undefined) ?? {};
+    const maxAttempts = Math.max(1, Math.min(5, Number(retryCfg.maxAttempts ?? 1)));
+    const scope = buildTemplateScope(run, latestSteps);
+    const resolvedConfig = evaluateSafeTemplate(node.config, scope) as Record<string, unknown>;
+
+    // human_gate suspends execution immediately without consuming compute
+    if (node.type === 'human_gate') {
+      const step = repository.insertStepRun({
+        runId: run.id,
+        nodeId: node.id,
+        nodeType: node.type,
+        attempt: prevAttempt + 1,
+        status: 'waiting_human',
+        input: resolvedConfig,
+        previewAssetUris: [],
+        costMicros: 0,
+        startedAtMs: Date.now(),
+      });
+      const updatedRun = repository.updateRun(run.id, {
+        status: 'waiting_human',
+        pendingGateNodeId: node.id,
+        updatedAtMs: Date.now(),
+      })!;
+      emitHumanGateWaiting(
+        ctx,
+        updatedRun,
+        step.id,
+        Array.isArray(resolvedConfig.approverRoles) ? (resolvedConfig.approverRoles as string[]) : ['owner', 'admin'],
+      );
+      return step;
+    }
+
+    let lastStep: WorkflowStepRunRecord | undefined;
+    for (let localTry = 1; localTry <= maxAttempts; localTry += 1) {
+      const attemptNum = prevAttempt + localTry;
+      const startedAtMs = Date.now();
+      const step = repository.insertStepRun({
+        runId: run.id,
+        nodeId: node.id,
+        nodeType: node.type,
+        attempt: attemptNum,
+        status: 'running',
+        input: resolvedConfig,
+        previewAssetUris: [],
+        costMicros: 0,
+        startedAtMs,
+      });
+      emitRunUpdated(ctx, run, [node.id]);
+
+      const callContext: CallContext = {
+        rootRunId: run.rootRunId,
+        callStackDepth: run.callStackDepth,
+        maxCallDepth: run.definitionSnapshot.limits.maxCallDepth,
+        budgetCapMicros: run.budgetCapMicros,
+      };
+
+      try {
+        // Hard budget check before starting paid nodes (WT-05)
+        const latestRun = repository.getRunById(run.id)!;
+        if (latestRun.budgetCapMicros > 0 && latestRun.spentMicros >= latestRun.budgetCapMicros) {
+          throw new RakkoError(
+            'BUDGET_CAP_EXCEEDED',
+            `Workflow run "${run.id}" exhausted budget (${latestRun.spentMicros} >= ${latestRun.budgetCapMicros} micros)`,
+          );
+        }
+
+        let output: unknown = {};
+        let costMicros = 0;
+        const previewAssetUris: string[] = [];
+        const newPreviewUrls: string[] = [];
+
+        if (node.type === 'teammate_agent') {
+          const slug = typeof resolvedConfig.teammateSlug === 'string' ? resolvedConfig.teammateSlug : '';
+          const teammate = slug && runtime.resolveTeammate ? await runtime.resolveTeammate(ctx, slug) : null;
+          const prompt = typeof resolvedConfig.prompt === 'string' ? resolvedConfig.prompt : String(node.label ?? node.id);
+          if (!runtime.runAgentNode) {
+            output = { text: `[Simulated agent ${slug || 'default'}] ${prompt}`, simulated: true };
+          } else {
+            const res = await runtime.runAgentNode(ctx, {
+              runId: run.id,
+              nodeId: node.id,
+              prompt,
+              workingDir: run.workingDir,
+              ...(run.projectId ? { projectId: run.projectId } : {}),
+              teammate,
+              ...(typeof resolvedConfig.modelGroup === 'string' ? { modelGroup: resolvedConfig.modelGroup } : {}),
+              callContext,
+            });
+            costMicros = res.costMicros ?? 0;
+            output = res.output ?? { text: res.text, sessionId: res.sessionId };
+            if (res.previewAssetUris) previewAssetUris.push(...res.previewAssetUris);
+          }
+
+          // Optional JSON output schema verification
+          const schemaErr = validateSimpleOutputSchema(
+            output,
+            resolvedConfig.outputSchema as Record<string, unknown> | undefined,
+          );
+          if (schemaErr) {
+            throw new RakkoError('INVALID_PARAMS', `Output schema validation failed: ${schemaErr}`);
+          }
+
+          // Optional project asset archiving (B0 asset:// bridge)
+          if (run.projectId && runtime.putProjectAsset && typeof resolvedConfig.saveAsAssetName === 'string') {
+            const textContent = typeof output === 'string' ? output : JSON.stringify(output, null, 2);
+            const asset = await runtime.putProjectAsset(ctx, {
+              projectId: run.projectId,
+              name: resolvedConfig.saveAsAssetName,
+              textContent,
+              sourceRunId: run.id,
+              sourceNodeId: node.id,
+              indexInKb: Boolean(resolvedConfig.indexInKb),
+            });
+            previewAssetUris.push(asset.uri);
+            if (output && typeof output === 'object' && !Array.isArray(output)) {
+              (output as Record<string, unknown>).assetUri = asset.uri;
+            }
+          }
+        } else if (node.type === 'orca_team') {
+          const childCapUsd = typeof resolvedConfig.budgetCapUsd === 'number' ? resolvedConfig.budgetCapUsd : undefined;
+          const guardedCtx = guardNestedCall(callContext, {
+            spentMicros: latestRun.spentMicros,
+            ...(childCapUsd !== undefined ? { childBudgetCapMicros: usdToMicros(childCapUsd) } : {}),
+          });
+          const bpSlug = typeof resolvedConfig.teamBlueprintSlug === 'string' ? resolvedConfig.teamBlueprintSlug : undefined;
+          const blueprint =
+            bpSlug && runtime.resolveTeamBlueprint ? await runtime.resolveTeamBlueprint(ctx, bpSlug) : null;
+          const goal = typeof resolvedConfig.goal === 'string' ? resolvedConfig.goal : String(node.label ?? node.id);
+          const initialTasks = Array.isArray(resolvedConfig.initialTasksExpr)
+            ? resolvedConfig.initialTasksExpr
+            : Array.isArray(resolvedConfig.initialTasks)
+              ? resolvedConfig.initialTasks
+              : undefined;
+
+          if (!runtime.runOrcaTeamNode) {
+            output = { teamId: 'tm_simulated', summary: `Simulated Orca team for: ${goal}`, worktreeBranches: [] };
+          } else {
+            const res = await runtime.runOrcaTeamNode(ctx, {
+              runId: run.id,
+              nodeId: node.id,
+              goal,
+              workingDir: run.workingDir,
+              ...(run.projectId ? { projectId: run.projectId } : {}),
+              ...(bpSlug ? { teamBlueprintSlug: bpSlug } : {}),
+              blueprint,
+              ...(initialTasks ? { initialTasks } : {}),
+              callContext: guardedCtx,
+            });
+            costMicros = res.costMicros ?? 0;
+            output = {
+              teamId: res.teamId,
+              summary: res.summary,
+              worktreeBranches: res.worktreeBranches ?? [],
+            };
+          }
+        } else if (node.type === 'deterministic') {
+          const kind = String(resolvedConfig.kind ?? 'script');
+          if (kind === 'script' || kind === 'shell' || kind === 'git') {
+            const command = String(resolvedConfig.command ?? '').trim();
+            if (!command) throw new RakkoError('INVALID_PARAMS', `Deterministic ${kind} node requires "command"`);
+            const timeoutSec = typeof resolvedConfig.timeoutSec === 'number' ? resolvedConfig.timeoutSec : 120;
+            const execRes = runtime.runShellCommand
+              ? await runtime.runShellCommand(ctx, { command, cwd: run.workingDir, timeoutSec })
+              : await defaultShellExec(command, run.workingDir, timeoutSec);
+            output = execRes;
+            // LoopForge deterministic exit-code gate!
+            if (execRes.exitCode !== 0 && !resolvedConfig.allowNonZeroExit) {
+              throw new RakkoError(
+                'CONFLICT',
+                `Script exited with code ${execRes.exitCode}: ${(execRes.stderr || execRes.stdout).slice(0, 400)}`,
+              );
+            }
+          } else if (kind === 'http') {
+            const url = String(resolvedConfig.url ?? '').trim();
+            if (!url) throw new RakkoError('INVALID_PARAMS', 'Deterministic http node requires "url"');
+            const method = typeof resolvedConfig.method === 'string' ? resolvedConfig.method : 'GET';
+            const headers = (resolvedConfig.headers as Record<string, string> | undefined) ?? undefined;
+            const res = runtime.runHttpRequest
+              ? await runtime.runHttpRequest(ctx, {
+                  url,
+                  method,
+                  ...(headers ? { headers } : {}),
+                  ...(resolvedConfig.body !== undefined ? { body: resolvedConfig.body } : {}),
+                })
+              : await (async () => {
+                  const r = await fetch(url, {
+                    method,
+                    ...(headers ? { headers } : {}),
+                    ...(resolvedConfig.body !== undefined
+                      ? { body: typeof resolvedConfig.body === 'string' ? resolvedConfig.body : JSON.stringify(resolvedConfig.body) }
+                      : {}),
+                  });
+                  const text = await r.text();
+                  let body: unknown = text;
+                  try {
+                    body = JSON.parse(text);
+                  } catch {
+                    // keep text
+                  }
+                  return { status: r.status, ok: r.ok, body };
+                })();
+            output = res;
+            if (!res.ok && !resolvedConfig.allowHttpError) {
+              throw new RakkoError('CONFLICT', `HTTP request failed with status ${res.status}`);
+            }
+          } else if (kind === 'mcp') {
+            if (!runtime.runMcpTool) throw new RakkoError('INTERNAL_ERROR', 'MCP runtime hook is not configured');
+            const serverId = String(resolvedConfig.serverId ?? '');
+            const toolName = String(resolvedConfig.toolName ?? resolvedConfig.tool ?? '');
+            output = await runtime.runMcpTool(ctx, {
+              serverId,
+              toolName,
+              ...(resolvedConfig.args && typeof resolvedConfig.args === 'object'
+                ? { arguments: resolvedConfig.args as Record<string, unknown> }
+                : {}),
+            });
+          } else if (kind === 'asset_put') {
+            if (!run.projectId || !runtime.putProjectAsset) {
+              throw new RakkoError('INVALID_PARAMS', 'asset_put node requires projectId and project asset hub');
+            }
+            const name = String(resolvedConfig.name ?? `${node.id}.txt`);
+            const textContent = String(resolvedConfig.content ?? '');
+            const asset = await runtime.putProjectAsset(ctx, {
+              projectId: run.projectId,
+              name,
+              textContent,
+              sourceRunId: run.id,
+              sourceNodeId: node.id,
+              indexInKb: Boolean(resolvedConfig.indexInKb),
+            });
+            previewAssetUris.push(asset.uri);
+            output = { assetId: asset.id, assetUri: asset.uri };
+          } else if (kind === 'preview_extract') {
+            const htmlContent = String(resolvedConfig.htmlContent ?? resolvedConfig.html ?? '');
+            const title = String(resolvedConfig.title ?? node.label ?? node.id);
+            if (!htmlContent.trim()) {
+              throw new RakkoError('INVALID_PARAMS', 'preview_extract node requires htmlContent');
+            }
+            if (runtime.extractPreviewToSandbox) {
+              const prev = await runtime.extractPreviewToSandbox(ctx, {
+                runId: run.id,
+                nodeId: node.id,
+                ...(run.projectId ? { projectId: run.projectId } : {}),
+                title,
+                htmlContent,
+              });
+              newPreviewUrls.push(prev.previewUrl);
+              if (prev.assetUri) previewAssetUris.push(prev.assetUri);
+              output = prev;
+            } else {
+              output = { previewUrl: `about:blank#${node.id}`, htmlLength: htmlContent.length };
+            }
+          } else {
+            throw new RakkoError('INVALID_PARAMS', `Unsupported deterministic kind "${kind}"`);
+          }
+        } else if (node.type === 'control') {
+          output = {
+            kind: resolvedConfig.kind ?? 'pass',
+            passed: true,
+            branch: resolvedConfig.branch ?? 'default',
+            mergedInputs: resolvedConfig.inputs ?? null,
+          };
+        } else if (node.type === 'cua_action') {
+          const prompt = String(resolvedConfig.prompt ?? node.label ?? node.id);
+          if (runtime.runCuaAction) {
+            output = await runtime.runCuaAction(ctx, {
+              runId: run.id,
+              nodeId: node.id,
+              prompt,
+              ...(typeof resolvedConfig.url === 'string' ? { url: resolvedConfig.url } : {}),
+            });
+          } else {
+            output = { status: 'skipped_cua_pending_b3', note: 'Lightweight browser_cdp driver lands in Stage B3-01' };
+          }
+        } else if (node.type === 'dify_app') {
+          throw new RakkoError(
+            'NOT_FOUND',
+            'DifyWorkflowAdapter is an optional Stage D extension and is not enabled in this workspace',
+          );
+        }
+
+        const finished = repository.updateStepRun(step.id, {
+          status: 'succeeded',
+          output,
+          previewAssetUris,
+          costMicros,
+          finishedAtMs: Date.now(),
+        })!;
+
+        // Accumulate spent micros & preview URLs/assets on the run record
+        const curRun = repository.getRunById(run.id)!;
+        const nextSpent = curRun.spentMicros + costMicros;
+        const nextPreviewUrls = [...new Set([...curRun.previewUrls, ...newPreviewUrls])];
+        const nextPreviewAssets = [...new Set([...curRun.previewAssetUris, ...previewAssetUris])];
+        repository.updateRun(run.id, {
+          spentMicros: nextSpent,
+          previewUrls: nextPreviewUrls,
+          previewAssetUris: nextPreviewAssets,
+          updatedAtMs: Date.now(),
+        });
+
+        emitRunUpdated(ctx, repository.getRunById(run.id)!, [node.id]);
+        return finished;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errCode = err instanceof RakkoError ? err.code : 'INTERNAL_ERROR';
+
+        // Hard guardrails (CALL_DEPTH_EXCEEDED / BUDGET_CAP_EXCEEDED) never silently retry!
+        if (errCode === 'CALL_DEPTH_EXCEEDED' || errCode === 'BUDGET_CAP_EXCEEDED') {
+          const failed = repository.updateStepRun(step.id, {
+            status: errCode === 'BUDGET_CAP_EXCEEDED' ? 'waiting_human' : 'failed',
+            error: `[${errCode}] ${errMsg}`,
+            finishedAtMs: Date.now(),
+          })!;
+          throw err;
+        }
+
+        const isLast = localTry >= maxAttempts;
+        lastStep = repository.updateStepRun(step.id, {
+          status: isLast ? 'failed' : 'retrying',
+          error: errMsg,
+          finishedAtMs: Date.now(),
+        })!;
+        if (!isLast) {
+          const backoffMs = Math.min(5000, Math.max(0, Number(retryCfg.backoffMs ?? 50)));
+          if (backoffMs > 0) await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+
+        // Check node-level onError policy
+        const onError = String(resolvedConfig.onError ?? 'fail_run');
+        if (onError === 'continue_with_fallback') {
+          return repository.updateStepRun(step.id, {
+            status: 'skipped',
+            output: resolvedConfig.fallbackOutput ?? { fallback: true, error: errMsg },
+            error: errMsg,
+            finishedAtMs: Date.now(),
+          })!;
+        }
+        return lastStep;
+      }
+    }
+
+    return lastStep!;
+  };
+
+  /** Drives the DAG forward until completion, waiting_human pause, cancellation, or unrecoverable failure. */
+  const driveRun = async (ctx: RequestContext, runId: string): Promise<WorkflowRunDetail> => {
+    let run = getRunOrThrow(ctx, runId);
+    const dsl = run.definitionSnapshot;
+    const nodeById = new Map(dsl.nodes.map((n) => [n.id, n]));
+    const incomingEdges = new Map<string, Array<{ from: string; condition?: string }>>();
+    for (const n of dsl.nodes) incomingEdges.set(n.id, []);
+    for (const e of dsl.edges) {
+      if (e.condition?.startsWith('loop:')) continue;
+      incomingEdges.get(e.to)?.push({ from: e.from, ...(e.condition ? { condition: e.condition } : {}) });
+    }
+
+    let stepsExecutedThisDrive = 0;
+    const maxSteps = dsl.limits.maxSteps;
+
+    repository.updateRun(run.id, {
+      status: 'running',
+      pendingGateNodeId: null,
+      error: null,
+      finishedAtMs: null,
+      updatedAtMs: Date.now(),
+    });
+
+    while (true) {
+      if (cancelledRuns.has(run.id)) {
+        cancelledRuns.delete(run.id);
+        repository.updateRun(run.id, {
+          status: 'cancelled',
+          finishedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        });
+        break;
+      }
+
+      run = repository.getRunById(run.id)!;
+      const latestMap = repository.getLatestStepMap(run.id);
+
+      // Pause immediately if any step is waiting_human
+      const waitingStep = [...latestMap.values()].find((s) => s.status === 'waiting_human');
+      if (waitingStep) {
+        repository.updateRun(run.id, {
+          status: 'waiting_human',
+          pendingGateNodeId: waitingStep.nodeId,
+          updatedAtMs: Date.now(),
+        });
+        break;
+      }
+
+      // Compute all ready nodes whose incoming non-loop edges are all satisfied
+      const readyNodes: WorkflowNode[] = [];
+      let blockedByUnroutedFailure: WorkflowStepRunRecord | undefined;
+
+      for (const node of dsl.nodes) {
+        const cur = latestMap.get(node.id);
+        // Skip already-terminal nodes (succeeded, skipped, failed, waiting_human, cancelled)
+        if (cur && cur.status !== 'queued' && cur.status !== 'retrying') {
+          continue;
+        }
+        const inEdges = incomingEdges.get(node.id) ?? [];
+        if (inEdges.length === 0) {
+          readyNodes.push(node);
+          continue;
+        }
+
+        let allParentsDone = true;
+        let anyEdgeMatched = false;
+        let allRequiredEdgesMatched = true;
+        for (const edge of inEdges) {
+          const pStep = latestMap.get(edge.from);
+          if (!pStep || pStep.status === 'queued' || pStep.status === 'running' || pStep.status === 'retrying') {
+            allParentsDone = false;
+            break;
+          }
+          const decision =
+            pStep.output && typeof pStep.output === 'object' && 'decision' in (pStep.output as Record<string, unknown>)
+              ? String((pStep.output as Record<string, unknown>).decision)
+              : undefined;
+          const matched = evaluateEdgeCondition(edge.condition, {
+            status: pStep.status,
+            ...(decision ? { decision } : {}),
+            output: pStep.output,
+          });
+          if (matched) {
+            anyEdgeMatched = true;
+          } else {
+            allRequiredEdgesMatched = false;
+          }
+        }
+        if (allParentsDone && anyEdgeMatched && (allRequiredEdgesMatched || inEdges.some((e) => e.condition))) {
+          readyNodes.push(node);
+        }
+      }
+
+      if (readyNodes.length === 0) {
+        // Check if any node failed without an error edge handling it
+        for (const step of latestMap.values()) {
+          if (step.status === 'failed') {
+            const hasHandledErrorOut = dsl.edges.some(
+              (e) =>
+                e.from === step.nodeId &&
+                e.condition?.includes('failed') &&
+                latestMap.get(e.to)?.status === 'succeeded',
+            );
+            if (!hasHandledErrorOut) {
+              blockedByUnroutedFailure = step;
+              break;
+            }
+          }
+        }
+        if (blockedByUnroutedFailure) {
+          const failedRun = repository.updateRun(run.id, {
+            status: 'failed',
+            error: blockedByUnroutedFailure.error ?? `Node "${blockedByUnroutedFailure.nodeId}" failed`,
+            finishedAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+          })!;
+          emitRunUpdated(ctx, failedRun, [blockedByUnroutedFailure.nodeId]);
+        } else {
+          const doneRun = repository.updateRun(run.id, {
+            status: 'succeeded',
+            finishedAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+          })!;
+          emitRunUpdated(ctx, doneRun, []);
+        }
+        break;
+      }
+
+      if (stepsExecutedThisDrive + readyNodes.length > maxSteps) {
+        repository.updateRun(run.id, {
+          status: 'failed',
+          error: `Workflow exceeded maxSteps limit (${maxSteps})`,
+          finishedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        });
+        break;
+      }
+
+      // Run all ready parallel branches concurrently!
+      try {
+        const results = await Promise.all(
+          readyNodes.map((node) => executeSingleNode(ctx, run, node, latestMap)),
+        );
+        stepsExecutedThisDrive += results.length;
+
+        // If any branch hit waiting_human, pause cleanly
+        const gateStep = results.find((r) => r.status === 'waiting_human');
+        if (gateStep) {
+          break;
+        }
+      } catch (err) {
+        const errCode = err instanceof RakkoError ? err.code : 'INTERNAL_ERROR';
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (errCode === 'BUDGET_CAP_EXCEEDED') {
+          // Freeze into waiting_human so Admin can top up budget and resume without losing progress (WT-05)
+          const paused = repository.updateRun(run.id, {
+            status: 'waiting_human',
+            error: errMsg,
+            updatedAtMs: Date.now(),
+          })!;
+          emitHumanGateWaiting(ctx, paused, paused.id, ['owner', 'admin']);
+          break;
+        }
+        const failed = repository.updateRun(run.id, {
+          status: 'failed',
+          error: `[${errCode}] ${errMsg}`,
+          finishedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        })!;
+        emitRunUpdated(ctx, failed, []);
+        // Re-throw CALL_DEPTH_EXCEEDED so callers can assert hard guardrail directly when nested!
+        if (errCode === 'CALL_DEPTH_EXCEEDED') {
+          throw err;
+        }
+        break;
+      }
+    }
+
+    // Sanity check unused variable
+    void nodeById;
+    return {
+      run: repository.getRunById(runId)!,
+      steps: repository.listStepRuns(runId),
+    };
+  };
+
+  const service: WorkflowOrchestratorService = {
+    repository,
+
+    async saveWorkflow(ctx, input) {
+      let dsl: WorkflowDslV1;
+      if (input.yaml) {
+        dsl = yamlToWorkflowDsl(input.yaml);
+      } else if (input.definition) {
+        dsl = WorkflowDslV1Schema.parse(input.definition);
+        validateWorkflowGraph(dsl);
+      } else {
+        throw new RakkoError('INVALID_PARAMS', 'Either definition or yaml is required', { traceId: ctx.traceId });
+      }
+      const slug = dsl.metadata.slug;
+      const name = input.name?.trim() || dsl.metadata.name || slug;
+      const visibility = input.visibility ?? dsl.metadata.visibility ?? 'workspace';
+      const saved = repository.saveWorkflow({
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        slug,
+        name,
+        driver: 'rakko_native',
+        status: input.publish ? 'published' : 'draft',
+        visibility,
+        definition: dsl,
+        createdBy: ctx.actorUserId,
+        nowMs: Date.now(),
+      });
+      return { workflow: saved, yaml: workflowDslToYaml(saved.definition) };
+    },
+
+    async listWorkflows(ctx, input) {
+      return repository.listWorkflows(ctx.workspaceId, {
+        ...(input?.includeAllVersions ? { includeAllVersions: true } : {}),
+      });
+    },
+
+    async getWorkflow(ctx, input) {
+      const wf =
+        repository.getWorkflowById(input.slugOrId) ??
+        repository.getWorkflowBySlug(ctx.workspaceId, input.slugOrId, input.version);
+      if (!wf || wf.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Workflow "${input.slugOrId}" not found`, { traceId: ctx.traceId });
+      }
+      return { workflow: wf, yaml: workflowDslToYaml(wf.definition) };
+    },
+
+    async deleteWorkflow(ctx, input) {
+      return { deleted: repository.deleteWorkflow(ctx.workspaceId, input.slugOrId) };
+    },
+
+    async publishWorkflow(ctx, input) {
+      const wf = repository.getWorkflowById(input.workflowId);
+      if (!wf || wf.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Workflow "${input.workflowId}" not found`, { traceId: ctx.traceId });
+      }
+      validateWorkflowGraph(wf.definition);
+      return repository.updateWorkflowStatus(wf.id, 'published', Date.now())!;
+    },
+
+    async validateWorkflow(_ctx, input) {
+      const dsl = input.yaml
+        ? yamlToWorkflowDsl(input.yaml)
+        : WorkflowDslV1Schema.parse(input.definition);
+      const topoOrder = validateWorkflowGraph(dsl);
+      return { valid: true, topoOrder, definition: dsl, yaml: workflowDslToYaml(dsl) };
+    },
+
+    async setDefaultVersion(ctx, input) {
+      const updated = repository.setDefaultWorkflowVersion(ctx.workspaceId, input.slug, input.version, Date.now());
+      if (!updated) {
+        throw new RakkoError('NOT_FOUND', `Workflow "${input.slug}" v${input.version} not found`, { traceId: ctx.traceId });
+      }
+      return updated;
+    },
+
+    async startRun(ctx, input) {
+      const wf =
+        repository.getWorkflowById(input.slugOrId) ??
+        repository.getWorkflowBySlug(ctx.workspaceId, input.slugOrId, input.version);
+      if (!wf || wf.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Workflow "${input.slugOrId}" not found`, { traceId: ctx.traceId });
+      }
+      validateWorkflowGraph(wf.definition);
+
+      // Enforce nested CallContext depth & budget cap (WT-05)
+      let callStackDepth = 0;
+      let rootRunId = '';
+      let budgetCapMicros = input.budgetCapMicros ?? usdToMicros(wf.definition.limits.maxBudgetUsd);
+      if (ctx.callContext) {
+        const guarded = guardNestedCall(ctx.callContext, {
+          childBudgetCapMicros: budgetCapMicros,
+        });
+        callStackDepth = guarded.callStackDepth;
+        rootRunId = guarded.rootRunId;
+        if (guarded.budgetCapMicros !== undefined) {
+          budgetCapMicros = guarded.budgetCapMicros;
+        }
+      }
+
+      // Apply default inputs from DSL spec
+      const mergedInputs: Record<string, unknown> = {};
+      for (const [k, spec] of Object.entries(wf.definition.inputs)) {
+        if (spec.default !== undefined) mergedInputs[k] = spec.default;
+      }
+      Object.assign(mergedInputs, input.inputs ?? {});
+
+      const now = Date.now();
+      const runId = createPrefixedId(ID_PREFIXES.workflowRun, now);
+      repository.createRun({
+        id: runId,
+        workspaceId: ctx.workspaceId,
+        workflowId: wf.id,
+        workflowSlug: wf.slug,
+        workflowVersion: wf.version,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+        workingDir: input.workingDir ?? '.',
+        ...(input.workspaceRunId ? { workspaceRunId: input.workspaceRunId } : {}),
+        rootRunId: rootRunId || runId,
+        callStackDepth,
+        actorUserId: ctx.actorUserId,
+        status: 'queued',
+        inputs: mergedInputs,
+        definitionSnapshot: wf.definition,
+        budgetCapMicros,
+        spentMicros: 0,
+        previewUrls: [],
+        previewAssetUris: [],
+        startedAtMs: now,
+      });
+
+      return driveRun(ctx, runId);
+    },
+
+    async getRun(ctx, input) {
+      const run = getRunOrThrow(ctx, input.runId);
+      return { run, steps: repository.listStepRuns(run.id) };
+    },
+
+    async listRuns(ctx, input) {
+      return repository.listRuns(ctx.workspaceId, {
+        ...(input?.workflowSlug ? { workflowSlug: input.workflowSlug } : {}),
+        ...(input?.limit ? { limit: input.limit } : {}),
+      });
+    },
+
+    async cancelRun(ctx, input) {
+      const run = getRunOrThrow(ctx, input.runId);
+      cancelledRuns.add(run.id);
+      const latestMap = repository.getLatestStepMap(run.id);
+      const now = Date.now();
+      for (const step of latestMap.values()) {
+        if (step.status === 'running' || step.status === 'waiting_human' || step.status === 'queued') {
+          repository.updateStepRun(step.id, {
+            status: 'cancelled',
+            error: input.reason ?? 'Cancelled by user',
+            finishedAtMs: now,
+          });
+        }
+      }
+      const updated = repository.updateRun(run.id, {
+        status: 'cancelled',
+        pendingGateNodeId: null,
+        error: input.reason ?? 'Cancelled by user',
+        finishedAtMs: now,
+        updatedAtMs: now,
+      })!;
+      emitRunUpdated(ctx, updated, []);
+      return { run: updated, steps: repository.listStepRuns(run.id) };
+    },
+
+    async resumeRun(ctx, input) {
+      const run = getRunOrThrow(ctx, input.runId);
+      const now = Date.now();
+      const latestMap = repository.getLatestStepMap(run.id);
+
+      // Optional budget top-up when resuming from BUDGET_CAP_EXCEEDED freeze
+      if (input.extraBudgetMicros && input.extraBudgetMicros > 0) {
+        repository.updateRun(run.id, {
+          budgetCapMicros: run.budgetCapMicros + input.extraBudgetMicros,
+          error: null,
+          updatedAtMs: now,
+        });
+        for (const step of latestMap.values()) {
+          if (step.status === 'waiting_human' && step.nodeType !== 'human_gate') {
+            repository.updateStepRun(step.id, { status: 'queued', error: null, finishedAtMs: null });
+          }
+        }
+      }
+
+      // LoopForge single-branch recovery: restore cancelled/failed/interrupted steps to queued while keeping succeeded Checkpoints!
+      for (const step of latestMap.values()) {
+        if (
+          step.status === 'running' ||
+          step.status === 'failed' ||
+          (input.recoverCancelledSiblings !== false && step.status === 'cancelled')
+        ) {
+          repository.insertStepRun({
+            runId: run.id,
+            nodeId: step.nodeId,
+            nodeType: step.nodeType,
+            attempt: step.attempt + 1,
+            status: 'queued',
+            previewAssetUris: [],
+            costMicros: 0,
+            startedAtMs: now,
+          });
+        }
+      }
+
+      return driveRun(ctx, run.id);
+    },
+
+    async resolveHumanGate(ctx, input) {
+      const run = getRunOrThrow(ctx, input.runId);
+      const gateNodeId = input.nodeId ?? run.pendingGateNodeId;
+      if (!gateNodeId) {
+        throw new RakkoError('CONFLICT', `Run "${run.id}" has no pending human_gate`, { traceId: ctx.traceId });
+      }
+      const latestMap = repository.getLatestStepMap(run.id);
+      const gateStep = latestMap.get(gateNodeId);
+      if (!gateStep || gateStep.status !== 'waiting_human') {
+        throw new RakkoError('CONFLICT', `Node "${gateNodeId}" is not waiting for human approval`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      if (input.decision === 'reject_to_node') {
+        if (!input.targetNodeId) {
+          throw new RakkoError('INVALID_PARAMS', 'reject_to_node requires targetNodeId', { traceId: ctx.traceId });
+        }
+        return service.rejectToNode(ctx, {
+          runId: run.id,
+          targetNodeId: input.targetNodeId,
+          ...(input.comment ? { reason: input.comment } : {}),
+        });
+      }
+
+      const now = Date.now();
+      if (input.decision === 'reject_fail') {
+        repository.updateStepRun(gateStep.id, {
+          status: 'failed',
+          output: { decision: 'rejected', comment: input.comment ?? '' },
+          error: input.comment ?? 'Rejected at human gate',
+          finishedAtMs: now,
+        });
+        const failed = repository.updateRun(run.id, {
+          status: 'failed',
+          pendingGateNodeId: null,
+          error: input.comment ?? 'Rejected at human gate',
+          finishedAtMs: now,
+          updatedAtMs: now,
+        })!;
+        emitRunUpdated(ctx, failed, [gateNodeId]);
+        return { run: failed, steps: repository.listStepRuns(run.id) };
+      }
+
+      // Approved -> mark gate succeeded and resume downstream!
+      repository.updateStepRun(gateStep.id, {
+        status: 'succeeded',
+        output: {
+          decision: 'approved',
+          approvedBy: ctx.actorUserId,
+          comment: input.comment ?? '',
+          ...(input.formData ? { formData: input.formData } : {}),
+        },
+        finishedAtMs: now,
+      });
+      repository.updateRun(run.id, { pendingGateNodeId: null, updatedAtMs: now });
+      return driveRun(ctx, run.id);
+    },
+
+    async rejectToNode(ctx, input) {
+      const run = getRunOrThrow(ctx, input.runId);
+      const dsl = run.definitionSnapshot;
+      const targetExists = dsl.nodes.some((n) => n.id === input.targetNodeId);
+      if (!targetExists) {
+        throw new RakkoError('NOT_FOUND', `Target rework node "${input.targetNodeId}" not found in workflow`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      // Compute ONLY the rework subgraph downstream from targetNodeId; untouched sibling branches stay succeeded!
+      const reworkNodes = computeDownstreamNodes(dsl, input.targetNodeId);
+      const latestMap = repository.getLatestStepMap(run.id);
+      const now = Date.now();
+
+      for (const nodeId of reworkNodes) {
+        const cur = latestMap.get(nodeId);
+        const nodeDef = dsl.nodes.find((n) => n.id === nodeId)!;
+        if (cur) {
+          repository.insertStepRun({
+            runId: run.id,
+            nodeId,
+            nodeType: nodeDef.type,
+            attempt: cur.attempt + 1,
+            status: 'queued',
+            previewAssetUris: [],
+            costMicros: 0,
+            startedAtMs: now,
+          });
+        }
+      }
+
+      // Preserve workingDir and inject rework feedback into run inputs!
+      const nextInputs = {
+        ...run.inputs,
+        __rework: {
+          targetNodeId: input.targetNodeId,
+          rejectedFromNodeId: run.pendingGateNodeId ?? null,
+          reason: input.reason ?? 'Rework requested at human gate',
+          atMs: now,
+        },
+      };
+      repository.updateRun(run.id, {
+        inputs: nextInputs,
+        pendingGateNodeId: null,
+        error: null,
+        updatedAtMs: now,
+      });
+
+      return driveRun(ctx, run.id);
+    },
+
+    async replayFromNode(ctx, input) {
+      const parentRun = getRunOrThrow(ctx, input.parentRunId);
+      const parentDsl = parentRun.definitionSnapshot;
+      const targetNode = parentDsl.nodes.find((n) => n.id === input.fromNodeId);
+      if (!targetNode) {
+        throw new RakkoError('NOT_FOUND', `Replay node "${input.fromNodeId}" not found in parent run`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      // Optional config override on the replayed node only
+      const nextDsl: WorkflowDslV1 = {
+        ...parentDsl,
+        nodes: parentDsl.nodes.map((n) =>
+          n.id === input.fromNodeId && input.overrideConfig
+            ? { ...n, config: { ...n.config, ...input.overrideConfig } }
+            : n,
+        ),
+      };
+
+      const ancestors = computeUpstreamAncestors(nextDsl, input.fromNodeId);
+      const parentSteps = repository.getLatestStepMap(parentRun.id);
+      const now = Date.now();
+      const newRunId = createPrefixedId(ID_PREFIXES.workflowRun, now);
+
+      repository.createRun({
+        id: newRunId,
+        workspaceId: parentRun.workspaceId,
+        workflowId: parentRun.workflowId,
+        workflowSlug: parentRun.workflowSlug,
+        workflowVersion: parentRun.workflowVersion,
+        ...(parentRun.projectId ? { projectId: parentRun.projectId } : {}),
+        workingDir: parentRun.workingDir,
+        ...(parentRun.workspaceRunId ? { workspaceRunId: parentRun.workspaceRunId } : {}),
+        parentRunId: parentRun.id,
+        replayFromNodeId: input.fromNodeId,
+        rootRunId: newRunId,
+        callStackDepth: 0,
+        actorUserId: ctx.actorUserId,
+        status: 'queued',
+        inputs: { ...parentRun.inputs, ...(input.overrideInputs ?? {}) },
+        definitionSnapshot: nextDsl,
+        budgetCapMicros: parentRun.budgetCapMicros,
+        spentMicros: 0,
+        previewUrls: [],
+        previewAssetUris: [],
+        startedAtMs: now,
+      });
+
+      // WT-04: Zero-cost shallow copy of all strictly upstream succeeded Checkpoints!
+      for (const ancId of ancestors) {
+        const prev = parentSteps.get(ancId);
+        if (prev && prev.status === 'succeeded') {
+          repository.insertStepRun({
+            runId: newRunId,
+            nodeId: prev.nodeId,
+            nodeType: prev.nodeType,
+            attempt: 1,
+            status: 'succeeded',
+            reusedFromStepId: prev.id,
+            input: prev.input,
+            output: prev.output,
+            previewAssetUris: prev.previewAssetUris,
+            costMicros: 0, // Strictly $0 reused Checkpoint!
+            startedAtMs: now,
+            finishedAtMs: now,
+          });
+        }
+      }
+
+      return driveRun(ctx, newRunId);
+    },
+
+    async bindWorkspaceRun(ctx, input) {
+      const run = getRunOrThrow(ctx, input.runId);
+      return repository.updateRun(run.id, {
+        ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+        ...(input.workspaceRunId !== undefined ? { workspaceRunId: input.workspaceRunId } : {}),
+        updatedAtMs: Date.now(),
+      })!;
+    },
+  };
+
+  return service;
+}
+
+export function registerWorkflowOrchestratorEndpoints(
+  registry: ServiceRegistry,
+  service: WorkflowOrchestratorService,
+): void {
+  registry.register('workflow-orchestrator', 'saveWorkflow', (ctx, raw) => {
+    const input = z
+      .object({
+        definition: WorkflowDslV1Schema.optional(),
+        yaml: z.string().optional(),
+        name: z.string().optional(),
+        visibility: WorkflowVisibilitySchema.optional(),
+        publish: z.boolean().optional(),
+      })
+      .parse(raw);
+    return service.saveWorkflow(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'listWorkflows', (ctx, raw) => {
+    const input = z.object({ includeAllVersions: z.boolean().optional() }).optional().parse(raw);
+    return service.listWorkflows(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'getWorkflow', (ctx, raw) => {
+    const input = z.object({ slugOrId: z.string().min(1), version: z.number().int().positive().optional() }).parse(raw);
+    return service.getWorkflow(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'deleteWorkflow', (ctx, raw) => {
+    const input = z.object({ slugOrId: z.string().min(1) }).parse(raw);
+    return service.deleteWorkflow(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'publishWorkflow', (ctx, raw) => {
+    const input = z.object({ workflowId: z.string().min(1) }).parse(raw);
+    return service.publishWorkflow(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'validateWorkflow', (ctx, raw) => {
+    const input = z
+      .object({ definition: WorkflowDslV1Schema.optional(), yaml: z.string().optional() })
+      .parse(raw);
+    return service.validateWorkflow(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'setDefaultVersion', (ctx, raw) => {
+    const input = z.object({ slug: z.string().min(1), version: z.number().int().positive() }).parse(raw);
+    return service.setDefaultVersion(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'startRun', (ctx, raw) => {
+    const input = z
+      .object({
+        slugOrId: z.string().min(1),
+        version: z.number().int().positive().optional(),
+        inputs: z.record(z.unknown()).optional(),
+        projectId: z.string().optional(),
+        workingDir: z.string().optional(),
+        workspaceRunId: z.string().optional(),
+        budgetCapMicros: z.number().int().nonnegative().optional(),
+      })
+      .parse(raw);
+    return service.startRun(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'getRun', (ctx, raw) => {
+    const input = z.object({ runId: z.string().min(1) }).parse(raw);
+    return service.getRun(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'listRuns', (ctx, raw) => {
+    const input = z
+      .object({ workflowSlug: z.string().optional(), limit: z.number().int().positive().max(100).optional() })
+      .optional()
+      .parse(raw);
+    return service.listRuns(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'cancelRun', (ctx, raw) => {
+    const input = z.object({ runId: z.string().min(1), reason: z.string().optional() }).parse(raw);
+    return service.cancelRun(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'resumeRun', (ctx, raw) => {
+    const input = z
+      .object({
+        runId: z.string().min(1),
+        recoverCancelledSiblings: z.boolean().optional(),
+        extraBudgetMicros: z.number().int().positive().optional(),
+      })
+      .parse(raw);
+    return service.resumeRun(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'resolveHumanGate', (ctx, raw) => {
+    const input = z
+      .object({
+        runId: z.string().min(1),
+        nodeId: z.string().optional(),
+        decision: HumanGateDecisionSchema,
+        targetNodeId: z.string().optional(),
+        comment: z.string().optional(),
+        formData: z.record(z.unknown()).optional(),
+      })
+      .parse(raw);
+    return service.resolveHumanGate(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'rejectToNode', (ctx, raw) => {
+    const input = z
+      .object({
+        runId: z.string().min(1),
+        targetNodeId: z.string().min(1),
+        reason: z.string().optional(),
+      })
+      .parse(raw);
+    return service.rejectToNode(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'replayFromNode', (ctx, raw) => {
+    const input = z
+      .object({
+        parentRunId: z.string().min(1),
+        fromNodeId: z.string().min(1),
+        overrideConfig: z.record(z.unknown()).optional(),
+        overrideInputs: z.record(z.unknown()).optional(),
+      })
+      .parse(raw);
+    return service.replayFromNode(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'bindWorkspaceRun', (ctx, raw) => {
+    const input = z
+      .object({
+        runId: z.string().min(1),
+        workingDir: z.string().optional(),
+        workspaceRunId: z.string().optional(),
+      })
+      .parse(raw);
+    return service.bindWorkspaceRun(ctx, input);
+  });
+}

@@ -83,6 +83,12 @@ import {
   type OrcaCoordinatorService,
 } from '@rakko/service-orca-coordinator';
 import {
+  WorkflowOrchestratorRepository,
+  createWorkflowOrchestratorService,
+  registerWorkflowOrchestratorEndpoints,
+  type WorkflowOrchestratorService,
+} from '@rakko/service-workflow-orchestrator';
+import {
   CONTAINER_AGENT_DIR,
   CONTAINER_PI_ROOT,
   CONTAINER_WORKSPACE_DIR,
@@ -128,6 +134,7 @@ export interface SoloDaemonHandle {
   readonly workspaceNode: WorkspaceNodeService;
   readonly sessionRuntime: SessionRuntimeService;
   readonly orcaCoordinator: OrcaCoordinatorService;
+  readonly workflowOrchestrator: WorkflowOrchestratorService;
   readonly appHosting: AppHostingService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
@@ -242,6 +249,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   registerModelGatewayEndpoints(registry, modelGateway);
 
+  let workflowOrchestratorRef: WorkflowOrchestratorService | null = null;
   const knowledgeMemoryRepo = new KnowledgeMemoryRepository(db.db);
   const knowledgeMemory = createKnowledgeMemoryService({
     repository: knowledgeMemoryRepo,
@@ -249,6 +257,35 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     ...(opts.dataDir ? { memoryRootDir: path.join(opts.dataDir, 'memory') } : {}),
     ...(opts.dataDir ? { assetsRootDir: path.join(opts.dataDir, 'project-assets') } : {}),
     eventBus,
+    onScheduleFire: async (ctx, sched, payload) => {
+      const cfg = sched.actionConfig;
+      if (sched.actionKind === 'run_workflow' && workflowOrchestratorRef) {
+        const slugOrId = String(cfg.workflowSlug ?? cfg.slugOrId ?? '');
+        if (!slugOrId) throw new RakkoError('INVALID_PARAMS', 'Schedule actionConfig requires workflowSlug');
+        const res = await workflowOrchestratorRef.startRun(ctx, {
+          slugOrId,
+          inputs: {
+            ...(cfg.inputs && typeof cfg.inputs === 'object' ? (cfg.inputs as Record<string, unknown>) : {}),
+            ...(payload.webhookPayload !== undefined ? { webhookPayload: payload.webhookPayload } : {}),
+            fireKey: payload.fireKey,
+          },
+          ...(typeof cfg.projectId === 'string' ? { projectId: cfg.projectId } : {}),
+          ...(typeof cfg.workingDir === 'string' ? { workingDir: cfg.workingDir } : {}),
+        });
+        return `workflowRun=${res.run.id} (${res.run.status})`;
+      }
+      if (sched.actionKind === 'create_session') {
+        const prompt = String(cfg.prompt ?? `Scheduled run: ${sched.name}`);
+        const s = await sessionRuntime.createSession(ctx, {
+          title: sched.name,
+          workingDir: typeof cfg.workingDir === 'string' ? cfg.workingDir : '.',
+          ...(typeof cfg.projectId === 'string' ? { projectId: cfg.projectId } : {}),
+        });
+        void sessionRuntime.sendTurn(ctx, { sessionId: s.id, prompt }).catch(() => {});
+        return `session=${s.id}`;
+      }
+      return `scheduled:${sched.actionKind}`;
+    },
   });
   registerKnowledgeMemoryEndpoints(registry, knowledgeMemory);
 
@@ -429,6 +466,21 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     for (const [ws, subs] of clientSubs) {
       for (const [subscriptionId, channel] of subs) {
         if (channel.kind === 'orca_team' && channel.teamId === teamId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic,
+            data,
+          });
+        }
+      }
+    }
+  };
+
+  const emitWorkflowRunEvent = (runId: string, topic: string, data: unknown) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'workflow_run' && channel.runId === runId) {
           sendFrame(ws, {
             type: 'stream.event',
             subscriptionId,
@@ -682,6 +734,181 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   orcaCoordinatorRef = orcaCoordinator;
   registerOrcaCoordinatorEndpoints(registry, orcaCoordinator);
+
+  // Stage B2-01: LoopForge-style Workflow Orchestrator wired via runtime hooks + OrchestrationBridgePort
+  const workflowRepo = new WorkflowOrchestratorRepository(db.db);
+  const workflowOrchestrator = createWorkflowOrchestratorService({
+    repository: workflowRepo,
+    eventBus,
+    onRunStreamEvent: (runId, topic, data) => emitWorkflowRunEvent(runId, topic, data),
+    runtime: {
+      resolveTeammate: async (ctx, slug) => identityTeam.getTeammate(ctx, { slugOrId: slug }).catch(() => null),
+      resolveTeamBlueprint: async (ctx, slug) => identityTeam.getTeamBlueprint(ctx, { slugOrId: slug }).catch(() => null),
+      runAgentNode: async (ctx, input) => {
+        const routes = [
+          input.modelGroup ?? input.teammate?.modelPolicy.primaryRoute ?? 'standard',
+          ...(input.teammate?.modelPolicy.fallbackRoutes ?? []),
+        ];
+        const persona = input.teammate?.personaPrompt
+          ? `[Teammate: ${input.teammate.displayName} (${input.teammate.slug})]\n${input.teammate.personaPrompt}\n\n`
+          : '';
+        let lastErr: unknown;
+        for (const group of routes) {
+          try {
+            const ses = await sessionRuntime.createSession(ctx, {
+              title: `SOP ${input.nodeId}`,
+              harness: input.teammate?.defaultHarness ?? 'pi',
+              modelGroup: group,
+              permissionMode: input.teammate?.permissionMode ?? 'workspace-write',
+              workingDir: input.workingDir,
+              ...(input.projectId ? { projectId: input.projectId } : {}),
+            });
+            const turn = await sessionRuntime.sendTurn(ctx, {
+              sessionId: ses.id,
+              prompt: `${persona}${input.prompt}`,
+            });
+            return { text: turn.text, sessionId: ses.id, costMicros: 0 };
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        throw lastErr ?? new RakkoError('INTERNAL_ERROR', `All model routes failed for node "${input.nodeId}"`);
+      },
+      runOrcaTeamNode: async (ctx, input) => {
+        const leadSes = await sessionRuntime.createSession(ctx, {
+          title: `SOP Orca · ${input.nodeId}`,
+          harness: 'pi',
+          modelGroup: 'standard',
+          permissionMode: 'workspace-write',
+          workingDir: input.workingDir,
+          ...(input.projectId ? { projectId: input.projectId } : {}),
+        });
+        const started = await orcaCoordinator.startTeam(ctx, {
+          leadSessionId: leadSes.id,
+          title: `SOP ${input.nodeId}`,
+          workingDir: input.workingDir,
+          ...(input.projectId ? { projectId: input.projectId } : {}),
+        });
+        const memberSpecs =
+          input.blueprint && input.blueprint.members.length > 0
+            ? input.blueprint.members.flatMap((m) =>
+                Array.from({ length: m.count }, (_, idx) => ({
+                  role: m.teammateSlug,
+                  label: m.label ? `${m.label}${m.count > 1 ? `-${idx + 1}` : ''}` : `${m.teammateSlug}-${idx + 1}`,
+                  harness: 'pi' as RuntimeKind,
+                  worktreeMode: m.worktreeMode ?? 'shared_root',
+                  ...(m.overridePermission ? { permissionMode: m.overridePermission } : {}),
+                  initialTask: input.goal,
+                })),
+              )
+            : [
+                {
+                  role: 'developer',
+                  label: 'sop-worker-1',
+                  harness: 'pi' as RuntimeKind,
+                  worktreeMode: 'shared_root' as const,
+                  initialTask: input.goal,
+                },
+              ];
+        const created = await orcaCoordinator.createWorkers(ctx, {
+          teamId: started.team.id,
+          workers: memberSpecs,
+        });
+        return {
+          teamId: started.team.id,
+          summary: `Started Orca team ${started.team.id} with ${created.created.length} worker(s) for goal: ${input.goal}`,
+          worktreeBranches: created.created
+            .map((c) => c.worker.worktreeBranch)
+            .filter((b): b is string => Boolean(b)),
+          costMicros: 0,
+        };
+      },
+      runMcpTool: async (ctx, input) =>
+        knowledgeMemory.mcpCallTool(ctx, {
+          serverId: input.serverId,
+          toolName: input.toolName,
+          ...(input.arguments ? { arguments: input.arguments } : {}),
+        }),
+      putProjectAsset: async (ctx, input) => {
+        const asset = await knowledgeMemory.assetPut(ctx, {
+          projectId: input.projectId,
+          name: input.name,
+          kind: 'artifact',
+          textContent: input.textContent,
+          sourceRunId: input.sourceRunId,
+          sourceNodeId: input.sourceNodeId,
+          ...(input.indexInKb ? { indexInKb: true } : {}),
+        });
+        return { id: asset.id, uri: asset.uri };
+      },
+      extractPreviewToSandbox: async (ctx, input) => {
+        const slug = `sop-${input.nodeId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${input.runId.slice(-6).toLowerCase()}`;
+        const draft = await appHosting.forgePackDraft(ctx, {
+          manifest: {
+            manifestVersion: 1,
+            slug,
+            name: input.title,
+            version: '0.1.0',
+            description: `LoopForge SOP Preview (${input.runId}/${input.nodeId})`,
+            entry: 'index.html',
+            surfaces: ['sidebar'],
+            capabilities: {},
+          },
+          files: { 'index.html': input.htmlContent },
+          channel: 'draft',
+          devDraftReload: true,
+        });
+        let assetUri: string | undefined;
+        if (input.projectId) {
+          const asset = await knowledgeMemory.assetPut(ctx, {
+            projectId: input.projectId,
+            name: `${slug}.html`,
+            kind: 'artifact',
+            mimeType: 'text/html',
+            textContent: input.htmlContent,
+            sourceRunId: input.runId,
+            sourceNodeId: input.nodeId,
+          });
+          assetUri = asset.uri;
+        }
+        const origin = sandboxHandle?.origin ?? activeBaseUrl;
+        return {
+          previewUrl: `${origin}/app/${draft.release.id}/?surface=sidebar`,
+          appId: draft.app.id,
+          ...(assetUri ? { assetUri } : {}),
+        };
+      },
+    },
+  });
+  workflowOrchestratorRef = workflowOrchestrator;
+  registerWorkflowOrchestratorEndpoints(registry, workflowOrchestrator);
+
+  // Acyclic OrchestrationBridgePort binding (Spec 07 / AGENTS.md §3)
+  registry.register('orchestration-bridge', 'invokeWorkflowFromOrca', async (ctx, raw) => {
+    const input = raw as { slug: string; inputs?: Record<string, unknown>; workingDir?: string; projectId?: string };
+    const res = await workflowOrchestrator.startRun(ctx, {
+      slugOrId: input.slug,
+      ...(input.inputs ? { inputs: input.inputs } : {}),
+      ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+    });
+    return { runId: res.run.id };
+  });
+  registry.register('orchestration-bridge', 'invokeOrcaFromWorkflow', async (ctx, raw) => {
+    const input = raw as { blueprintSlug?: string; goal: string; workingDir?: string; projectId?: string };
+    const leadSes = await sessionRuntime.createSession(ctx, {
+      title: `Bridge Orca · ${input.goal.slice(0, 32)}`,
+      workingDir: input.workingDir ?? '.',
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+    });
+    const started = await orcaCoordinator.startTeam(ctx, {
+      leadSessionId: leadSes.id,
+      title: input.goal.slice(0, 48),
+      workingDir: input.workingDir ?? '.',
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+    });
+    return { teamId: started.team.id };
+  });
 
   eventBus.subscribe('session.turn.settled', async (ev) => {
     const payload = ev.payload as {
@@ -1635,6 +1862,34 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       return;
     }
 
+    // KM-07: Inbound HMAC-SHA256 verified schedule webhook (/hooks/schedule/:scheduleId)
+    if (req.method === 'POST' && url.pathname.startsWith('/hooks/schedule/')) {
+      const scheduleId = decodeURIComponent(url.pathname.slice('/hooks/schedule/'.length));
+      void (async () => {
+        const traceId = createPrefixedId(ID_PREFIXES.sessionEvent);
+        try {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const sigHeader = String(req.headers['x-rakko-signature'] ?? '');
+          const tsHeader = Number(req.headers['x-rakko-timestamp'] ?? '0');
+          const result = await knowledgeMemory.scheduleTriggerWebhook(db.createRequestContext(traceId), {
+            scheduleId,
+            rawBody,
+            signatureHex: sigHeader,
+            timestampSec: tsHeader,
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result }));
+        } catch (err) {
+          const rk = toRakkoError(err, traceId);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: rk.toPayload() }));
+        }
+      })();
+      return;
+    }
+
     // All /api/* routes require local_access_token (SEC-01)
     if (url.pathname.startsWith('/api/')) {
       const token = extractRequestToken(req, url);
@@ -1799,6 +2054,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               data: snap,
             });
           }
+        } else if (frame.channel.kind === 'workflow_run') {
+          const snap = await workflowOrchestrator
+            .getRun(db.createRequestContext(`tr_sub_${Date.now()}`), { runId: frame.channel.runId })
+            .catch(() => null);
+          if (snap) {
+            sendFrame(ws, {
+              type: 'stream.event',
+              subscriptionId: frame.subscriptionId,
+              topic: 'workflow.run.updated',
+              data: snap,
+            });
+          }
         }
         return;
       }
@@ -1923,6 +2190,9 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     port: opts.sandboxPort ?? (opts.port === 0 || opts.port === undefined ? 0 : port + 1),
     host,
   });
+  if (opts.dataDir) {
+    knowledgeMemory.startSchedulerLoop(() => db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)), 15_000);
+  }
   logger.info('Solo daemon started', { host, port, sandboxPort: sandboxHandle.port, dbPath });
 
   return {
@@ -1940,12 +2210,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     workspaceNode,
     sessionRuntime,
     orcaCoordinator,
+    workflowOrchestrator,
     appHosting,
     registry,
     transport,
     eventBus,
     appendSessionEvent,
     async close() {
+      knowledgeMemory.stopSchedulerLoop();
       for (const ws of wss.clients) {
         ws.terminate();
       }

@@ -78,3 +78,101 @@ export const WorkflowDslV1Schema = z.object({
   edges: z.array(WorkflowEdgeSchema).default([]),
 });
 export type WorkflowDslV1 = z.infer<typeof WorkflowDslV1Schema>;
+
+/** Stage B2-01: LoopForge-style Workflow persistence, Checkpoint Run & Human Gate contracts (Spec 02). */
+export const WorkflowDriverSchema = z.enum(['rakko_native', 'dify_external']);
+export type WorkflowDriver = z.infer<typeof WorkflowDriverSchema>;
+
+export const WorkflowDefinitionStatusSchema = z.enum(['draft', 'published', 'archived']);
+export type WorkflowDefinitionStatus = z.infer<typeof WorkflowDefinitionStatusSchema>;
+
+export const WorkflowRecordSchema = z.object({
+  id: z.string().min(1),
+  orgId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  version: z.number().int().positive(),
+  driver: WorkflowDriverSchema,
+  isDefault: z.boolean(),
+  shadowVersion: z.number().int().positive().optional(),
+  status: WorkflowDefinitionStatusSchema,
+  visibility: WorkflowVisibilitySchema,
+  definition: WorkflowDslV1Schema,
+  createdBy: z.string().min(1),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type WorkflowRecord = z.infer<typeof WorkflowRecordSchema>;
+
+export const WorkflowRunStatusSchema = z.enum([
+  'queued',
+  'running',
+  'waiting_human',
+  'succeeded',
+  'failed',
+  'cancelled',
+]);
+export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
+
+export const WorkflowStepStatusSchema = z.enum([
+  'queued',
+  'running',
+  'waiting_human',
+  'retrying',
+  'succeeded',
+  'failed',
+  'skipped',
+  'cancelled',
+]);
+export type WorkflowStepStatus = z.infer<typeof WorkflowStepStatusSchema>;
+
+export const HumanGateDecisionSchema = z.enum(['approve', 'reject_fail', 'reject_to_node']);
+export type HumanGateDecision = z.infer<typeof HumanGateDecisionSchema>;
+
+export const WorkflowStepRunRecordSchema = z.object({
+  id: z.string().min(1),
+  runId: z.string().min(1),
+  nodeId: z.string().min(1),
+  nodeType: WorkflowNodeTypeSchema,
+  attempt: z.number().int().positive(),
+  status: WorkflowStepStatusSchema,
+  reusedFromStepId: z.string().optional(),
+  input: z.unknown().optional(),
+  output: z.unknown().optional(),
+  error: z.string().optional(),
+  previewAssetUris: z.array(z.string()).default([]),
+  costMicros: z.number().int().nonnegative().default(0),
+  startedAtMs: z.number().int().optional(),
+  finishedAtMs: z.number().int().optional(),
+});
+export type WorkflowStepRunRecord = z.infer<typeof WorkflowStepRunRecordSchema>;
+
+export const WorkflowRunRecordSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  workflowId: z.string().min(1),
+  workflowSlug: z.string().min(1),
+  workflowVersion: z.number().int().positive(),
+  projectId: z.string().optional(),
+  workingDir: z.string().min(1),
+  workspaceRunId: z.string().optional(),
+  parentRunId: z.string().optional(),
+  replayFromNodeId: z.string().optional(),
+  rootRunId: z.string().min(1),
+  callStackDepth: z.number().int().nonnegative(),
+  actorUserId: z.string().min(1),
+  status: WorkflowRunStatusSchema,
+  inputs: z.record(z.unknown()).default({}),
+  definitionSnapshot: WorkflowDslV1Schema,
+  budgetCapMicros: z.number().int().nonnegative(),
+  spentMicros: z.number().int().nonnegative().default(0),
+  previewUrls: z.array(z.string()).default([]),
+  previewAssetUris: z.array(z.string()).default([]),
+  pendingGateNodeId: z.string().optional(),
+  error: z.string().optional(),
+  startedAtMs: z.number().int(),
+  finishedAtMs: z.number().int().optional(),
+  updatedAtMs: z.number().int(),
+});
+export type WorkflowRunRecord = z.infer<typeof WorkflowRunRecordSchema>;

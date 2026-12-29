@@ -75,13 +75,13 @@
 - [x] **B1-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/hold/Steer、Worktree Diff 批注合流、全局顶部铃铛待办聚合（**UX-02、UX-03**）
 
 ### B2 · LoopForge 风格自有 SOP 编排引擎（`services/workflow-orchestrator`）
-- [ ] **B2-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：
+- [x] **B2-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：
   - 7 类节点执行器（`teammate_agent` / `orca_team` / `deterministic(shell/script/http/mcp/git)` / `control` / `human_gate` / `cua_action` / 预留 `dify_app` 槽）、不可变 Run Snapshot、Checkpoint 断点续跑、重试/超时/错误路由（**WT-01 ~ WT-03**）
   - **LoopForge 核心机制**：基于 B0 `asset://` 传递节点上下游产物、确定性 Script/Test 节点退出码卡关、`human_gate` 打回指定上游节点返工（`reject_to_node` 保留工作区）、取消后单分支重跑恢复兄弟分支、Preview 产物提取并直通 Module 2 沙箱展示、对话按 `workspaceRunId` 借用/接管运行中工作区
   - **Replay-from-Node**（上游 Checkpoint `$0` 复用分支重跑，**WT-04**）与 Workflow ↔ Orca 双向嵌套深度（≤3）/预算熔断护栏（**WT-05**）
-- [ ] **B2-02 · AI 数字团队资产化（原 `M3-02`）**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
-- [ ] **B2-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
-- [ ] **B2-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
+- [x] **B2-02 · AI 数字团队资产化（原 `M3-02`）**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
+- [x] **B2-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
+- [x] **B2-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
 
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 - [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）

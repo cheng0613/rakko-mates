@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import '@xyflow/react/dist/style.css';
 import {
   microsToUsd,
   type AttentionInboxItem,
@@ -24,6 +25,9 @@ import {
   type SessionSearchHit,
   type SessionWorkLedger,
   type SidebarTagColor,
+  type TeamBlueprintRecord,
+  type TeammateRecord,
+  type WorkflowRunRecord,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -36,6 +40,7 @@ import {
 } from '@rakko/ui-host-sdk';
 import { AppHostingWorkbench, HostedAppSidePanelRunner } from '@rakko/ui-app-hosting';
 import { OrcaSplitView } from '@rakko/ui-orca';
+import { WorkflowWorkbench } from '@rakko/ui-workflow';
 import {
   SessionWorkbench,
   type AsyncQuestionItem,
@@ -214,7 +219,8 @@ function normalizePathKey(p: string): string {
 
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
-  const [mainView, setMainView] = useState<'session' | 'apps'>('session');
+  const [mainView, setMainView] = useState<'session' | 'workflows' | 'apps'>('session');
+  const [waitingWfRuns, setWaitingWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [appWorkbenchTab, setAppWorkbenchTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [sandboxOrigin, setSandboxOrigin] = useState('');
   const [hostedInstalls, setHostedInstalls] = useState<HostedAppInstallSummary[]>([]);
@@ -346,6 +352,10 @@ export function App() {
   const clientRef = useRef<RakkoWsClient | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
   const unsubOrcaTeamRef = useRef<(() => void) | null>(null);
+  const pendingEventsRef = useRef<StreamEventMessage[]>([]);
+  const flushEventsRafRef = useRef<number | null>(null);
+  const statsRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const approvalsRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -790,6 +800,19 @@ export function App() {
 
   const subscribeToSession = (client: RakkoWsClient, sessionId: string) => {
     unsubRef.current?.();
+    pendingEventsRef.current = [];
+    if (flushEventsRafRef.current !== null) {
+      cancelAnimationFrame(flushEventsRafRef.current);
+      flushEventsRafRef.current = null;
+    }
+    if (statsRefreshTimerRef.current) {
+      clearTimeout(statsRefreshTimerRef.current);
+      statsRefreshTimerRef.current = null;
+    }
+    if (approvalsRefreshTimerRef.current) {
+      clearTimeout(approvalsRefreshTimerRef.current);
+      approvalsRefreshTimerRef.current = null;
+    }
     setEvents([]);
     setStreamingText('');
     setStreamingThinking('');
@@ -799,6 +822,39 @@ export function App() {
       setSessionStats(null);
       return;
     }
+
+    const scheduleStatsRefresh = () => {
+      if (statsRefreshTimerRef.current) clearTimeout(statsRefreshTimerRef.current);
+      statsRefreshTimerRef.current = setTimeout(() => {
+        statsRefreshTimerRef.current = null;
+        if (activeSessionIdRef.current === sessionId && clientRef.current === client) {
+          void refreshSessionStats(client, sessionId);
+        }
+      }, 120);
+    };
+
+    const scheduleApprovalsRefresh = () => {
+      if (approvalsRefreshTimerRef.current) clearTimeout(approvalsRefreshTimerRef.current);
+      approvalsRefreshTimerRef.current = setTimeout(() => {
+        approvalsRefreshTimerRef.current = null;
+        if (clientRef.current === client) {
+          void refreshApprovalsAndQuestions(client);
+        }
+      }, 120);
+    };
+
+    const enqueueCanonicalEvent = (ev: StreamEventMessage) => {
+      pendingEventsRef.current.push(ev);
+      if (flushEventsRafRef.current === null) {
+        flushEventsRafRef.current = requestAnimationFrame(() => {
+          flushEventsRafRef.current = null;
+          const batch = pendingEventsRef.current;
+          if (batch.length === 0) return;
+          pendingEventsRef.current = [];
+          setEvents((prev) => (prev.length === 0 ? batch : [...prev, ...batch]));
+        });
+      }
+    };
 
     void client
       .rpc<LiveRunState>('session-runtime.getSessionRunState', { sessionId })
@@ -844,7 +900,7 @@ export function App() {
             chunk.toolName === 'archive_worker' ||
             chunk.toolName === 'end_team'
           ) {
-            void refreshOrcaState(client, sessionId);
+            scheduleStatsRefresh();
           }
         } else if (chunk.type === 'turn.completed' || chunk.type === 'turn.interrupted' || chunk.type === 'turn.failed') {
           setIsStreaming(false);
@@ -869,14 +925,14 @@ export function App() {
         ev.topic === 'question.async.created' ||
         ev.topic === 'question.async.answered'
       ) {
-        void refreshApprovalsAndQuestions(client);
+        scheduleApprovalsRefresh();
       }
       if (ev.topic === 'session.event.appended') {
         setStreamingText('');
         setStreamingThinking('');
-        void refreshSessionStats(client, sessionId);
+        scheduleStatsRefresh();
       }
-      setEvents((prev) => [...prev, ev]);
+      enqueueCanonicalEvent(ev);
     });
   };
 
@@ -911,6 +967,10 @@ export function App() {
     setAuditLogs(audits);
     setDriverCapabilities(drvCaps);
     void refreshOrcaState(client, activeSessionIdRef.current);
+    void client
+      .rpc<WorkflowRunRecord[]>('workflow-orchestrator.listRuns', { limit: 20 })
+      .then((list) => setWaitingWfRuns(list.filter((r) => r.status === 'waiting_human')))
+      .catch(() => setWaitingWfRuns([]));
     if (!initialDeepLinkDoneRef.current && INITIAL_URL_SESSION_ID) {
       initialDeepLinkDoneRef.current = true;
       const target = s.find((x) => x.id === INITIAL_URL_SESSION_ID);
@@ -976,6 +1036,9 @@ export function App() {
       connectWith(wsUrl, wsToken);
     }
     return () => {
+      if (flushEventsRafRef.current !== null) cancelAnimationFrame(flushEventsRafRef.current);
+      if (statsRefreshTimerRef.current) clearTimeout(statsRefreshTimerRef.current);
+      if (approvalsRefreshTimerRef.current) clearTimeout(approvalsRefreshTimerRef.current);
       unsubRef.current?.();
       unsubOrcaTeamRef.current?.();
       clientRef.current?.close();
@@ -1025,6 +1088,17 @@ export function App() {
         });
       }
     }
+    for (const wr of waitingWfRuns) {
+      items.push({
+        id: `wf_gate_${wr.id}`,
+        priority: 'P1',
+        kind: 'workflow_human_gate',
+        title: `SOP 人工审阅关卡：${wr.workflowSlug} (${wr.pendingGateNodeId ?? '待确认'})`,
+        sourceModule: 'workflow-orchestrator',
+        targetRoute: `/workflows/runs/${wr.id}`,
+        createdAtMs: wr.updatedAtMs,
+      });
+    }
     for (const q of questions) {
       items.push({
         id: q.id,
@@ -1038,7 +1112,7 @@ export function App() {
     }
     const prioOrder: Record<AttentionInboxItem['priority'], number> = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4 };
     return items.sort((x, y) => prioOrder[x.priority] - prioOrder[y.priority]);
-  }, [approvals, orcaWorkers, questions]);
+  }, [approvals, orcaWorkers, waitingWfRuns, questions]);
 
   const bridge: HostShellBridge = useMemo(
     () => ({
@@ -1546,28 +1620,57 @@ export function App() {
     await refreshMetadata(clientRef.current);
   };
 
-  const searchFiles = async (dir: string, query: string): Promise<string[]> => {
-    if (!clientRef.current || wsState !== 'connected') return [];
-    return clientRef.current.rpc<string[]>('workspace-node.searchFiles', { rootDir: dir, query, limit: 15 });
-  };
+  const searchFiles = useCallback(
+    async (dir: string, query: string): Promise<string[]> => {
+      if (!clientRef.current || wsState !== 'connected') return [];
+      return clientRef.current.rpc<string[]>('workspace-node.searchFiles', { rootDir: dir, query, limit: 15 });
+    },
+    [wsState],
+  );
 
-  const readFileExcerpt = async (dir: string, relPath: string): Promise<string | null> => {
-    if (!clientRef.current || wsState !== 'connected') return null;
-    try {
-      const res = await clientRef.current.rpc<{ content: string }>('workspace-node.readFilePreview', {
-        rootDir: dir,
-        relPath,
-        maxBytes: 16 * 1024,
-      });
-      return res.content;
-    } catch {
-      return null;
-    }
-  };
+  const readFileExcerpt = useCallback(
+    async (dir: string, relPath: string): Promise<string | null> => {
+      if (!clientRef.current || wsState !== 'connected') return null;
+      try {
+        const res = await clientRef.current.rpc<{ content: string }>('workspace-node.readFilePreview', {
+          rootDir: dir,
+          relPath,
+          maxBytes: 16 * 1024,
+        });
+        return res.content;
+      } catch {
+        return null;
+      }
+    },
+    [wsState],
+  );
 
   const invokeAppRpc = useCallback(async <T = unknown>(method: string, params?: unknown): Promise<T> => {
     if (!clientRef.current) throw new Error('Daemon not connected');
     return clientRef.current.rpc<T>(method, params);
+  }, []);
+
+  const invokeOrcaRpc = useCallback(async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+    if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
+    return clientRef.current.rpc<T>(`orca-coordinator.${method}`, params);
+  }, []);
+
+  const invokeKmRpc = useCallback(async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+    if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
+    return clientRef.current.rpc<T>(`knowledge-memory.${method}`, params);
+  }, []);
+
+  const subscribeChildSession = useCallback(
+    (sid: string, afterSeq: number, onEv: (ev: StreamEventMessage) => void) => {
+      if (!clientRef.current) return () => {};
+      return clientRef.current.subscribeSession(sid, afterSeq, onEv);
+    },
+    [],
+  );
+
+  const subscribeChildWorkflowRun = useCallback((runId: string, onEv: (ev: StreamEventMessage) => void) => {
+    if (!clientRef.current) return () => {};
+    return clientRef.current.subscribeWorkflowRun(runId, onEv);
   }, []);
 
   const pinnedHostedApps = useMemo(() => hostedInstalls.filter((i) => i.pinnedToSidebar), [hostedInstalls]);
@@ -1637,13 +1740,15 @@ export function App() {
   }, [cmdOpen, cmdQuery, wsState]);
 
   const topbarTitle =
-    mainView === 'apps'
-      ? appWorkbenchTab === 'space'
-        ? 'Space 与 GitHub / GitLab'
-        : '应用托管与分发市场'
-      : activeSession
-        ? activeSession.title
-        : '新建任务';
+    mainView === 'workflows'
+      ? 'SOP 可视化编排 · AI 伙伴 · 调度'
+      : mainView === 'apps'
+        ? appWorkbenchTab === 'space'
+          ? 'Space 与 GitHub / GitLab'
+          : '应用托管与分发市场'
+        : activeSession
+          ? activeSession.title
+          : '新建任务';
 
   const topbarBranch = activeWorktree?.branch ?? (activeProject?.isGit ? activeProject.defaultBranch : undefined);
 
@@ -1973,6 +2078,22 @@ export function App() {
                   <path d="M12 8v8M8 12h8" />
                 </svg>
                 <span>新建任务</span>
+              </button>
+              <button
+                type="button"
+                className={`rk-sb-nav-item${mainView === 'workflows' ? ' active' : ''}`}
+                onClick={() => setMainView('workflows')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+                  <rect x="3" y="4" width="6" height="6" rx="1.5" />
+                  <rect x="15" y="4" width="6" height="6" rx="1.5" />
+                  <rect x="9" y="15" width="6" height="6" rx="1.5" />
+                  <path d="M9 7h6M6 10v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2" />
+                </svg>
+                <span>SOP 编排与伙伴</span>
+                {waitingWfRuns.length > 0 && (
+                  <span className="rk-pill-warn tabular-nums">{waitingWfRuns.length}</span>
+                )}
               </button>
               <button
                 type="button"
@@ -2724,7 +2845,94 @@ export function App() {
           </div>
         )}
 
-        {mainView === 'apps' ? (
+        {mainView === 'workflows' ? (
+          <WorkflowWorkbench
+            connected={wsState === 'connected'}
+            workingDir={currentWorkingDir}
+            {...(activeSession?.projectId
+              ? { projectId: activeSession.projectId }
+              : activeProject?.id
+                ? { projectId: activeProject.id }
+                : {})}
+            modelGroups={routes.map((r) => r.group)}
+            invokeRpc={invokeAppRpc}
+            subscribeWorkflowRun={subscribeChildWorkflowRun}
+            onBorrowWorkspace={(dir, runId) => {
+              void (async () => {
+                if (!clientRef.current) return;
+                const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
+                  title: `借用 SOP 工作区 (${runId.slice(-6)})`,
+                  harness: 'pi',
+                  modelGroup: routes[0]?.group ?? 'standard',
+                  workingDir: dir,
+                  permissionMode: 'workspace-write',
+                  ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+                });
+                await clientRef.current
+                  .rpc('workflow-orchestrator.bindWorkspaceRun', {
+                    runId,
+                    workingDir: dir,
+                    workspaceRunId: created.id,
+                  })
+                  .catch(() => {});
+                setSessions((prev) => [created, ...prev]);
+                handleSelectSession(created.id);
+                showToast(`已借用工作区 ${dir}，修改完成后可回 SOP 断点续跑`);
+              })();
+            }}
+            onStartChatWithTeammate={(tm: TeammateRecord) => {
+              void (async () => {
+                if (!clientRef.current) return;
+                const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
+                  title: `与 ${tm.displayName} 对话`,
+                  harness: tm.defaultHarness,
+                  modelGroup: tm.modelPolicy.primaryRoute,
+                  workingDir: currentWorkingDir,
+                  permissionMode: tm.permissionMode,
+                  ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+                });
+                setSessions((prev) => [created, ...prev]);
+                handleSelectSession(created.id);
+                showToast(`已开启与 AI 伙伴「${tm.displayName}」的 1v1 会话`);
+              })();
+            }}
+            onLaunchBlueprintInOrca={(bp: TeamBlueprintRecord) => {
+              void (async () => {
+                if (!clientRef.current) return;
+                const leadSes = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
+                  title: `Orca · ${bp.name}`,
+                  harness: 'pi',
+                  modelGroup: routes[0]?.group ?? 'standard',
+                  workingDir: currentWorkingDir,
+                  permissionMode: 'workspace-write',
+                  ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+                });
+                setSessions((prev) => [leadSes, ...prev]);
+                handleSelectSession(leadSes.id);
+                const started = await clientRef.current.rpc<{ team: OrcaTeamRecord }>('orca-coordinator.startTeam', {
+                  leadSessionId: leadSes.id,
+                  title: bp.name,
+                  workingDir: currentWorkingDir,
+                  ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+                });
+                await clientRef.current.rpc('orca-coordinator.createWorkers', {
+                  teamId: started.team.id,
+                  workers: bp.members.flatMap((m) =>
+                    Array.from({ length: m.count }, (_, idx) => ({
+                      role: m.teammateSlug,
+                      label: m.label ? `${m.label}${m.count > 1 ? `-${idx + 1}` : ''}` : `${m.teammateSlug}-${idx + 1}`,
+                      harness: 'pi' as RuntimeKind,
+                      worktreeMode: m.worktreeMode ?? (activeProject?.isGit ? 'isolated_worktree' : 'shared_root'),
+                    })),
+                  ),
+                });
+                setOrcaSplitOpen(true);
+                await refreshOrcaState(clientRef.current, leadSes.id);
+                showToast(`已按班底蓝图「${bp.name}」拉起 Orca 小队`);
+              })();
+            }}
+          />
+        ) : mainView === 'apps' ? (
           <AppHostingWorkbench
             connected={wsState === 'connected'}
             theme={theme}
@@ -2871,14 +3079,8 @@ export function App() {
                     workers={orcaWorkers}
                     savedTeams={orcaSavedTeams}
                     modelGroups={routes.map((r) => r.group)}
-                    invokeOrcaRpc={async (method, params) => {
-                      if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
-                      return await clientRef.current.rpc(`orca-coordinator.${method}`, params);
-                    }}
-                    subscribeSession={(sid, afterSeq, onEv) => {
-                      if (!clientRef.current) return () => {};
-                      return clientRef.current.subscribeSession(sid, afterSeq, onEv);
-                    }}
+                    invokeOrcaRpc={invokeOrcaRpc}
+                    subscribeSession={subscribeChildSession}
                     onTeamChanged={() => {
                       if (clientRef.current) void refreshOrcaState(clientRef.current, activeSessionId);
                     }}
@@ -3180,6 +3382,26 @@ export function App() {
                       </div>
                     </div>
                   ))}
+                {waitingWfRuns.map((wr) => (
+                  <div key={`gate-${wr.id}`} className="rk-flat-card">
+                    <div className="rk-approval-head">
+                      <span className="rk-pill-warn">P1 · SOP 人工关卡</span>
+                      <span className="font-mono" style={{ fontSize: 12 }}>{wr.workflowSlug}</span>
+                    </div>
+                    <div style={{ fontSize: 12.5 }}>
+                      节点 {wr.pendingGateNodeId ?? '人工审阅'} 等待审批或打回返工
+                    </div>
+                    <div className="rk-capsules">
+                      <button
+                        type="button"
+                        className="rk-btn-solid"
+                        onClick={() => setMainView('workflows')}
+                      >
+                        前往 SOP 审阅
+                      </button>
+                    </div>
+                  </div>
+                ))}
                 {questions.map((q) => (
                   <div key={q.id} className="rk-flat-card">
                     <div className="rk-approval-head">
@@ -3218,10 +3440,7 @@ export function App() {
                   activeProject?.name ??
                   ''
                 }
-                invokeKmRpc={async (method, params) => {
-                  if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
-                  return await clientRef.current.rpc(`knowledge-memory.${method}`, params);
-                }}
+                invokeKmRpc={invokeKmRpc}
               />
             ) : rpActiveTab === 'gateway' ? (
               <div className="rk-rp-stack">
@@ -3982,6 +4201,17 @@ export function App() {
               >
                 <span>+ 新建任务会话</span>
                 <span className="font-mono">Session</span>
+              </button>
+              <button
+                type="button"
+                className="rk-cmd-item"
+                onClick={() => {
+                  setMainView('workflows');
+                  setCmdOpen(false);
+                }}
+              >
+                <span>打开 SOP 可视化编排画布与 AI 伙伴</span>
+                <span className="font-mono">Workflow</span>
               </button>
               <button
                 type="button"

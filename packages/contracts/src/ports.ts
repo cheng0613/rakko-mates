@@ -25,7 +25,15 @@ export interface IdentityTeamPort {
   checkPermission: PortMethod;
   checkNodeAccess: PortMethod;
   crudTeammate: PortMethod;
+  upsertTeammate: PortMethod;
+  listTeammates: PortMethod;
+  getTeammate: PortMethod;
+  deleteTeammate: PortMethod;
   crudTeamBlueprint: PortMethod;
+  upsertTeamBlueprint: PortMethod;
+  listTeamBlueprints: PortMethod;
+  getTeamBlueprint: PortMethod;
+  deleteTeamBlueprint: PortMethod;
   acquireControlLease: PortMethod;
   renewControlLease: PortMethod;
   releaseControlLease: PortMethod;
@@ -90,6 +98,13 @@ export interface KnowledgeMemoryPort {
   mcpCallTool: PortMethod;
   mcpApproveDrift: PortMethod;
   scheduleCrud: PortMethod;
+  scheduleUpsert: PortMethod;
+  scheduleList: PortMethod;
+  scheduleDelete: PortMethod;
+  scheduleToggle: PortMethod;
+  scheduleListRuns: PortMethod;
+  scheduleTriggerManual: PortMethod;
+  scheduleTriggerWebhook: PortMethod;
 }
 
 export interface WorkspaceNodePort {
@@ -206,6 +221,9 @@ export interface WorkflowOrchestratorPort {
   registerDifyApp: PortMethod;
   listDifyApps: PortMethod;
   saveWorkflow: PortMethod;
+  listWorkflows: PortMethod;
+  getWorkflow: PortMethod;
+  deleteWorkflow: PortMethod;
   publishWorkflow: PortMethod;
   validateWorkflow: PortMethod;
   setDefaultVersion: PortMethod;
@@ -214,6 +232,7 @@ export interface WorkflowOrchestratorPort {
   getRun: PortMethod;
   listRuns: PortMethod;
   cancelRun: PortMethod;
+  resumeRun: PortMethod;
   resolveHumanGate: PortMethod;
   rejectToNode: PortMethod;
   replayFromNode: PortMethod;

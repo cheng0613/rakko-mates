@@ -14,8 +14,10 @@
     "@rakko/ui-host-sdk": "workspace:*",
     "@rakko/ui-orca": "workspace:*",
     "@rakko/ui-session": "workspace:*",
+    "@rakko/ui-workflow": "workspace:*",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "@xyflow/react": "^13.1.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

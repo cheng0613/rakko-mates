@@ -21,6 +21,7 @@
     "@rakko/service-model-gateway": "workspace:*",
     "@rakko/service-orca-coordinator": "workspace:*",
     "@rakko/service-session-runtime": "workspace:*",
+    "@rakko/service-workflow-orchestrator": "workspace:*",
     "@rakko/service-workspace-node": "workspace:*",
     "ws": "^8.23.4"
   },
