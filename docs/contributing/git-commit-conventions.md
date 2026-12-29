@@ -1,5 +1,6 @@
 # `rakko-mates` Git 提交与分支规范
 
+> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active`  
 > **生效范围**：本仓库内所有人工提交与 AI 编码会话提交。  
 > **机械守卫**：本地通过 `.githooks/commit-msg`（`scripts/check-commit-msg.mjs`）自动校验，CI 对 PR 全部提交执行范围检查。
 
@@ -43,7 +44,7 @@ ADR: 0001
 - **共享包**：`contracts`、`service-kit`、`state-machines`、`design-system`、`ui-host-sdk`、`app-sdk`
 - **9 大自治服务**：`identity-team`、`model-gateway`、`knowledge-memory`、`workspace-node`、`cua-sandbox`、`session-runtime`、`orca-coordinator`、`workflow-orchestrator`、`app-hosting`
 - **7 大自治 UI 包**：`ui-session`、`ui-orca`、`ui-workflow`、`ui-cua`、`ui-app-hosting`、`ui-knowledge`、`ui-settings-team`
-- **装配应用壳**：`solo-daemon`、`api-gateway`、`node-agent`、`web`、`standalone-shell`
+- **装配应用壳**：`solo-daemon`、`api-gateway`、`node-agent`、`web`、`desktop`、`standalone-shell`
 - **工程与受管运行时**：`runtime-pi`、`runtimes`、`arch`、`deps`、`docs`、`adr`、`repo`
 
 > 跨少量相关模块时允许用逗号分隔（最多 2 个，例如 `feat(contracts,session-runtime): ...`）；全仓性改动使用 `repo`。

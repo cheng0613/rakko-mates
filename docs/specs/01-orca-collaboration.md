@@ -1,5 +1,6 @@
 # 方案 1：Orca 多 Agent 协同引擎详细设计（L2 Technical Spec）
 
+> **文档版本**：`v1.0` · **更新日期**：`2026-12-20` · **状态**：`Active`  
 > **所属服务**：`services/orca-coordinator` + `services/workspace-node`（Worktree）+ `packages/state-machines`  
 > **上游总览**：[docs/architecture.md](../architecture.md)  
 > **设计参考与演进**：吸收 `makecindy/cindy` 中 `cindy-orca` 经生产验证的星型协同与并发不变量，并在此基础上原生融合 **Task Board DAG 依赖解锁**、**人类介入操作租约（Control Lease）**、**Workflow 双向嵌套** 与 **CUA 沙箱 Worker**。

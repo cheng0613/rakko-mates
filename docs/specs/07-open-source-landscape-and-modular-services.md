@@ -1,5 +1,6 @@
 # 方案 7：开源生态复用评估与 Monorepo 可独立服务化架构设计（L2 Technical Spec）
 
+> **文档版本**：`v1.0` · **更新日期**：`2026-12-20` · **状态**：`Active`  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **统领全部模块**：`services/*` + `packages/contracts` + `packages/service-kit` + `apps/*`
 
 ---
