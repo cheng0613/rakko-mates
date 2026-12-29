@@ -485,4 +485,105 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       await new Promise<void>((r) => serverAnthropic.close(() => r()));
     }
   });
+
+  it('Stage B0 (KM-03 / SEC-08): archives project session context via EventBus and isolates /api/km/* project assets by sessionToken', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b0-daemon-'));
+    const projADir = path.join(tmpDir, 'proj-a');
+    const projBDir = path.join(tmpDir, 'proj-b');
+    fs.mkdirSync(projADir, { recursive: true });
+    fs.mkdirSync(projBDir, { recursive: true });
+
+    const daemon = await createSoloDaemon({ dataDir: path.join(tmpDir, 'data'), port: 0, sandboxPort: 0 });
+    const ctx = daemon.db.createRequestContext('tr_b0_e2e');
+    try {
+      const projA = await daemon.workspaceNode.registerProject(ctx, { rootPath: projADir, name: 'Project A' });
+      const projB = await daemon.workspaceNode.registerProject(ctx, { rootPath: projBDir, name: 'Project B' });
+
+      const sesA = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Design Auth API',
+        workingDir: projADir,
+        projectId: projA.id,
+      });
+      const sesB = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Project B Session',
+        workingDir: projBDir,
+        projectId: projB.id,
+      });
+
+      const tokA = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: sesA.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+      const tokB = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: sesB.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      // 1. Project A session puts an indexed document asset via /api/km/assets/put
+      const putResp = await fetch(`${daemon.baseUrl}/api/km/assets/put`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokA },
+        body: JSON.stringify({
+          name: 'auth-contract.md',
+          kind: 'document',
+          content: '# Auth Contract\nUse Ed25519 JWT signing keys.',
+          indexInKb: true,
+        }),
+      });
+      expect(putResp.status).toBe(200);
+      const putJson = (await putResp.json()) as { ok: boolean; result: { id: string; uri: string } };
+      expect(putJson.ok).toBe(true);
+      expect(putJson.result.uri).toContain(`asset://${projA.id}/`);
+
+      // 2. Project A searches KB via /api/km/kb/search -> receives SEC-08 trusted="false" wrapper
+      const kbResp = await fetch(`${daemon.baseUrl}/api/km/kb/search`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokA },
+        body: JSON.stringify({ query: 'Ed25519' }),
+      });
+      const kbJson = (await kbResp.json()) as { ok: boolean; result: { hits: Array<{ wrappedXml: string }>; promptBlock: string } };
+      expect(kbJson.ok).toBe(true);
+      expect(kbJson.result.hits).toHaveLength(1);
+      expect(kbJson.result.promptBlock).toContain('trusted="false"');
+
+      // 3. Host Authority: Project B session MUST NOT read Project A's asset (403 FORBIDDEN)
+      const crossResp = await fetch(`${daemon.baseUrl}/api/km/assets/get`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokB },
+        body: JSON.stringify({ uriOrId: putJson.result.uri }),
+      });
+      expect(crossResp.status).toBe(403);
+
+      // 4. EventBus async archiving: settling a turn on Project A archives work ledger into Project A context timeline
+      await daemon.eventBus.publish({
+        eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+        topic: 'session.turn.settled',
+        aggregateId: sesA.id,
+        aggregateVersion: 1,
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        traceId: ctx.traceId,
+        occurredAt: Date.now(),
+        payload: {
+          sessionId: sesA.id,
+          projectId: projA.id,
+          turnId: 'turn_1',
+          outcome: 'ok',
+          tailText: 'Completed Ed25519 signing specification.',
+        },
+      });
+
+      const ctxResp = await fetch(`${daemon.baseUrl}/api/km/context/list`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokA },
+        body: JSON.stringify({ query: 'Ed25519' }),
+      });
+      const ctxJson = (await ctxResp.json()) as { ok: boolean; result: Array<{ title: string; summary: string }> };
+      expect(ctxJson.ok).toBe(true);
+      expect(ctxJson.result).toHaveLength(1);
+      expect(ctxJson.result[0]?.title).toBe('Design Auth API');
+      expect(ctxJson.result[0]?.summary).toContain('Ed25519');
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

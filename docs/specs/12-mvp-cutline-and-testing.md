@@ -1,7 +1,7 @@
 # 方案 12：MVP 切线、交付计划、测试策略与风险清单（L2 Delivery Spec）
 
-> **文档版本**：`v2.0` · **更新日期**：`2026-12-29` · **状态**：`Active`  
-> **上游总览**：[docs/architecture.md](../architecture.md)（`v4.0`）· **架构决策**：[ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) · **依赖核实**：[dependency-audit-2026-12-20.md](../verification/dependency-audit-2026-12-20.md)
+> **文档版本**：`v2.1` · **更新日期**：`2026-12-29` · **状态**：`Active`  
+> **上游总览**：[docs/architecture.md](../architecture.md)（`v4.1`）· **架构决策**：[ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) · [ADR-0003](../adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) · **依赖核实**：[dependency-audit-2026-12-20.md](../verification/dependency-audit-2026-12-20.md)
 
 ---
 
@@ -12,7 +12,7 @@
 | 发布阶段 | 对应任务集 | 核心用户价值 | 明确**不做**（延后到后续阶段） |
 | --- | --- | --- | --- |
 | **Stage A · 企业级 Pi 内核 + 双模工作区 + 轻量生态版** *(当前冲刺)* | **已完成 M0/M1/Module 1&2 + A1 ~ A4** | 补齐全部 P0 断点（真多模态、`ask_user_question_async`、Pi 路径/`AGENTS.md`、审批持久化、聊天嵌卡预览/`ai.stream`/BYOK）；落地「本地目录 / 云端 Git 仓库」与「本地 Worktree / Docker 沙箱」双模工作区 + 沙箱内外分层审批；Pi 具备 Auto-Compaction 台账、Turn Queue/Steer、Checkpoint 回滚、FTS5 搜索与备份诊断 CLI；前置 External MCP 渐进发现 + Skills + User/Project 长期记忆 | 不做多用户登录与 PostgreSQL、不做重型 PDF/`pgvector` 知识库、不做 Dify 桥接与重型桌面 noVNC |
-| **Stage B · LoopForge SOP 编排 + Orca 多 Agent 全能单机版** | **B1 ~ B3** | 交付 LoopForge 风格自有确定性 SOP 引擎（Script 卡关、`human_gate` 打回返工、Preview 直通 Module 2 沙箱、`workspaceRunId` 对话借用、Teammates/Blueprints 与 Scheduler）+ Orca 动态并行多 Agent（30 个 MCP 工具、Task Board DAG、双向队列合批、Diff 合流）+ 轻量 `browser_cdp` 视觉验收 + **`apps/standalone-shell` 首次单品真拆打包验收（`UX-08`）** | 仍运行于单机 SQLite WAL（无需多容器集群）；暂不封装原生桌面安装包 |
+| **Stage B · 项目资产中枢 + Pi Orca + LoopForge SOP 全能单机版** | **B0 ~ B3** | 按 ADR-0003 依次交付：① **B0 轻量项目资产中枢**（`asset://` 静态资源/产物 + 轻量 FTS5 知识库热更新与 `trusted="false"` 防注入 + 项目上下文时间线，提前闭环 `KM-03 / SEC-08`）；② **B1 Cindy 对齐版 Pi Orca**（Pi Lead/Workers、双向队列含 hold/interrupt、合批汇报、Worktree Diff 合流）；③ **B2 LoopForge 式自有 SOP 引擎**（Script 卡关、`human_gate` 打回返工、Preview 直通 Module 2、`workspaceRunId` 借用、Scheduler 与画布/YAML）；④ **B3 轻量 `browser_cdp` + `apps/standalone-shell` 首次单品真拆打包验收（`UX-08`）** | 仍运行于单机 SQLite WAL；不做重型 PDF/`pgvector`、不做原生桌面安装包 |
 | **Stage C · 原生 Desktop Agent 客户端版** | **C1** | 落地 `apps/desktop`（Tauri/Electron 薄壳，内置受管 Node+Pi）：托盘、原生选目录、OS 通知、DPAPI/Keychain 免 Token 自动鉴权、全局快捷键、Windows/macOS 签名安装包与热更新；客户端内支持一键切换/挂载「本机 Solo」与「云端团队」 | 不改变业务域契约与微服务代码 |
 | **Stage D · 云端团队分布式与重型扩展版** | **D1 ~ D6** *(原 M5+)* | 开启 Better Auth 多人登录 + 5 级 RBAC + PostgreSQL（Schema-per-Service）+ NATS JetStream + `api-gateway` + 可选单实例 Bifrost + `apps/node-agent`（云端容器池 / 同网段 `lan_direct` / 成员共享 `member_shared` 访客沙箱 / 可选 SSH）+ 首个企业 IM 渠道；按需启用重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter`（`dify_app` + Shadow Run）与重型桌面 CUA（`host_desktop` + Docker XFCE/noVNC） | 暂不做 Bifrost 多节点 HA、移动端原生 App、公共社区插件市场 |
 
@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | **已完成基线（M0 + M1 + M3-03 + M4-03）** | 已完成 | S1、S2、S3、S7 通过 | Monorepo、`contracts/service-kit/state-machines/design-system/ui-host-sdk`、`solo-daemon`、`identity-team(Solo)`、`model-gateway`、`workspace-node`、`session-runtime`、`ui-session`、`app-hosting`（含 Space/Git 同步）与 Cindy 双主题 UI 重构全绿 |
 | **Stage A · 企业级 Pi 内核 + 双模工作区 + 轻量生态** | 2 ~ 3 周 | 基线测试全绿 | **A1 双模工作区**（`local_dir/git_repo` × `local_worktree/docker_sandbox` + 沙箱内外分层审批 + 双模选取 UI）；**A2 P0 断点收口**（真多模态、`ask_user_question_async`、Pi 路径/`AGENTS.md`、审批持久化/对账、聊天嵌卡/`ai.stream`/BYOK）；**A3 Pi 深度控制力**（Auto-Compaction 台账、Queue/Steer、Checkpoint、FTS5、运维 CLI）；**A4 轻量 `knowledge-memory`**（Memory + Skills + External MCP）；`RT-01..09 / WN-03..07 / APP-01..11 / KM-01,02,04,05 / SEC-03,05` 全绿 |
-| **Stage B · LoopForge SOP + Orca 并行 + 轻量 CDP** | 4 ~ 5 周 | Stage A 验收全绿 | `workflow-orchestrator` 自有图引擎（7 类节点、打回返工、Script 卡关、Preview 直通 Module 2、`workspaceRunId` 借用、Replay-from-Node）、Teammates/Blueprints、Scheduler、React Flow ↔ YAML 画布；`orca-coordinator` + `ui-orca` + `Attention Inbox`；轻量 `browser_cdp`；`apps/standalone-shell` 真拆单品打包（**UX-08 / SVC-08**）；`WT-01..05 / CT-01..10 / KM-06,07 / CUA-01 / UX-02,04,08` 全绿 |
+| **Stage B · 项目资产 + Pi Orca + LoopForge SOP + 轻量 CDP** | 4 ~ 5 周 | Stage A 验收全绿 | B0 轻量项目资产中枢与 FTS5 知识库（**KM-03 / SEC-08**）；B1 Cindy 对齐版 Pi Orca + `ui-orca` + `Attention Inbox`；B2 `workflow-orchestrator` 自有图引擎 + Teammates/Blueprints + Scheduler + React Flow ↔ YAML 画布；B3 轻量 `browser_cdp` + `apps/standalone-shell` 真拆单品打包（**UX-08 / SVC-08**）；`KM-03,06,07 / SEC-08 / CT-01..10 / WT-01..05 / CUA-01 / UX-02,04,08` 全绿 |
 | **Stage C · 原生 Desktop 客户端（`apps/desktop`）** | 1.5 ~ 2.5 周 | Stage B 稳定自用 | Tauri/Electron 薄壳、内嵌受管 Node+Pi、系统托盘/原生选目录/OS 通知/免 Token 安全鉴权、Windows/macOS 签名安装包与 Local ↔ Cloud 双模切换 |
 | **Stage D · 云端团队分布式与重型扩展** | 4 ~ 6 周 | S4（若启 Bifrost）、S5/S6（若启重型 CUA）、S8（若启 Dify） | PostgreSQL 双引擎、Better Auth 5 级 RBAC、NATS JetStream + HTTP-RPC 独立部署、`api-gateway`、`node-agent`（WSS / `lan_direct` / `member_shared` / SSH）、首个企业 IM 渠道；按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter` 与重型桌面 CUA（noVNC）；90 项契约全绿 |
 
@@ -96,5 +96,6 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.1` | `2026-12-29` | 对齐 ADR-0003：Stage B 细化为 B0（项目资产中枢与轻量 FTS5 KB）→ B1（Cindy 对齐版 Pi Orca）→ B2（LoopForge SOP）→ B3（轻量 CDP + 单品真拆） |
 | `v2.0` | `2026-12-29` | 对齐 ADR-0002：升级为 Stage A–D 四阶段切线，纳入 `apps/desktop` 与双模工作区，Dify/重型 CUA/重型 KB 移入 Stage D，更新风险 R3 |
 | `v1.0` | `2026-12-20` | 初始 v0.1/v0.2/v0.3（M0–M5）交付切线、五层测试策略与风险清单 |

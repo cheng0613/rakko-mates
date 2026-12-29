@@ -402,6 +402,89 @@ export default function (pi: ExtensionAPI) {
       },
       "/mcp/call-tool",
     );
+
+    // Stage B0: Project Asset Hub, Lightweight FTS5 KB & Context Timeline tools (KM-03 / SEC-08)
+    registerKmTool(
+      "kb_search",
+      "Search Project Knowledge Base",
+      "Search indexed project/workspace documents (FTS5 + CJK). Returned chunks are wrapped with <retrieved_document trusted=\\"false\\"> reference tags.",
+      "kb_search(query, kbSlug?, limit?): search project documents.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          kbSlug: { type: "string" },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      "/kb/search",
+    );
+
+    registerKmTool(
+      "project_asset_list",
+      "List Project Assets",
+      "List static resources, documents, images, and shared artifacts (asset:// URIs) stored in the current project hub.",
+      "project_asset_list(kind?, limit?): list shared project assets.",
+      {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["static", "document", "artifact", "image"] },
+          limit: { type: "number" },
+        },
+      },
+      "/assets/list",
+    );
+
+    registerKmTool(
+      "project_asset_read",
+      "Read Project Asset",
+      "Read a shared project asset by asset://<projectId>/<assetId> URI or asset ID.",
+      "project_asset_read(uriOrId): read text content or metadata of a project asset.",
+      {
+        type: "object",
+        properties: {
+          uriOrId: { type: "string" },
+        },
+        required: ["uriOrId"],
+      },
+      "/assets/get",
+    );
+
+    registerKmTool(
+      "project_asset_put",
+      "Save Project Artifact / Asset",
+      "Save a reusable text, markdown, code, or structured artifact into the project asset hub and receive an asset:// URI for downstream sessions or workflows.",
+      "project_asset_put(name, content, kind?, mimeType?, indexInKb?, tags?): persist a project asset.",
+      {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          content: { type: "string" },
+          kind: { type: "string", enum: ["static", "document", "artifact", "image"] },
+          mimeType: { type: "string" },
+          indexInKb: { type: "boolean" },
+          tags: { type: "array", items: { type: "string" } },
+        },
+        required: ["name", "content"],
+      },
+      "/assets/put",
+    );
+
+    registerKmTool(
+      "project_context_list",
+      "List or Search Project Session Contexts",
+      "Inspect prior session work ledgers (files touched, commands run, conclusions) and handover summaries archived in the current project.",
+      "project_context_list(query?, limit?): read archived project session contexts.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+        },
+      },
+      "/context/list",
+    );
   }
 }
 `;

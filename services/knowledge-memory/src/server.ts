@@ -7,6 +7,7 @@ import { createKnowledgeMemoryService, registerKnowledgeMemoryEndpoints } from '
 export interface KnowledgeMemoryServerOptions {
   dbPath?: string;
   memoryRootDir?: string;
+  assetsRootDir?: string;
   userSkillsDir?: string;
   port?: number;
   host?: string;
@@ -21,6 +22,7 @@ export async function startKnowledgeMemoryServer(opts: KnowledgeMemoryServerOpti
     repository,
     eventBus,
     ...(opts.memoryRootDir ? { memoryRootDir: opts.memoryRootDir } : {}),
+    ...(opts.assetsRootDir ? { assetsRootDir: opts.assetsRootDir } : {}),
     ...(opts.userSkillsDir ? { userSkillsDir: opts.userSkillsDir } : {}),
   });
   const registry = new ServiceRegistry();

@@ -62,8 +62,17 @@ export interface KnowledgeMemoryPort {
   memoryWrite: PortMethod;
   memoryDelete: PortMethod;
   memoryConsolidate: PortMethod;
+  assetPut: PortMethod;
+  assetGet: PortMethod;
+  assetList: PortMethod;
+  assetDelete: PortMethod;
+  contextArchive: PortMethod;
+  contextList: PortMethod;
+  contextSearch: PortMethod;
   kbCreate: PortMethod;
+  kbList: PortMethod;
   kbUploadDoc: PortMethod;
+  kbListDocs: PortMethod;
   kbDeleteDoc: PortMethod;
   kbSearch: PortMethod;
   listSkills: PortMethod;

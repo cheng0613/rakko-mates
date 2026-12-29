@@ -1,6 +1,6 @@
-# `rakko-mates` 架构设计方案（RFC v4.0）
+# `rakko-mates` 架构设计方案（RFC v4.1）
 
-> **文档版本**：`v4.0` · **更新日期**：`2026-12-29` · **状态**：`Active` · **最新决策**：[ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)  
+> **文档版本**：`v4.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **最新决策**：[ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)  
 > **定位**：开源、**本地 Agent Desktop 与云端团队双模共存**的企业级多 Agent 编排与应用托管平台。以「**Pi 主内核基座 + 本地 Worktree / 云端容器沙箱双模工作区 + LoopForge 风格确定性 SOP 编排 + Orca 动态并行协同 + 应用插件托管市场 + 统一 CUA 能力**」构成「研发 → 打包版本化 → 托管上架 → 分享复用」的完整闭环，吸收 [makecindy/cindy](https://github.com/makecindy/cindy) 与 [Tencent/LoopForge](https://github.com/Tencent/LoopForge) 的生产级工程经验，从零构建零历史包袱、强契约、可验证的纯净架构。
 
 ---
@@ -418,8 +418,8 @@ erDiagram
 | 阶段 | 核心目标与交付包 | 验收标准（Done Definition） |
 | --- | --- | --- |
 | **已完成基线（M0 / M1 / M3-03 / M4-03）** | Monorepo 骨架、`contracts / service-kit / state-machines / design-system / ui-host-sdk`、`solo-daemon`、`identity-team(Solo)`、`model-gateway`、`workspace-node`、`session-runtime`（Pi + 多 Harness/Handover）、`ui-session`、`app-hosting` + `app-sdk` + `ui-app-hosting`（含 Space/Git 实时同步与 `rakko_app_forge`）及 Cindy 双主题 UI 重构 | `check:arch / check:licenses / tsc -b / vitest` 全绿 |
-| **Stage A · 企业级 Pi 内核 + 双模工作区 + 轻量生态核** *(当前推进)* | ① 修补所有 P0 断点（真多模态读图、`ask_user_question_async` 接通 Pi、Pi 路径修复与 `AGENTS.md` 自动注入、审批持久化与 6 步崩溃恢复、聊天流内嵌 `app_pack_draft` 预览卡、`rakko.ai.stream` + 访客 BYOK 弹窗）；<br>② 双模工作区定型：项目区分 `local_dir / git_repo`，执行统一 `WorkspaceDriver`（`local_worktree / docker_sandbox` + 沙箱内外分层审批）及本地/云端工作区选取 UI；<br>③ Pi 深度控制力（Auto-Compaction + 工作台账、Turn Queue + Steer 分流、对话+Git Checkpoint 回滚、FTS5 搜索、Markdown 增强、`backup/restore/doctor` CLI）；<br>④ `services/knowledge-memory` 轻量核：External MCP 渐进发现 + Skills + User/Project 长期记忆 | 企业级日常可用的 Pi Agent + 应用托管工作台；`RT-01 ~ RT-09`、`WN-03 ~ WN-07`、`APP-01 ~ APP-11`、`KM-01/02/04/05`、`SEC-03/05` 全绿 |
-| **Stage B · LoopForge 式自有 SOP 编排 + Orca 多 Agent 协同** | ① `services/workflow-orchestrator` 自有引擎（主线）：7 类节点、确定性 Script 卡关、`human_gate` 打回返工（`reject_to_node`）、单分支恢复、Preview 产物直通 Module 2 沙箱、`workspaceRunId` 对话借用工作区、Teammates/Blueprints 与 `Scheduler` 定时巡检；<br>② `services/orca-coordinator` + `packages/ui-orca`（双侧 MCP、Epoch、双向队列/合批、Task Board DAG、Worktree 合流）+ **`apps/standalone-shell` 首次真拆单品打包验真（`UX-08`）**；<br>③ 轻量 `browser_cdp`（Playwright DOM/截图验收闭环） | 单会话 + 动态小队 + 确定性研发 SOP + 托管应用全闭环；`WT-01 ~ WT-05`、`CT-01 ~ CT-10`、`KM-06/07`、`UX-02/08`、`SVC-05 ~ 08` 全绿 |
+| **Stage A · 企业级 Pi 内核 + 双模工作区 + 轻量生态核** *(已完成)* | ① 修补所有 P0 断点（真多模态读图、`ask_user_question_async` 接通 Pi、Pi 路径修复与 `AGENTS.md` 自动注入、审批持久化与 6 步崩溃恢复、聊天流内嵌 `app_pack_draft` 预览卡、`rakko.ai.stream` + 访客 BYOK 弹窗）；<br>② 双模工作区定型：项目区分 `local_dir / git_repo`，执行统一 `WorkspaceDriver`（`local_worktree / docker_sandbox` + 沙箱内外分层审批）及本地/云端工作区选取 UI；<br>③ Pi 深度控制力（Auto-Compaction + 工作台账、Turn Queue + Steer 分流、对话+Git Checkpoint 回滚、FTS5 搜索、Markdown 增强、`backup/restore/doctor` CLI）；<br>④ `services/knowledge-memory` 轻量核：External MCP 渐进发现 + Skills + User/Project 长期记忆 | 企业级日常可用的 Pi Agent + 应用托管工作台；`RT-01 ~ RT-09`、`WN-03 ~ WN-07`、`APP-01 ~ APP-11`、`KM-01/02/04/05`、`SEC-03/05` 全绿 |
+| **Stage B · 项目资产中枢 + Pi Orca 协同 + LoopForge 式自有 SOP 编排** *(当前推进)* | ① **B0 项目资产中枢**：`asset://` 项目静态资源与产物、项目会话上下文时间线、轻量 FTS5 文档知识库热更新与 `<retrieved_document trusted="false">`（`KM-03 / SEC-08`）；<br>② **B1 Cindy 对齐版 Pi Orca**：`services/orca-coordinator` + `packages/ui-orca`（先以 Pi Lead/Workers 跑通双侧 MCP、Epoch、双向队列含 hold/interrupt、合批汇报、Worktree Diff 合流）；<br>③ **B2 LoopForge 式自有 SOP 编排**：`services/workflow-orchestrator` + `packages/ui-workflow` + `Scheduler`（7 类节点、Script 卡关、`human_gate` 打回返工、Preview 直通 Module 2、`workspaceRunId` 借用与 Replay-from-Node）；<br>④ **B3 轻量 `browser_cdp` + `apps/standalone-shell` 首次真拆单品打包验真（`UX-08`）** | 项目资产 + 单会话 + Pi 动态小队 + 确定性研发 SOP + 托管应用全闭环；`KM-03/06/07`、`SEC-08`、`CT-01 ~ CT-10`、`WT-01 ~ WT-05`、`UX-02/04/08`、`SVC-05 ~ 08` 全绿 |
 | **Stage C · 正式原生桌面客户端（`apps/desktop`）** | Tauri/Electron 薄壳，内置受管 Node + Pi 运行时：系统托盘、原生目录选择器、OS 通知、DPAPI/Keychain 免 `?token=` 鉴权、全局快捷键、签名安装包与自动更新；支持客户端内无缝切换/同时挂载「本地 Solo」与「云端团队」 | 对标 Cindy / Cursor 的原生 Desktop Agent 客户端正式可分发 |
 | **Stage D · 云端团队分布式控制面与重型扩展（原 M5+）** | 零业务重写切换分布式：PostgreSQL（Schema-per-Service）+ NATS JetStream + Better Auth 5 级 RBAC + `api-gateway` + `node-agent`（`lan_direct` mDNS+mTLS / Outbound WSS / `member_shared` 访客沙箱 / 可选 SSH）+ 企业 IM 渠道（飞书/企微/微信）；按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter`（`dify_app` + Shadow Run）与重型桌面 CUA（`host_desktop` / Docker XFCE + noVNC） | 本地 Desktop 与云端团队双模共存的企业级完整形态；90 项验收全绿 |
 
@@ -430,14 +430,14 @@ erDiagram
 全套架构已拆解为 **12 份 L2 技术方案 + 2 份 ADR + 1 份源码级依赖核实报告**，统一实行 **SemVer 文档版本号治理（`vMajor.Minor`）**，共沉淀 **90+ 项自动化契约、安全、UX 与架构守卫验收标准**：
 
 - **工程协作宪法**：[AGENTS.md](../AGENTS.md)（`v1.2`）
-- **工程执行主待办清单**：[TODO.md](./TODO.md)（`v2.0` · Stage A–D 可勾选任务表）
-- **架构决策记录（ADR）**：[ADR-0001 受管 Pi 运行时](./adr/0001-managed-pi-runtime-versioning.md)（`v1.0`）· [ADR-0002 双模工作区、桌面壳与 LoopForge 路线重排](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)（`v1.0`）
+- **工程执行主待办清单**：[TODO.md](./TODO.md)（`v2.1` · Stage A–D 可勾选任务表）
+- **架构决策记录（ADR）**：[ADR-0001 受管 Pi 运行时](./adr/0001-managed-pi-runtime-versioning.md)（`v1.0`）· [ADR-0002 双模工作区、桌面壳与 LoopForge 路线重排](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)（`v1.0`）· [ADR-0003 Stage B 项目资产中枢、Pi Orca 与 LoopForge 重排](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)（`v1.0`）
 - **UI 设计与提交规范**：[DESIGN.md](./design-rules/DESIGN.md)（`v1.1`）· [git-commit-conventions.md](./contributing/git-commit-conventions.md)（`v1.1`）
 - **依赖源码核实报告**：[verification/dependency-audit-2026-12-20.md](./verification/dependency-audit-2026-12-20.md)（`v1.0`）· [verification/docker-sandbox-spike-2026-12-29.md](./verification/docker-sandbox-spike-2026-12-29.md)（`v1.0` · Docker 沙箱跑 Pi 真机验证）
 
 | 方案文档 | 版本 | 覆盖模块 | 核心内容与验收测试 |
 | --- | :---: | --- | --- |
-| [01-orca-collaboration.md](./specs/01-orca-collaboration.md) | `v1.0` | `services/orca-coordinator`, `workspace-node` | 双侧 MCP 30 个工具（Lead 23 + Worker 7）与回执契约、Lead/Worker 提示词铁律、Dispatch Epoch 隔离、合批窗口 + `wait_for_batch`、遗忘兜底、Task Board DAG、角色化 Worktree 合流、人类介入同步（**CT-01 ~ CT-10**） |
+| [01-orca-collaboration.md](./specs/01-orca-collaboration.md) | `v1.1` | `services/orca-coordinator`, `workspace-node` | Stage B1 **Cindy 对齐版 Pi Orca**（含 `interrupt_worker`、`hold/release`、`switch_focus`、`set_worker_runtime`、`save_team`、Epoch、合批与 `wait_for_batch`、遗忘兜底、Worktree 合流、人类介入同步；Task Board DAG / Control Lease 按需追加，**CT-01 ~ CT-10**） |
 | [02-workflow-and-teams.md](./specs/02-workflow-and-teams.md) | `v1.1` | `services/workflow-orchestrator`, `identity-team` | **LoopForge 风格自有 SOP 引擎为主线（Stage B）+ 可选 `DifyWorkflowAdapter`（Stage D `dify_app` 扩展与 Shadow Run）**、打回返工/单分支恢复、7 类节点、Checkpoint 与 Replay-from-Node、与 Orca 双向嵌套护栏、Teammate/Blueprint、5 级 RBAC 与 Control Lease（**WT-01 ~ WT-11**） |
 | [03-pi-harness-and-proxy.md](./specs/03-pi-harness-and-proxy.md) | `v1.1` | `services/session-runtime`, `model-gateway` | `@earendil-works/pi-coding-agent` 主内核基座、真多模态/`ask_user_question_async`、Auto-Compaction 台账与 Turn Queue/Steer、自建 `rakko-pi-bridge` 审批与沙箱内外分层门禁、多 Harness 矩阵、Model Gateway 与微美元账本（**RT-01 ~ RT-09**） |
 | [04-cua-runtime.md](./specs/04-cua-runtime.md) | `v1.1` | `services/cua-sandbox`, `session-runtime` | **分层落地**：Stage B 轻量 `browser_cdp`（Playwright DOM/截图验收）；Stage D 本机互斥锁（MIT `cua-driver`）与 Docker+Xvfb+noVNC 并行沙箱、禁装 AGPL `cua-perception`、人工接管与 dHash 卡死检测（**CUA-01 ~ CUA-08**） |
@@ -445,10 +445,10 @@ erDiagram
 | [06-web-workbench-ux.md](./specs/06-web-workbench-ux.md) | `v1.1` | `apps/web`, `apps/desktop`, `apps/standalone-shell`, `packages/design-system`, `packages/ui-*` | 向 Cindy 看齐的双主题语义 Token、双模本地/云端工作区选取交互、7 个自治 UI 模块包 + `HostShellBridge` + `apps/standalone-shell` 单品打包壳 + `apps/desktop` 薄桌面壳（**UX-01 ~ UX-08**） |
 | [07-open-source-landscape-and-modular-services.md](./specs/07-open-source-landscape-and-modular-services.md) | `v1.0` | 全仓库（`packages/*`, `services/*`, `apps/*`） | 开源复用策略、全栈垂直可拆解模块化单体（9 自治服务 + 7 自治 UI 包 + `standalone-shell`）、Database-per-Service、双模 Transport + Outbox EventBus、跨服务 Saga 补偿与 `model-gateway` 本地事务预算预留（**SVC-01 ~ SVC-08**） |
 | [08-workspace-node-and-cross-platform.md](./specs/08-workspace-node-and-cross-platform.md) | `v1.1` | `services/workspace-node`, `apps/node-agent` | **双模工作区（`local_dir`/`git_repo` × `local_worktree`/`docker_sandbox`/`cloud_runner`/`ssh`）**、统一 `WorkspaceDriver` 与沙箱内外分层审批、同网段 `lan_direct` 与成员共享 `member_shared`、Git Worktree / `GIT_ASKPASS`、PTY 与跨平台工程矩阵（**WN-01 ~ WN-09**） |
-| [09-knowledge-memory-and-scheduler.md](./specs/09-knowledge-memory-and-scheduler.md) | `v1.1` | `services/knowledge-memory` | **分阶段落地**：Stage A 轻量核（跨引擎 User/Project Memory 含 Worker 只读 + Skills + External MCP 渐进发现防投毒）；Stage B Scheduler 定时调度；Stage D 平台重型文档知识库（FTS5/`pgvector`）与企业 IM `ChannelAdapter`（**KM-01 ~ KM-08**） |
+| [09-knowledge-memory-and-scheduler.md](./specs/09-knowledge-memory-and-scheduler.md) | `v1.2` | `services/knowledge-memory` | **分阶段落地**：Stage A 轻量核（User/Project Memory + Skills + External MCP）；**Stage B0 轻量项目资产中枢**（`asset://` + 项目上下文时间线 + 轻量 FTS5 KB 热更新与 `trusted="false"`）；Stage B2 Scheduler；Stage D 重型 PDF/`pgvector` KB 与企业 IM（**KM-01 ~ KM-08**） |
 | [10-security-and-operations.md](./specs/10-security-and-operations.md) | `v1.0` | 全系统横切 | STRIDE 威胁模型（Solo 回环防劫持 + 同网段/成员共享客座隔离）、三级执行隔离、静态信封加密、6 步启动/崩溃对账协议、审计与脱敏诊断包、备份恢复、Apache-2.0 与 AGPL 阻断门禁（**SEC-01 ~ SEC-09**） |
-| [11-protocol-and-schema-catalog.md](./specs/11-protocol-and-schema-catalog.md) | `v1.3` | `packages/contracts`, `services/*/src/db` | ULID 前缀、`RequestContext`（含 `orcaRole`）、21 个标准错误码、客户端 WS 帧协议、9+1 服务 `ServicePort` 清单（含双模工作区、多模态附件、台账/队列/检查点/FTS5、轻量生态核 Memory/Skills/MCP 与 App Spaces）、18 个领域事件主题与分服务表归属正本 |
-| [12-mvp-cutline-and-testing.md](./specs/12-mvp-cutline-and-testing.md) | `v2.0` | 交付与质量体系 | Stage A–D 四阶段交付切线、周期估算、五层自动化测试金字塔（`FakeHarnessAdapter`、黄金 SSE 回放、Prompt 评测）、PR/Nightly CI 门禁与 Top 8 工程风险对策 |
+| [11-protocol-and-schema-catalog.md](./specs/11-protocol-and-schema-catalog.md) | `v1.4` | `packages/contracts`, `services/*/src/db` | ULID 前缀（含 `ast_` / `ctx_`）、`RequestContext`（含 `orcaRole`）、21 个标准错误码、客户端 WS 帧协议、9+1 服务 `ServicePort` 清单（含项目资产/轻量 KB/上下文档案、双模工作区、多模态附件、台账/队列/检查点/FTS5、Memory/Skills/MCP 与 App Spaces）、18 个领域事件主题与分服务表归属正本 |
+| [12-mvp-cutline-and-testing.md](./specs/12-mvp-cutline-and-testing.md) | `v2.1` | 交付与质量体系 | Stage A–D 四阶段交付切线（含 Stage B0→B3 重排）、周期估算、五层自动化测试金字塔（`FakeHarnessAdapter`、黄金 SSE 回放、Prompt 评测）、PR/Nightly CI 门禁与 Top 8 工程风险对策 |
 
 ---
 
@@ -456,5 +456,6 @@ erDiagram
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v4.1` | `2026-12-29` | 落实 ADR-0003：Stage B 重排为 B0 项目资产中枢（前置轻量 FTS5 知识库与 `asset://`）→ B1 Cindy 对齐版 Pi Orca → B2 LoopForge SOP 编排 → B3 轻量 CDP + 单品真拆 |
 | `v4.0` | `2026-12-29` | 落实 ADR-0002：确立本地 Desktop × 云端团队双模共存、双模工作区（`local_dir/git_repo` × `local_worktree/docker_sandbox`）、LoopForge 自有编排前置与 Dify 降级、新增 `apps/desktop`、升级 Stage A–D 路线与全套文档版本号索引 |
 | `v3.0` | `2026-12-20` | 全栈垂直可拆解模块化单体（9 服务 + 7 自治 UI 包 + `standalone-shell`）、同网段 `lan_direct` / `member_shared` 共享与 12 份 L2 Spec 基线 |

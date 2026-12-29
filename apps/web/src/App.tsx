@@ -2908,6 +2908,12 @@ export function App() {
               <EcosystemPanel
                 connected={wsState === 'connected'}
                 workingDir={currentWorkingDir}
+                projectId={activeSession?.projectId ?? activeProject?.id ?? ''}
+                projectName={
+                  projects.find((p) => p.id === (activeSession?.projectId ?? activeProject?.id))?.name ??
+                  activeProject?.name ??
+                  ''
+                }
                 invokeKmRpc={async (method, params) => {
                   if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
                   return await clientRef.current.rpc(`knowledge-memory.${method}`, params);
