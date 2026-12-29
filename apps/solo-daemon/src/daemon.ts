@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -76,6 +77,12 @@ import {
   type AppHostingService,
 } from '@rakko/service-app-hosting';
 import {
+  OrcaCoordinatorRepository,
+  createOrcaCoordinatorService,
+  registerOrcaCoordinatorEndpoints,
+  type OrcaCoordinatorService,
+} from '@rakko/service-orca-coordinator';
+import {
   CONTAINER_AGENT_DIR,
   CONTAINER_PI_ROOT,
   CONTAINER_WORKSPACE_DIR,
@@ -120,6 +127,7 @@ export interface SoloDaemonHandle {
   readonly knowledgeMemory: KnowledgeMemoryService;
   readonly workspaceNode: WorkspaceNodeService;
   readonly sessionRuntime: SessionRuntimeService;
+  readonly orcaCoordinator: OrcaCoordinatorService;
   readonly appHosting: AppHostingService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
@@ -417,6 +425,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     emitSessionTopic(sessionId, 'session.delta', data);
   };
 
+  const emitOrcaTeamEvent = (teamId: string, topic: string, data: unknown) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'orca_team' && channel.teamId === teamId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic,
+            data,
+          });
+        }
+      }
+    }
+  };
+
+  let orcaCoordinatorRef: OrcaCoordinatorService | null = null;
+
   // Register managed Pi via PiRuntimeVersionManager (resolved from module root, never cwd-dependent) + multi-harness adapters.
   let resolvedPi: ReturnType<PiRuntimeVersionManager['resolve']> | null = null;
   try {
@@ -467,6 +492,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         ttlMs: 60 * 60 * 1000,
       });
 
+      const orcaBinding = orcaCoordinatorRef?.getBindingForSession(session.id) ?? null;
+
       if (session.workspaceDriver === 'docker_sandbox') {
         const wt = session.worktreeId
           ? await workspaceNode.getWorktree(ctx, { worktreeId: session.worktreeId })
@@ -487,6 +514,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           forgeEndpointUrl: `${containerBaseUrl}/api/forge`,
           questionEndpointUrl: `${containerBaseUrl}/api/runtime/question`,
           kmEndpointUrl: `${containerBaseUrl}/api/km`,
+          orcaEndpointUrl: `${containerBaseUrl}/api/orca`,
+          ...(orcaBinding ? { orcaRole: orcaBinding.orcaRole } : {}),
           dockerSandbox: {
             containerId,
             hostAgentDir,
@@ -503,14 +532,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         forgeEndpointUrl: `${activeBaseUrl}/api/forge`,
         questionEndpointUrl: `${activeBaseUrl}/api/runtime/question`,
         kmEndpointUrl: `${activeBaseUrl}/api/km`,
+        orcaEndpointUrl: `${activeBaseUrl}/api/orca`,
+        ...(orcaBinding ? { orcaRole: orcaBinding.orcaRole } : {}),
       };
     },
     resolveContextAppendix: async (ctx, session) => {
       const projectId = await resolveProjectIdForSession(ctx, session);
-      return await knowledgeMemory.buildPromptEcosystemAppendix(ctx, {
+      const kmAppendix = await knowledgeMemory.buildPromptEcosystemAppendix(ctx, {
         workingDir: session.workingDir,
         ...(projectId ? { projectId } : {}),
       });
+      const orcaAppendix = orcaCoordinatorRef?.getPromptAppendixForSession(session.id) ?? '';
+      return [kmAppendix, orcaAppendix].filter(Boolean).join('\n\n') || undefined;
     },
     onAuditLog: async (ctx, ev) => {
       await identityTeam.appendAuditLog(ctx, {
@@ -536,12 +569,137 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       },
     },
     eventBus,
-    onLiveDelta: (sid, ev) => emitEphemeralSessionDelta(sid, ev),
+    onLiveDelta: (sid, ev) => {
+      emitEphemeralSessionDelta(sid, ev);
+      if (ev.type === 'assistant.text.delta' && ev.text) {
+        orcaCoordinatorRef?.onWorkerLiveDelta(sid, ev.text);
+      }
+    },
     onPersistedEvent: (stored) => emitSessionEventToSubscribers(stored),
     onQueueUpdated: (sid, items) => emitSessionTopic(sid, 'turn.queue.updated', { sessionId: sid, items }),
   });
   await sessionRuntime.reconcileOrphanSessions(new Set());
   registerSessionRuntimeEndpoints(registry, sessionRuntime);
+
+  // Stage B1: Cindy-aligned Orca multi-agent coordinator (wired cleanly via runtime callbacks, zero cross-service imports)
+  const orcaRepo = new OrcaCoordinatorRepository(db.db);
+  const orcaCoordinator = createOrcaCoordinatorService({
+    repository: orcaRepo,
+    eventBus,
+    onTeamStreamEvent: (teamId, topic, data) => emitOrcaTeamEvent(teamId, topic, data),
+    runtime: {
+      createWorkerSession: async (ctx, input) => {
+        const s = await sessionRuntime.createSession(ctx, {
+          title: input.title,
+          harness: input.harness,
+          modelGroup: input.modelGroup,
+          permissionMode: input.permissionMode,
+          nodeId: input.nodeId,
+          workingDir: input.workingDir,
+          ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+          ...(input.projectId ? { projectId: input.projectId } : {}),
+        });
+        return { id: s.id };
+      },
+      deleteWorkerSession: async (ctx, sessionId) => {
+        await sessionRuntime.deleteSession(ctx, { sessionId });
+      },
+      updateWorkerSession: async (ctx, input) => {
+        await sessionRuntime.updateSession(ctx, {
+          sessionId: input.sessionId,
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.modelGroup ? { modelGroup: input.modelGroup } : {}),
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        });
+      },
+      sendSessionTurn: async (ctx, input) => {
+        await sessionRuntime.sendTurn(ctx, {
+          sessionId: input.sessionId,
+          prompt: input.prompt,
+          ...(input.dispatchEpoch !== undefined ? { dispatchEpoch: input.dispatchEpoch } : {}),
+        });
+      },
+      steerSessionTurn: async (ctx, input) => {
+        const res = await sessionRuntime.steerTurn(ctx, input);
+        return {
+          accepted: res.accepted,
+          ...(res.steerFallbackReason ? { steerFallbackReason: res.steerFallbackReason } : {}),
+        };
+      },
+      interruptSessionTurn: async (ctx, sessionId) => {
+        await sessionRuntime.interruptTurn(ctx, { sessionId });
+      },
+      idleReleaseSession: async (ctx, sessionId) => {
+        await sessionRuntime.idleReleaseSession(ctx, { sessionId });
+      },
+      isSessionRunning: (sessionId) => sessionRuntime.isSessionRunning(sessionId),
+      createWorktree: async (ctx, input) => {
+        const wt = await workspaceNode.createWorktree(ctx, {
+          repoRoot: input.repoRoot,
+          branch: input.branch,
+          workerLabel: input.workerLabel,
+        });
+        return { id: wt.id, path: wt.path, branch: wt.branch };
+      },
+      getWorktreeDiff: async (ctx, worktreePath) => {
+        const diff = await workspaceNode.getWorktreeDiff(ctx, { path: worktreePath });
+        return { files: diff.totalFiles, dirty: diff.totalFiles > 0 };
+      },
+      mergeWorktree: async (ctx, input) => {
+        let targetBranch = input.targetBranch;
+        if (!targetBranch) {
+          const wt = (await workspaceNode.listWorktrees(ctx)).find((w) => w.id === input.worktreeId);
+          if (wt) {
+            try {
+              const out = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+                cwd: wt.repoRoot,
+                encoding: 'utf8',
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'ignore'],
+              }).trim();
+              if (out && out !== 'HEAD') targetBranch = out;
+            } catch {
+              // Fallback to main below
+            }
+          }
+        }
+        const res = await workspaceNode.mergeWorktree(ctx, {
+          worktreeId: input.worktreeId,
+          targetBranch: targetBranch ?? 'main',
+        });
+        return {
+          merged: res.merged,
+          ...(res.conflictFiles.length > 0 ? { conflicts: res.conflictFiles } : {}),
+        };
+      },
+      removeWorktree: async (ctx, input) => {
+        await workspaceNode.removeWorktree(ctx, {
+          worktreeId: input.worktreeId,
+          deleteBranch: Boolean(input.deleteBranch),
+        });
+      },
+    },
+  });
+  orcaCoordinatorRef = orcaCoordinator;
+  registerOrcaCoordinatorEndpoints(registry, orcaCoordinator);
+
+  eventBus.subscribe('session.turn.settled', async (ev) => {
+    const payload = ev.payload as {
+      sessionId?: string;
+      dispatchEpoch?: number;
+      outcome?: 'ok' | 'aborted' | 'failed';
+      tailText?: string;
+    };
+    if (!payload?.sessionId) return;
+    await orcaCoordinator
+      .onSessionTurnSettled(db.createRequestContext(ev.traceId), {
+        sessionId: payload.sessionId,
+        ...(payload.dispatchEpoch !== undefined ? { dispatchEpoch: payload.dispatchEpoch } : {}),
+        outcome: payload.outcome ?? 'ok',
+        ...(payload.tailText ? { tailText: payload.tailText } : {}),
+      })
+      .catch(() => {});
+  });
 
   // Stage B0-03: Asynchronously archive settled session work ledgers into project context timeline via EventBus (SVC-03)
   eventBus.subscribe('session.turn.settled', async (ev) => {
@@ -623,7 +781,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       req.method === 'POST' &&
       typeof req.headers['x-rakko-session-token'] === 'string' &&
       req.headers['x-rakko-session-token'].length > 0 &&
-      CONTAINER_CALLBACK_PATHS.has(pathnameOnly);
+      (CONTAINER_CALLBACK_PATHS.has(pathnameOnly) || pathnameOnly.startsWith('/api/orca/'));
 
     if (!isLoopbackHost && !isContainerCallback) {
       res.writeHead(403, { 'content-type': 'application/json' });
@@ -1063,7 +1221,10 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const chunks: Buffer[] = [];
           for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
-          const ctx = db.createRequestContext(`trc_km_${Date.now()}`);
+          const baseCtx = db.createRequestContext(`trc_km_${Date.now()}`);
+          // CT-10: Host Authority injects orcaRole='worker' for Orca Worker sessions so memory writes are hard-blocked
+          const orcaBinding = orcaCoordinator.getBindingForSession(tokenRec.sessionId);
+          const ctx = orcaBinding?.orcaRole === 'worker' ? { ...baseCtx, orcaRole: 'worker' as const } : baseCtx;
           const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
           const workingDir = session?.workingDir;
           const projectId = await resolveProjectIdForSession(ctx, session);
@@ -1209,6 +1370,246 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               break;
             default:
               throw new RakkoError('NOT_FOUND', `Unknown KM endpoint: ${url.pathname}`);
+          }
+
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+        }
+      })();
+      return;
+    }
+
+    // Stage B1: Host-authenticated Orca Lead & Worker HTTP bridge for Pi (/api/orca/*)
+    if (req.method === 'POST' && url.pathname.startsWith('/api/orca/')) {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const ctx = db.createRequestContext(`trc_orca_${Date.now()}`);
+          const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
+          const callerBinding = orcaCoordinator.getBindingForSession(tokenRec.sessionId);
+
+          let result: unknown;
+          if (url.pathname === '/api/orca/worker/send-to-lead') {
+            if (!callerBinding || callerBinding.orcaRole !== 'worker') {
+              throw new RakkoError('FORBIDDEN', 'Only Orca Worker sessions can call send_to_lead');
+            }
+            result = await orcaCoordinator.sendToLead(ctx, {
+              binding: callerBinding,
+              workerIdParam: typeof body.workerId === 'string' ? body.workerId : undefined,
+              message: String(body.message ?? ''),
+              statusHint: typeof body.statusHint === 'string' ? (body.statusHint as 'in_review' | 'blocked' | 'info') : undefined,
+              delivery: typeof body.delivery === 'string' ? (body.delivery as 'queue' | 'steer') : undefined,
+              silent: typeof body.silent === 'boolean' ? body.silent : undefined,
+              artifacts: Array.isArray(body.artifacts) ? body.artifacts.map(String) : undefined,
+            });
+          } else if (url.pathname.startsWith('/api/orca/lead/')) {
+            if (callerBinding?.orcaRole === 'worker') {
+              throw new RakkoError('FORBIDDEN', 'Orca Worker sessions cannot call Lead orchestration tools');
+            }
+            const toolName = url.pathname.slice('/api/orca/lead/'.length);
+            const requireLeadTeamId = () => {
+              const teamId = callerBinding?.orcaRole === 'lead' ? callerBinding.teamId : undefined;
+              if (!teamId) throw new RakkoError('CONFLICT', 'No active Orca team for this session; call start_team first');
+              return teamId;
+            };
+
+            switch (toolName) {
+              case 'start_team': {
+                const projectId = await resolveProjectIdForSession(ctx, session);
+                result = await orcaCoordinator.startTeam(ctx, {
+                  leadSessionId: tokenRec.sessionId,
+                  title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : session?.title ?? 'Orca Team',
+                  workingDir: session?.workingDir ?? process.cwd(),
+                  projectId,
+                  savedTeamId: typeof body.savedTeamId === 'string' ? body.savedTeamId : undefined,
+                  defaultPermissionMode: typeof body.defaultPermissionMode === 'string' ? (body.defaultPermissionMode as 'read-only' | 'workspace-write' | 'full-access') : undefined,
+                });
+                break;
+              }
+              case 'create_workers':
+                result = await orcaCoordinator.createWorkers(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workers: Array.isArray(body.workers) ? (body.workers as Parameters<OrcaCoordinatorService['createWorkers']>[1]['workers']) : [],
+                });
+                break;
+              case 'list_workers':
+                result = await orcaCoordinator.listWorkers(ctx, {
+                  teamId: requireLeadTeamId(),
+                  includeArchived: Boolean(body.includeArchived),
+                });
+                break;
+              case 'switch_focus':
+                result = await orcaCoordinator.switchFocus(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                });
+                break;
+              case 'send_to_worker':
+                result = await orcaCoordinator.sendToWorker(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                  message: String(body.message ?? ''),
+                  delivery: typeof body.delivery === 'string' ? (body.delivery as 'queue' | 'steer') : undefined,
+                  batchId: typeof body.batchId === 'string' ? body.batchId : undefined,
+                });
+                break;
+              case 'interrupt_worker':
+                result = await orcaCoordinator.interruptWorker(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                  message: String(body.message ?? ''),
+                  batchId: typeof body.batchId === 'string' ? body.batchId : undefined,
+                });
+                break;
+              case 'get_worker_queue_status':
+                result = await orcaCoordinator.queueGet(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                });
+                break;
+              case 'update_queued_message':
+                result = await orcaCoordinator.queueUpdate(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageId: String(body.queuedMessageId ?? ''),
+                  message: String(body.message ?? ''),
+                  expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+                });
+                break;
+              case 'cancel_queued_message':
+                result = await orcaCoordinator.queueCancel(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageId: String(body.queuedMessageId ?? ''),
+                  expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+                });
+                break;
+              case 'merge_queued_messages':
+                result = await orcaCoordinator.queueMerge(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageIds: Array.isArray(body.queuedMessageIds) ? body.queuedMessageIds.map(String) : [],
+                  message: String(body.message ?? ''),
+                  expectedVersion: Number(body.expectedVersion ?? 0),
+                });
+                break;
+              case 'move_queued_message':
+                result = await orcaCoordinator.queueMove(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageId: String(body.queuedMessageId ?? ''),
+                  position: Number(body.position ?? 0),
+                  expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+                });
+                break;
+              case 'hold_queued_message':
+                result = await orcaCoordinator.queueHold(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageId: String(body.queuedMessageId ?? ''),
+                  expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+                });
+                break;
+              case 'release_queue_hold':
+                result = await orcaCoordinator.queueRelease(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageId: String(body.queuedMessageId ?? ''),
+                  expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+                });
+                break;
+              case 'steer_queued_message':
+                result = await orcaCoordinator.queueSteer(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: typeof body.workerRef === 'string' ? body.workerRef : undefined,
+                  queuedMessageId: String(body.queuedMessageId ?? ''),
+                });
+                break;
+              case 'update_worker':
+                result = await orcaCoordinator.updateWorker(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                  role: typeof body.role === 'string' ? body.role : undefined,
+                  label: typeof body.label === 'string' ? body.label : undefined,
+                });
+                break;
+              case 'set_worker_runtime':
+                result = await orcaCoordinator.setWorkerRuntime(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                  harness: typeof body.harness === 'string' ? (body.harness as RuntimeKind) : undefined,
+                  modelGroup: typeof body.modelGroup === 'string' ? body.modelGroup : undefined,
+                  permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as 'read-only' | 'workspace-write' | 'full-access') : undefined,
+                  executionNodeId: typeof body.executionNodeId === 'string' ? body.executionNodeId : undefined,
+                });
+                break;
+              case 'idle_worker':
+                result = await orcaCoordinator.idleWorker(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                  reason: typeof body.reason === 'string' ? body.reason : undefined,
+                });
+                break;
+              case 'archive_worker':
+                result = await orcaCoordinator.archiveWorker(ctx, {
+                  teamId: requireLeadTeamId(),
+                  workerRef: String(body.workerRef ?? ''),
+                  diffDisposition: typeof body.diffDisposition === 'string' ? (body.diffDisposition as 'merge' | 'keep_branch' | 'discard') : undefined,
+                });
+                break;
+              case 'end_team':
+                result = await orcaCoordinator.endTeam(ctx, {
+                  teamId: requireLeadTeamId(),
+                  archiveWorkers: typeof body.archiveWorkers === 'boolean' ? body.archiveWorkers : undefined,
+                  diffDisposition: typeof body.diffDisposition === 'string' ? (body.diffDisposition as 'merge' | 'keep_branch' | 'discard') : undefined,
+                });
+                break;
+              case 'wait_for_batch':
+                result = await orcaCoordinator.waitForBatch(ctx, {
+                  teamId: requireLeadTeamId(),
+                  batchId: String(body.batchId ?? ''),
+                  timeoutSec: typeof body.timeoutSec === 'number' ? body.timeoutSec : undefined,
+                });
+                break;
+              case 'read_report':
+                result = await orcaCoordinator.readReport(ctx, {
+                  teamId: requireLeadTeamId(),
+                  reportId: String(body.reportId ?? ''),
+                  offset: typeof body.offset === 'number' ? body.offset : undefined,
+                  limit: typeof body.limit === 'number' ? body.limit : undefined,
+                });
+                break;
+              case 'list_saved_teams':
+                result = await orcaCoordinator.listSavedTeams(ctx);
+                break;
+              case 'save_team':
+                result = await orcaCoordinator.saveTeam(ctx, {
+                  savedTeamId: typeof body.savedTeamId === 'string' ? body.savedTeamId : undefined,
+                  name: String(body.name ?? ''),
+                  defaultPermissionMode: typeof body.defaultPermissionMode === 'string' ? (body.defaultPermissionMode as 'read-only' | 'workspace-write' | 'full-access') : undefined,
+                  members: Array.isArray(body.members) ? (body.members as Parameters<OrcaCoordinatorService['saveTeam']>[1]['members']) : [],
+                  expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
+                });
+                break;
+              case 'delete_saved_team':
+                result = await orcaCoordinator.deleteSavedTeam(ctx, { savedTeamId: String(body.savedTeamId ?? '') });
+                break;
+              default:
+                throw new RakkoError('NOT_FOUND', `Unknown Orca tool: ${toolName}`);
+            }
+          } else {
+            throw new RakkoError('NOT_FOUND', `Unknown Orca endpoint: ${url.pathname}`);
           }
 
           res.writeHead(200, { 'content-type': 'application/json' });
@@ -1386,6 +1787,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               data: ev.data,
             });
           }
+        } else if (frame.channel.kind === 'orca_team') {
+          const snap = await orcaCoordinator
+            .getTeam(db.createRequestContext(`tr_sub_${Date.now()}`), { teamId: frame.channel.teamId })
+            .catch(() => null);
+          if (snap) {
+            sendFrame(ws, {
+              type: 'stream.event',
+              subscriptionId: frame.subscriptionId,
+              topic: 'orca.team.updated',
+              data: snap,
+            });
+          }
         }
         return;
       }
@@ -1526,6 +1939,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     knowledgeMemory,
     workspaceNode,
     sessionRuntime,
+    orcaCoordinator,
     appHosting,
     registry,
     transport,
@@ -1538,6 +1952,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (sandboxHandle) await sandboxHandle.close();
+      await orcaCoordinator.close();
       await sessionRuntime.close();
       await workspaceNode.close();
       await appHosting.close();

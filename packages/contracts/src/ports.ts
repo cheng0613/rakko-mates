@@ -168,14 +168,21 @@ export interface SessionRuntimePort {
 
 export interface OrcaCoordinatorPort {
   startTeam: PortMethod;
+  getTeam: PortMethod;
+  getTeamByLeadSession: PortMethod;
+  listTeams: PortMethod;
   endTeam: PortMethod;
   createWorkers: PortMethod;
   listWorkers: PortMethod;
+  switchFocus: PortMethod;
   updateWorker: PortMethod;
+  setWorkerRuntime: PortMethod;
   idleWorker: PortMethod;
   archiveWorker: PortMethod;
   sendToWorker: PortMethod;
+  interruptWorker: PortMethod;
   waitForBatch: PortMethod;
+  readReport: PortMethod;
   sendToLead: PortMethod;
   boardCreateTasks: PortMethod;
   boardUpdateTask: PortMethod;
@@ -185,8 +192,14 @@ export interface OrcaCoordinatorPort {
   queueMerge: PortMethod;
   queueCancel: PortMethod;
   queueMove: PortMethod;
+  queueHold: PortMethod;
+  queueRelease: PortMethod;
   queueSteer: PortMethod;
+  setWorkerQueuePaused: PortMethod;
   recordHumanIntervention: PortMethod;
+  listSavedTeams: PortMethod;
+  saveTeam: PortMethod;
+  deleteSavedTeam: PortMethod;
 }
 
 export interface WorkflowOrchestratorPort {

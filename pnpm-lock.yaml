@@ -199,6 +199,9 @@ importers:
       '@rakko/service-model-gateway':
         specifier: workspace:*
         version: link:../../services/model-gateway
+      '@rakko/service-orca-coordinator':
+        specifier: workspace:*
+        version: link:../../services/orca-coordinator
       '@rakko/service-session-runtime':
         specifier: workspace:*
         version: link:../../services/session-runtime
@@ -230,6 +233,9 @@ importers:
       '@rakko/ui-host-sdk':
         specifier: workspace:*
         version: link:../../packages/ui-host-sdk
+      '@rakko/ui-orca':
+        specifier: workspace:*
+        version: link:../../packages/ui-orca
       '@rakko/ui-session':
         specifier: workspace:*
         version: link:../../packages/ui-session
@@ -314,6 +320,25 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/ui-orca:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@rakko/design-system':
+        specifier: workspace:*
+        version: link:../design-system
+      '@rakko/ui-host-sdk':
+        specifier: workspace:*
+        version: link:../ui-host-sdk
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+    devDependencies:
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.4
+
   packages/ui-session:
     dependencies:
       '@rakko/contracts':
@@ -374,6 +399,21 @@ importers:
       '@rakko/service-kit':
         specifier: workspace:*
         version: link:../../packages/service-kit
+
+  services/orca-coordinator:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@rakko/state-machines':
+        specifier: workspace:*
+        version: link:../../packages/state-machines
+      zod:
+        specifier: ^3.24.4
+        version: 3.25.76
 
   services/session-runtime:
     dependencies:

@@ -46,6 +46,8 @@ export interface StartAdapterSessionInput {
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
   kmEndpointUrl?: string;
+  orcaEndpointUrl?: string;
+  orcaRole?: 'lead' | 'worker';
   dockerSandbox?: DockerSandboxExecConfig;
   resumeNativeSessionId?: string;
   startupSignal?: AbortSignal;

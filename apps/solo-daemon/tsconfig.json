@@ -14,6 +14,7 @@
     { "path": "../../services/identity-team" },
     { "path": "../../services/knowledge-memory" },
     { "path": "../../services/model-gateway" },
+    { "path": "../../services/orca-coordinator" },
     { "path": "../../services/workspace-node" },
     { "path": "../../services/session-runtime" }
   ]
