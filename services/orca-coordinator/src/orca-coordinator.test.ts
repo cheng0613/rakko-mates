@@ -55,6 +55,7 @@ function createFakeRuntime(opts?: {
   const createdWorktrees = new Map<string, { id: string; repoRoot: string; path: string; branch: string }>();
   const removedWorktrees: Array<{ worktreeId: string; deleteBranch?: boolean }> = [];
   const deletedSessions: string[] = [];
+  const lifecycleOps: string[] = [];
 
   const runtime: OrcaRuntimeDeps = {
     async createWorkerSession(_ctx, _input) {
@@ -86,6 +87,7 @@ function createFakeRuntime(opts?: {
     },
     async idleReleaseSession(_ctx, sessionId) {
       idleReleasedSessions.push(sessionId);
+      lifecycleOps.push(`idleRelease:${sessionId}`);
       runningSessions.delete(sessionId);
     },
     isSessionRunning(sessionId) {
@@ -133,6 +135,7 @@ function createFakeRuntime(opts?: {
     },
     async removeWorktree(_ctx, input) {
       removedWorktrees.push(input);
+      lifecycleOps.push(`removeWorktree:${input.worktreeId}`);
       const wt = createdWorktrees.get(input.worktreeId);
       if (opts?.gitRepoRoot && wt) {
         if (fs.existsSync(wt.path)) {
@@ -169,6 +172,7 @@ function createFakeRuntime(opts?: {
     createdWorktrees,
     removedWorktrees,
     deletedSessions,
+    lifecycleOps,
   };
 }
 
@@ -545,6 +549,11 @@ describe('@rakko/service-orca-coordinator (Stage B1 · Cindy-aligned Pi Orca)', 
       });
       expect(arch1.worktreeAction).toBe('merged_and_removed');
       expect(fs.existsSync(path.join(repoRoot, 'feat-a.ts'))).toBe(true);
+      // Harness process must be released before worktree removal (Windows cwd lock)
+      const idleIdx = fake.lifecycleOps.indexOf(`idleRelease:${w1.sessionId}`);
+      const rmIdx = fake.lifecycleOps.indexOf(`removeWorktree:${w1.worktreeId}`);
+      expect(idleIdx).toBeGreaterThan(-1);
+      expect(rmIdx).toBeGreaterThan(idleIdx);
 
       // Discard w2 dirty changes cleanly on endTeam
       const finalEnd = await svc.endTeam(ctx, {

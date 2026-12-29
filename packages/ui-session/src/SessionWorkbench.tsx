@@ -171,6 +171,18 @@ export interface SessionWorkbenchProps {
   onOpenModelSettings?: () => void;
   onSelectSessionRef?: (sessionId: string) => void;
   onNewTask?: () => void;
+  orcaMode?: {
+    pendingEnabled: boolean;
+    teamActive: boolean;
+    workerCount: number;
+    runningCount: number;
+    splitOpen: boolean;
+    savedTeams: Array<{ id: string; name: string; memberCount: number }>;
+    selectedSavedTeamId: string;
+    onSelectPendingOrca: (enabled: boolean, savedTeamId?: string) => void;
+    onStartNow?: (savedTeamId?: string) => Promise<void>;
+    onToggleSplit: () => void;
+  };
 }
 
 interface ToolStepItem {
@@ -538,7 +550,7 @@ export function buildScrubberItems(turns: readonly RenderedTurn[], fallbackHarne
   return items;
 }
 
-type OpenPopover = 'plus' | 'perm' | 'model' | 'effort' | 'ws' | 'ledger' | 'new-node' | 'new-mode' | null;
+type OpenPopover = 'plus' | 'perm' | 'collab' | 'model' | 'effort' | 'ws' | 'ledger' | 'new-node' | 'new-mode' | null;
 
 interface LiveRunTelemetry {
   startedAtMs: number;
@@ -606,6 +618,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     onOpenModelSettings,
     onSelectSessionRef,
     onNewTask,
+    orcaMode,
   } = props;
 
   const [draft, setDraft] = useState('');
@@ -824,10 +837,11 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     };
   }, []);
 
-  const getAnchoredPopConfig = (kind: 'plus' | 'perm' | 'model' | 'effort') => {
-    const estSize: Record<'plus' | 'perm' | 'model' | 'effort', { width: number; height: number; align: 'left' | 'right' }> = {
+  const getAnchoredPopConfig = (kind: 'plus' | 'perm' | 'collab' | 'model' | 'effort') => {
+    const estSize: Record<'plus' | 'perm' | 'collab' | 'model' | 'effort', { width: number; height: number; align: 'left' | 'right' }> = {
       plus: { width: 344, height: 340, align: 'left' },
       perm: { width: 268, height: 170, align: 'left' },
+      collab: { width: 288, height: 220, align: 'left' },
       model: { width: 416, height: 410, align: 'right' },
       effort: { width: 292, height: 145, align: 'right' },
     };
@@ -837,7 +851,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     };
   };
 
-  const toggleAnchoredPop = (kind: 'plus' | 'perm' | 'model' | 'effort', anchorEl: HTMLElement) => {
+  const toggleAnchoredPop = (kind: 'plus' | 'perm' | 'collab' | 'model' | 'effort', anchorEl: HTMLElement) => {
     if (openPop === kind) {
       setOpenPop(null);
       setPopPos(null);
@@ -859,7 +873,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
   // Re-measure anchored composer popover after DOM layout & on window resize so it never clips or drifts
   useLayoutEffect(() => {
-    if (openPop !== 'plus' && openPop !== 'perm' && openPop !== 'model' && openPop !== 'effort') {
+    if (openPop !== 'plus' && openPop !== 'perm' && openPop !== 'collab' && openPop !== 'model' && openPop !== 'effort') {
       return;
     }
     const recompute = () => {
@@ -1678,6 +1692,94 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
         </div>
       )}
 
+      {/* POPOVER 4B: Collaboration Mode (Single Agent vs Orca Multi-Agent Team) */}
+      {openPop === 'collab' && orcaMode && (
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-perm-popover"
+          role="dialog"
+          aria-label="选择协作模式"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
+          <div className="rk-pop-group-label">执行协作模式</div>
+          {!orcaMode.teamActive ? (
+            <>
+              <button
+                type="button"
+                className={`rk-perm-option${!orcaMode.pendingEnabled ? ' selected' : ''}`}
+                onClick={() => {
+                  orcaMode.onSelectPendingOrca(false, '');
+                  setOpenPop(null);
+                }}
+              >
+                <div className="rk-perm-opt-title">单 Agent 模式</div>
+                <div className="rk-perm-opt-desc">当前会话由单个引擎直接执行任务</div>
+              </button>
+              <button
+                type="button"
+                className={`rk-perm-option${orcaMode.pendingEnabled && !orcaMode.selectedSavedTeamId ? ' selected' : ''}`}
+                onClick={() => {
+                  setOpenPop(null);
+                  if (activeSession && orcaMode.onStartNow) {
+                    void orcaMode.onStartNow('');
+                  } else {
+                    orcaMode.onSelectPendingOrca(true, '');
+                  }
+                }}
+              >
+                <div className="rk-perm-opt-title">
+                  {activeSession ? '立即开启 Orca 多 Agent 协同' : 'Orca 多 Agent 协同（Pi 默认双人班底）'}
+                </div>
+                <div className="rk-perm-opt-desc">
+                  发送后自动建 Lead + 独立 Worktree Workers 并展开主分屏
+                </div>
+              </button>
+              {orcaMode.savedTeams.length > 0 && (
+                <>
+                  <div className="rk-pop-group-label" style={{ marginTop: 4 }}>
+                    按已保存班底启动 Orca
+                  </div>
+                  {orcaMode.savedTeams.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      className={`rk-perm-option${orcaMode.pendingEnabled && orcaMode.selectedSavedTeamId === st.id ? ' selected' : ''}`}
+                      onClick={() => {
+                        setOpenPop(null);
+                        if (activeSession && orcaMode.onStartNow) {
+                          void orcaMode.onStartNow(st.id);
+                        } else {
+                          orcaMode.onSelectPendingOrca(true, st.id);
+                        }
+                      }}
+                    >
+                      <div className="rk-perm-opt-title">
+                        {st.name} ({st.memberCount} 人)
+                      </div>
+                      <div className="rk-perm-opt-desc">复用团队模板拉起并行 Worker</div>
+                    </button>
+                  ))}
+                </>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              className="rk-perm-option selected"
+              onClick={() => {
+                orcaMode.onToggleSplit();
+                setOpenPop(null);
+              }}
+            >
+              <div className="rk-perm-opt-title">
+                {orcaMode.splitOpen ? '折叠 Orca 协同分屏' : '展开 Orca 协同分屏'}（{orcaMode.workerCount} Worker）
+              </div>
+              <div className="rk-perm-opt-desc">当前会话已处于 Orca Lead 协作模式</div>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* POPOVER 4: Reasoning Effort 4-Step Slider Card */}
       {openPop === 'effort' && (
         <div
@@ -1793,6 +1895,40 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="m6 9 6 6 6-6" />
               </svg>
+            </button>
+          )}
+
+          {orcaMode && (
+            <button
+              type="button"
+              className={`rk-collab-pill${orcaMode.teamActive || orcaMode.pendingEnabled ? ' active' : ''}`}
+              title={
+                orcaMode.teamActive
+                  ? '展开/折叠 Orca 多 Agent 主舞台分屏'
+                  : orcaMode.pendingEnabled
+                    ? '已选择 Orca 多 Agent 协同模式，发送即自动拉起小队'
+                    : '切换单 Agent / Orca 多 Agent 协同模式'
+              }
+              aria-label="协作模式"
+              onClick={(e) => {
+                if (orcaMode.teamActive) {
+                  orcaMode.onToggleSplit();
+                } else {
+                  toggleAnchoredPop('collab', e.currentTarget);
+                }
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M12 4v16" />
+              </svg>
+              <span>
+                {orcaMode.teamActive
+                  ? `Orca · ${orcaMode.workerCount}${orcaMode.runningCount > 0 ? ` (${orcaMode.runningCount}运行)` : ''}`
+                  : orcaMode.pendingEnabled
+                    ? 'Orca 协同'
+                    : '单 Agent'}
+              </span>
             </button>
           )}
         </div>
