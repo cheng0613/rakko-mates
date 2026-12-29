@@ -7,6 +7,7 @@ import {
   computeFisheyeWidthPx,
   formatCompactTokens,
   formatDurationMinSec,
+  formatTpsCompact,
   parseMarkdownBlocks,
   tokenizeCode,
 } from './index.js';
@@ -122,6 +123,8 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
     expect(formatDurationMinSec(158)).toBe('2m 38s');
     expect(formatCompactTokens(420)).toBe('420 tok');
     expect(formatCompactTokens(63_500)).toBe('63.5k tok');
+    expect(formatTpsCompact(4.26)).toBe('4.3 tok/s');
+    expect(formatTpsCompact(181.4)).toBe('181 tok/s');
 
     const emptySpark = buildSparklineSvgPaths([]);
     expect(emptySpark.linePoints).toContain(',');

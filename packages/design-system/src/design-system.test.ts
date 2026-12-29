@@ -14,9 +14,9 @@ import {
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('@rakko/design-system', () => {
-  it('defines matching Light/Dark values for all 45 color tokens and all 40 size tokens', () => {
+  it('defines matching Light/Dark values for all 45 color tokens and all 43 size tokens', () => {
     expect(DESIGN_SYSTEM_TOKENS).toHaveLength(45);
-    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(40);
+    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(43);
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(LIGHT_TOKENS[token]).toBeTruthy();
       expect(DARK_TOKENS[token]).toBeTruthy();
@@ -44,6 +44,15 @@ describe('@rakko/design-system', () => {
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(tokensCss).toContain(`${token}: ${LIGHT_TOKENS[token]};`);
       expect(tokensCss).toContain(`${token}: ${DARK_TOKENS[token]};`);
+    }
+
+    // Mechanical guard: every CSS var(--*) referenced by apps/web/src/styles.css must exist in tokens.css
+    const webCssPath = path.resolve(pkgRoot, '../../apps/web/src/styles.css');
+    if (fs.existsSync(webCssPath)) {
+      const webCss = fs.readFileSync(webCssPath, 'utf8');
+      const usedVars = new Set(Array.from(webCss.matchAll(/var\((--[a-z0-9-]+)/g), (m) => m[1]!));
+      const missing = Array.from(usedVars).filter((v) => !tokensCss.includes(`${v}:`));
+      expect(missing).toEqual([]);
     }
   });
 });

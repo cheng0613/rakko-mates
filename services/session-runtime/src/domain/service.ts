@@ -636,8 +636,26 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         }
       }
       const events = repository.listEventsAfter(input.sessionId, 0);
-      const charCount = events.reduce((sum, e) => sum + JSON.stringify(e.data).length, 0);
-      const estTokens = Math.ceil(charCount / 4);
+      let estTokens = 0;
+      for (const e of events) {
+        const d = (e.data ?? {}) as Record<string, unknown>;
+        const attachments = Array.isArray(d.attachments) ? (d.attachments as Array<Record<string, unknown>>) : null;
+        if (attachments && attachments.length > 0) {
+          const stripped = {
+            ...d,
+            attachments: attachments.map((a) => ({
+              name: a.name,
+              mimeType: a.mimeType,
+              ...(typeof a.textExcerpt === 'string' ? { textExcerpt: a.textExcerpt } : {}),
+            })),
+          };
+          estTokens += Math.ceil(JSON.stringify(stripped).length / 4);
+          const imageCount = attachments.filter((a) => typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/')).length;
+          estTokens += imageCount * 1000;
+        } else {
+          estTokens += Math.ceil(JSON.stringify(d).length / 4);
+        }
+      }
       return {
         inputTokens: estTokens,
         outputTokens: 0,
