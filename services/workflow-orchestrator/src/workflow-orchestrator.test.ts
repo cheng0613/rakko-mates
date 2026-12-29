@@ -269,4 +269,129 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
       await handle.close();
     }
   });
+
+  it('B2.5: runs draft startTestRun -> human teammate gate -> reject_to_node with resume_on_rework -> verified save', async () => {
+    const repo = new WorkflowOrchestratorRepository(':memory:');
+    const sessionCalls: Array<{ nodeId: string; resumeSessionId?: string; reworkReason?: string }> = [];
+    const svc = createWorkflowOrchestratorService({
+      repository: repo,
+      runtime: {
+        resolveTeammate: async (_ctx, slug) =>
+          slug === 'zhang-approver'
+            ? {
+                id: 'tmt_human_1',
+                orgId: 'org_1',
+                workspaceId: 'ws_1',
+                slug: 'zhang-approver',
+                displayName: '张工',
+                kind: 'human',
+                roleCategory: 'reviewer',
+                visibility: 'workspace',
+                version: 1,
+                personaPrompt: '审核上线风险',
+                defaultHarness: 'pi',
+                modelPolicy: { primaryRoute: 'standard', fallbackRoutes: [] },
+                permissionMode: 'read-only',
+                worktreeMode: 'shared_root',
+                boundSkills: [],
+                allowedMcpTools: '*',
+                cuaEnabled: false,
+                readProjectMemory: true,
+                writeProjectMemory: false,
+                wikiWritePaths: ['wiki/**'],
+                humanProfile: { userId: 'usr_zhang', email: 'zhang@example.com', title: 'Architect', notifyChannel: 'inbox' },
+                createdBy: 'usr_1',
+                createdAtMs: 1,
+                updatedAtMs: 1,
+              }
+            : null,
+        runAgentNode: async (_ctx, input) => {
+          sessionCalls.push({
+            nodeId: input.nodeId,
+            ...(input.resumeSessionId ? { resumeSessionId: input.resumeSessionId } : {}),
+            ...(input.reworkReason ? { reworkReason: input.reworkReason } : {}),
+          });
+          return {
+            text: `done-${sessionCalls.length}`,
+            sessionId: input.resumeSessionId ?? 'ses_dev_initial',
+            costMicros: 5_000,
+          };
+        },
+      },
+    });
+    const ctx = makeCtx();
+    const projectId = 'prj_b25_wf';
+
+    try {
+      const draftDsl = {
+        apiVersion: 'rakko.dev/v1' as const,
+        kind: 'Workflow' as const,
+        metadata: { slug: 'verified-delivery', name: '带真人审批的研发流', version: 1, visibility: 'workspace' as const },
+        triggers: [{ type: 'manual' as const }],
+        limits: { maxDurationSec: 3600, maxBudgetUsd: 10, maxCallDepth: 3, maxSteps: 20 },
+        inputs: { requirement: { type: 'string' as const } },
+        nodes: [
+          {
+            id: 'build',
+            type: 'teammate_agent' as const,
+            label: '编码伙伴',
+            config: { teammateSlug: 'dev-ai', prompt: '实现需求', contextMode: 'resume_on_rework' },
+          },
+          {
+            id: 'human_review',
+            type: 'human_gate' as const,
+            label: '张工审核',
+            config: { mode: 'diff_review', approverTeammateSlugs: ['zhang-approver'], approverRoles: ['admin'] },
+          },
+        ],
+        edges: [{ from: 'build', to: 'human_review' }],
+      };
+
+      // 1. Draft test run without polluting published workflow versions
+      const testRun = await svc.startTestRun(ctx, { definition: draftDsl, projectId });
+      expect(testRun.run.isTestRun).toBe(true);
+      expect(testRun.run.status).toBe('waiting_human');
+      expect(sessionCalls).toHaveLength(1);
+      expect(sessionCalls[0]?.resumeSessionId).toBeUndefined();
+
+      // 2. Non-approver viewer blocked by Host Authority on human_gate
+      await expect(
+        svc.resolveHumanGate(makeCtx({ actorUserId: 'usr_other', actorRole: 'viewer' }), {
+          runId: testRun.run.id,
+          decision: 'approve',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      // 3. Assigned human teammate rejects to 'build' -> 'build' resumes SAME sessionId (resume_on_rework)!
+      const reworked = await svc.resolveHumanGate(makeCtx({ actorUserId: 'usr_zhang', actorRole: 'operator' }), {
+        runId: testRun.run.id,
+        decision: 'reject_to_node',
+        targetNodeId: 'build',
+        comment: '请补齐边界校验',
+      });
+      expect(reworked.run.status).toBe('waiting_human');
+      expect(sessionCalls).toHaveLength(2);
+      expect(sessionCalls[1]?.resumeSessionId).toBe('ses_dev_initial');
+      expect(sessionCalls[1]?.reworkReason).toBe('请补齐边界校验');
+
+      // 4. Assigned human approves -> test run succeeds -> saveWorkflow binds verifiedRunId & projectId
+      const passed = await svc.resolveHumanGate(makeCtx({ actorUserId: 'usr_zhang', actorRole: 'operator' }), {
+        runId: testRun.run.id,
+        decision: 'approve',
+      });
+      expect(passed.run.status).toBe('succeeded');
+
+      const saved = await svc.saveWorkflow(ctx, {
+        definition: draftDsl,
+        projectId,
+        publish: true,
+        verifiedRunId: passed.run.id,
+      });
+      expect(saved.workflow.projectId).toBe(projectId);
+      expect(saved.workflow.lastVerifiedRunId).toBe(passed.run.id);
+      expect((await svc.listWorkflows(ctx, { projectId })).map((w) => w.slug)).toEqual(['verified-delivery']);
+    } finally {
+      repo.close();
+    }
+  });
 });

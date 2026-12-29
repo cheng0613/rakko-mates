@@ -4380,3 +4380,247 @@
   gap: 16px;
   align-items: start;
 }
+
+/* Stage B2.5: Project Space Strip, Flow Copilot Right Pane, Testbar, Project LLM Wiki & Two-Step Wizard */
+.rk-proj-space-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  flex-wrap: wrap;
+}
+.rk-sb-proj-shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 6px;
+}
+.rk-wf-testbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  flex-wrap: wrap;
+}
+.rk-wf-right-pane {
+  width: 340px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.rk-wf-right-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+}
+.rk-wf-right-tab {
+  flex: 1;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.rk-wf-right-tab.active {
+  background: var(--surface);
+  color: var(--text-primary);
+  border-color: var(--border-default);
+}
+.rk-wf-inspector-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rk-wf-copilot {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.rk-wf-copilot-feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rk-wf-copilot-welcome {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+}
+.rk-wf-copilot-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rk-wf-copilot-chip {
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.rk-wf-copilot-chip:hover {
+  border-color: var(--accent);
+}
+.rk-wf-cp-msg {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rk-wf-cp-user {
+  background: var(--surface);
+}
+.rk-wf-cp-proposal {
+  border-color: var(--accent);
+}
+.rk-wf-cp-role {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+.rk-wf-cp-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.rk-wf-cp-proposal-meta {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-default);
+}
+.rk-wf-copilot-composer {
+  padding: 10px;
+  border-top: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Project LLM Wiki Workbench */
+.rk-wiki-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--surface);
+}
+.rk-wiki-rail {
+  width: 260px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  padding: 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rk-wiki-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.rk-wiki-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  flex-wrap: wrap;
+}
+.rk-wiki-content-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+.rk-wiki-markdown {
+  margin: 0;
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.rk-wiki-log-rail {
+  width: 260px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  padding: 12px;
+  overflow-y: auto;
+}
+
+/* Two-Step New Project Wizard Modal */
+.rk-wizard-modal {
+  width: 92%;
+  max-width: 580px;
+  border-radius: 14px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  box-shadow: var(--shadow-menu);
+  padding: 18px 20px;
+}
+.rk-wizard-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+.rk-wizard-mode-card {
+  padding: 14px;
+  border-radius: 11px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  color: var(--text-primary);
+}
+.rk-wizard-mode-card.recommended {
+  border-color: var(--accent);
+}
+.rk-wizard-mode-card:hover {
+  background: var(--surface);
+  border-color: var(--accent);
+}

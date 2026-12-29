@@ -12,6 +12,7 @@ import {
   type RequestContext,
   type RuntimeKind,
   type SessionCheckpointRecord,
+  type SessionKind,
   type SessionSearchHit,
   type SessionWorkLedger,
   type SidebarTagColor,
@@ -90,6 +91,7 @@ export interface RuntimeSessionBindings {
   kmEndpointUrl?: string;
   orcaEndpointUrl?: string;
   orcaRole?: 'lead' | 'worker';
+  copilotEndpointUrl?: string;
   dockerSandbox?: DockerSandboxExecConfig;
 }
 
@@ -139,6 +141,8 @@ export interface CreateSessionInput {
   workingDir: string;
   worktreeId?: string;
   projectId?: string;
+  sessionKind?: SessionKind;
+  teammateSlug?: string;
   permissionMode?: PermissionMode;
 }
 
@@ -438,6 +442,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(bindings.kmEndpointUrl ? { kmEndpointUrl: bindings.kmEndpointUrl } : {}),
       ...(bindings.orcaEndpointUrl ? { orcaEndpointUrl: bindings.orcaEndpointUrl } : {}),
       ...(bindings.orcaRole ? { orcaRole: bindings.orcaRole } : {}),
+      ...(bindings.copilotEndpointUrl ? { copilotEndpointUrl: bindings.copilotEndpointUrl } : {}),
       ...(bindings.dockerSandbox ? { dockerSandbox: bindings.dockerSandbox } : {}),
     });
     activeHandles.set(session.id, {
@@ -514,6 +519,8 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
         ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
+        ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
         status: 'idle',
       });

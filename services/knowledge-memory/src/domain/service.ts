@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   ID_PREFIXES,
@@ -45,6 +47,12 @@ import {
   type ScheduleTriggerKind,
   type SkillDocument,
   type SkillListResult,
+  type WikiIndexPromptBlock,
+  type WikiLintIssue,
+  type WikiLintReport,
+  type WikiLogEntry,
+  type WikiPageRecord,
+  type WikiSearchHit,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
 import { buildScheduleFireKey, computeNextCronTimestamp } from '@rakko/state-machines';
@@ -84,6 +92,16 @@ import {
   type McpTransportDriver,
 } from '../mcp-gateway.js';
 import { buildSkillsListResult, discoverAllSkills } from '../skills.js';
+import {
+  buildWikiPromptBlock,
+  extractAssetUris,
+  extractWikiLinks,
+  inferWikiSummary,
+  inferWikiTitle,
+  isWikiPathAllowed,
+  normalizeWikiPath,
+  resolveWikiLinkToPath,
+} from '../wiki-helpers.js';
 
 export interface SecretCipherAdapter {
   encrypt(plaintext: string): string;
@@ -352,10 +370,72 @@ export interface KnowledgeMemoryService {
     input: { projectId: string; query: string; limit?: number | undefined },
   ): Promise<ProjectContextEntry[]>;
 
-  /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster + Project Hub hints. */
+  // B2.5: Project LLM Wiki (raw/ assets + wiki/ linked Markdown + log.md)
+  wikiEnsureIndex(
+    ctx: RequestContext,
+    input: { projectId: string; projectName?: string | undefined },
+  ): Promise<WikiPageRecord>;
+  wikiList(
+    ctx: RequestContext,
+    input: { projectId: string; prefix?: string | undefined },
+  ): Promise<WikiPageRecord[]>;
+  wikiRead(
+    ctx: RequestContext,
+    input: { projectId: string; path: string },
+  ): Promise<WikiPageRecord>;
+  wikiWrite(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      path: string;
+      content: string;
+      title?: string | undefined;
+      summary?: string | undefined;
+      tags?: string[] | undefined;
+      teammateSlug?: string | undefined;
+      allowedWritePaths?: string[] | undefined;
+      sourceRunId?: string | undefined;
+      logSummary?: string | undefined;
+    },
+  ): Promise<{ page: WikiPageRecord; created: boolean }>;
+  wikiDelete(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      path: string;
+      teammateSlug?: string | undefined;
+      allowedWritePaths?: string[] | undefined;
+    },
+  ): Promise<{ deleted: boolean }>;
+  wikiSearch(
+    ctx: RequestContext,
+    input: { projectId: string; query: string; limit?: number | undefined },
+  ): Promise<WikiSearchHit[]>;
+  wikiLog(
+    ctx: RequestContext,
+    input: { projectId: string; limit?: number | undefined },
+  ): Promise<WikiLogEntry[]>;
+  wikiLint(ctx: RequestContext, input: { projectId: string }): Promise<WikiLintReport>;
+  wikiGetPromptIndex(
+    ctx: RequestContext,
+    input: { projectId: string; maxBytes?: number | undefined },
+  ): Promise<WikiIndexPromptBlock>;
+  wikiExportToDir(
+    ctx: RequestContext,
+    input: { projectId: string; targetDir: string },
+  ): Promise<{ exportRoot: string; pagesWritten: number; assetsManifestCount: number }>;
+
+  /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster + Project Hub + Project LLM Wiki. */
   buildPromptEcosystemAppendix(
     ctx: RequestContext,
-    input?: { workingDir?: string | undefined; projectId?: string | undefined },
+    input?: {
+      workingDir?: string | undefined;
+      projectId?: string | undefined;
+      boundSkills?: string[] | undefined;
+      allowedMcpTools?: string[] | '*' | undefined;
+      readProjectMemory?: boolean | undefined;
+      teammateId?: string | undefined;
+    },
   ): Promise<string>;
 
   // B2-03: Scheduler & Webhook/Event Triggers (KM-06 / KM-07)
@@ -1115,25 +1195,54 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       const sections: string[] = [];
 
       // 1. Compact Memory Index (KM-01 / KM-02)
-      const memIdx = await service.getPromptMemoryIndex(ctx, input);
-      if (memIdx.combinedMarkdown) {
-        sections.push(
-          [
-            '[Rakko Long-Term Memory Index]',
-            'Use memory_read(name) for full details, memory_search(query) to search, and memory_write(...) to persist durable user preferences or project rules.',
-            memIdx.combinedMarkdown,
-          ].join('\n'),
-        );
+      if (input?.readProjectMemory !== false) {
+        const memIdx = await service.getPromptMemoryIndex(ctx, input);
+        if (memIdx.combinedMarkdown) {
+          sections.push(
+            [
+              '[Rakko Long-Term Memory Index]',
+              'Use memory_read(name) for full details, memory_search(query) to search, and memory_write(...) to persist durable user preferences or project rules.',
+              memIdx.combinedMarkdown,
+            ].join('\n'),
+          );
+        }
       }
 
-      // 2. Compact 3KB Skills Roster (KM-04)
+      // 1b. Teammate dedicated memory notes (if teammateId specified)
+      if (input?.teammateId) {
+        const tmMems = repository.listMemoryEntries('teammate', input.teammateId);
+        if (tmMems.length > 0) {
+          sections.push(
+            [
+              `[Teammate Dedicated Memory (${input.teammateId})]`,
+              ...tmMems.slice(0, 12).map((m) => `- ${m.name}: ${m.title} — ${m.description}`),
+            ].join('\n'),
+          );
+        }
+      }
+
+      // 2. Compact 3KB Skills Roster (KM-04), honoring teammate boundSkills if configured
       const skillsRes = await service.listSkills(ctx, input);
-      if (skillsRes.rosterMarkdown) {
+      if (input?.boundSkills && input.boundSkills.length > 0) {
+        const boundSet = new Set(input.boundSkills);
+        const matched = skillsRes.skills.filter((s) => boundSet.has(s.slug));
+        if (matched.length > 0) {
+          sections.push(
+            [
+              '# Bound Teammate Skills (call skill_load(slug) before applying)',
+              ...matched.map((s) => `- ${s.slug}: ${s.description}`),
+            ].join('\n'),
+          );
+        }
+      } else if (skillsRes.rosterMarkdown) {
         sections.push(skillsRes.rosterMarkdown.trim());
       }
 
-      // 3. Lightweight External MCP Roster (KM-05)
-      const mcpTools = await service.mcpListTools(ctx, { includeDrifted: false });
+      // 3. Lightweight External MCP Roster (KM-05), filtered by teammate allowedMcpTools
+      const mcpTools = await service.mcpListTools(ctx, {
+        includeDrifted: false,
+        ...(Array.isArray(input?.allowedMcpTools) ? { allowedQualifiedTools: input.allowedMcpTools } : {}),
+      });
       if (mcpTools.length > 0) {
         const mcpLines = [
           '# External MCP Tools (call mcp_describe_tool before mcp_call_tool)',
@@ -1161,7 +1270,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
           }
           if (assets.length > 0) {
             hubLines.push(
-              `- Project Assets (${assets.length} shown): ${assets
+              `- Project Assets / raw/ (${assets.length} shown): ${assets
                 .slice(0, 8)
                 .map((a) => `${a.name} (${a.uri})`)
                 .join(', ')}`,
@@ -1176,6 +1285,12 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
             );
           }
           sections.push(hubLines.join('\n'));
+        }
+
+        // 5. B2.5 Project LLM Wiki Index (<=3KB compact overview)
+        const wikiPrompt = await service.wikiGetPromptIndex(ctx, { projectId: input.projectId, maxBytes: 3072 });
+        if (wikiPrompt.promptBlock) {
+          sections.push(wikiPrompt.promptBlock);
         }
       }
 
@@ -1446,6 +1561,308 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async contextSearch(ctx, input) {
       return repository.searchProjectContextEntries(ctx.workspaceId, input.projectId, input.query, input.limit ?? 15);
+    },
+
+    // --- B2.5: Project LLM Wiki (raw/ + wiki/ + log.md) ---
+
+    async wikiEnsureIndex(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) {
+        throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      }
+      const existing = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/index.md');
+      if (existing) return existing;
+      const now = getNowMs();
+      const projTitle = input.projectName?.trim() || projectId;
+      const starterContent = [
+        `# ${projTitle} · 项目知识库总览`,
+        '',
+        '本项目下所有 AI 伙伴、SOP 节点与协作者共用此活知识库（LLM Wiki）。',
+        '',
+        '## 核心页面',
+        '- [[overview]] — 项目背景、目标与约束',
+        '- [[architecture]] — 架构设计与模块分工',
+        '- [[workflows]] — 编排 SOP 与伙伴协作规范',
+        '',
+        '## 静态资源（raw/）',
+        '所有上传的原型图、规范文档和节点产物统一以 `asset://` 形式保存在项目资产库，可直接在本 Wiki 中引用。',
+      ].join('\n');
+      const { page } = repository.upsertWikiPage({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        path: 'wiki/index.md',
+        title: `${projTitle} · 知识库总览`,
+        summary: '项目 LLM Wiki 总导航页，连接各模块活文档与 raw/ 静态资产',
+        content: starterContent,
+        links: extractWikiLinks(starterContent),
+        sourceAssetUris: extractAssetUris(starterContent),
+        tags: ['index'],
+        updatedBy: ctx.actorUserId,
+        nowMs: now,
+      });
+      repository.appendWikiLog({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        action: 'create',
+        pagePath: 'wiki/index.md',
+        summary: `初始化项目「${projTitle}」LLM Wiki 总索引`,
+        actor: ctx.actorUserId,
+        nowMs: now,
+      });
+      return page;
+    },
+
+    async wikiList(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      return repository.listWikiPages(ctx.workspaceId, projectId, input.prefix?.trim() || undefined);
+    },
+
+    async wikiRead(ctx, input) {
+      const projectId = input.projectId.trim();
+      const pagePath = normalizeWikiPath(input.path);
+      const page = repository.getWikiPage(ctx.workspaceId, projectId, pagePath);
+      if (!page) {
+        throw new RakkoError('NOT_FOUND', `Wiki page "${pagePath}" not found in project "${projectId}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+      return page;
+    },
+
+    async wikiWrite(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const pagePath = normalizeWikiPath(input.path);
+      if (!isWikiPathAllowed(pagePath, input.allowedWritePaths)) {
+        throw new RakkoError(
+          'FORBIDDEN',
+          `Teammate "${input.teammateSlug ?? ctx.actorUserId}" is not allowed to write wiki path "${pagePath}"`,
+          { traceId: ctx.traceId },
+        );
+      }
+      const content = input.content.replace(/\r\n/g, '\n');
+      if (Buffer.byteLength(content, 'utf8') > 512 * 1024) {
+        throw new RakkoError('INVALID_PARAMS', 'Wiki page content exceeds 512KB limit', { traceId: ctx.traceId });
+      }
+      const now = getNowMs();
+      const title = input.title?.trim() || inferWikiTitle(pagePath, content);
+      const summary = input.summary?.trim() || inferWikiSummary(content);
+      const links = extractWikiLinks(content);
+      const sourceAssetUris = extractAssetUris(content);
+      const { page, created } = repository.upsertWikiPage({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        path: pagePath,
+        title,
+        summary,
+        content,
+        links,
+        sourceAssetUris,
+        tags: input.tags ?? [],
+        updatedBy: ctx.actorUserId,
+        ...(input.teammateSlug ? { updatedByTeammate: input.teammateSlug } : {}),
+        nowMs: now,
+      });
+      repository.appendWikiLog({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        action: created ? 'create' : 'update',
+        pagePath,
+        summary: input.logSummary?.trim() || `${created ? '新建' : '更新'}页面「${title}」(v${page.version})`,
+        actor: ctx.actorUserId,
+        ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+        ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+        nowMs: now,
+      });
+      return { page, created };
+    },
+
+    async wikiDelete(ctx, input) {
+      const projectId = input.projectId.trim();
+      const pagePath = normalizeWikiPath(input.path);
+      if (!isWikiPathAllowed(pagePath, input.allowedWritePaths)) {
+        throw new RakkoError(
+          'FORBIDDEN',
+          `Teammate "${input.teammateSlug ?? ctx.actorUserId}" is not allowed to delete wiki path "${pagePath}"`,
+          { traceId: ctx.traceId },
+        );
+      }
+      const deleted = repository.deleteWikiPage(ctx.workspaceId, projectId, pagePath);
+      if (deleted) {
+        repository.appendWikiLog({
+          workspaceId: ctx.workspaceId,
+          projectId,
+          action: 'delete',
+          pagePath,
+          summary: `删除页面 ${pagePath}`,
+          actor: ctx.actorUserId,
+          ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+          nowMs: getNowMs(),
+        });
+      }
+      return { deleted };
+    },
+
+    async wikiSearch(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      return repository.searchWikiPages(ctx.workspaceId, projectId, input.query, input.limit ?? 15);
+    },
+
+    async wikiLog(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      return repository.listWikiLogs(ctx.workspaceId, projectId, input.limit ?? 50);
+    },
+
+    async wikiLint(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const pageMap = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
+      const inboundCount = new Map<string, number>();
+      const referencedAssets = new Set<string>();
+      const issues: WikiLintIssue[] = [];
+
+      if (!pageMap.has('wiki/index.md')) {
+        issues.push({
+          kind: 'missing_index',
+          pagePath: 'wiki/index.md',
+          message: '缺少项目总索引页 wiki/index.md，建议先初始化总览页。',
+        });
+      }
+
+      for (const page of pages) {
+        for (const uri of page.sourceAssetUris) referencedAssets.add(uri);
+        for (const link of page.links) {
+          const resolved = resolveWikiLinkToPath(link).toLowerCase();
+          if (!pageMap.has(resolved)) {
+            issues.push({
+              kind: 'broken_link',
+              pagePath: page.path,
+              target: link,
+              message: `页面 ${page.path} 存在断链 [[${link}]]（目标 ${resolveWikiLinkToPath(link)} 尚不存在）。`,
+            });
+          } else {
+            inboundCount.set(resolved, (inboundCount.get(resolved) ?? 0) + 1);
+          }
+        }
+      }
+
+      for (const page of pages) {
+        const lower = page.path.toLowerCase();
+        if (lower !== 'wiki/index.md' && (inboundCount.get(lower) ?? 0) === 0) {
+          issues.push({
+            kind: 'orphan_page',
+            pagePath: page.path,
+            message: `页面 ${page.path} 未被任何其他页面或 wiki/index.md 链接，建议归入索引。`,
+          });
+        }
+      }
+
+      for (const asset of assets) {
+        if (!referencedAssets.has(asset.uri)) {
+          issues.push({
+            kind: 'unreferenced_asset',
+            pagePath: `raw/${asset.name}`,
+            target: asset.uri,
+            message: `静态资源「${asset.name}」(${asset.uri}) 尚未在任何 Wiki 页面中被引用。`,
+          });
+        }
+      }
+
+      const now = getNowMs();
+      repository.appendWikiLog({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        action: 'lint',
+        pagePath: 'wiki/index.md',
+        summary: `Wiki 体检完成：检查 ${pages.length} 页与 ${assets.length} 个静态资源，发现 ${issues.length} 项待整理`,
+        actor: ctx.actorUserId,
+        nowMs: now,
+      });
+
+      return {
+        projectId,
+        checkedPages: pages.length,
+        checkedAssets: assets.length,
+        issues,
+        checkedAtMs: now,
+      };
+    },
+
+    async wikiGetPromptIndex(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      return buildWikiPromptBlock(projectId, pages, assets.length, input.maxBytes ?? 3072);
+    },
+
+    async wikiExportToDir(ctx, input) {
+      const projectId = input.projectId.trim();
+      const absBase = path.resolve(input.targetDir);
+      if (!projectId || !input.targetDir.trim()) {
+        throw new RakkoError('INVALID_PARAMS', 'projectId and targetDir are required', { traceId: ctx.traceId });
+      }
+      const exportRoot = path.join(absBase, '.rakko', 'wiki');
+      fs.mkdirSync(exportRoot, { recursive: true });
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      for (const p of pages) {
+        const rel = p.path.startsWith('wiki/') ? p.path.slice('wiki/'.length) : p.path;
+        const full = path.join(exportRoot, ...rel.split('/'));
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, `${p.content.replace(/\r\n/g, '\n')}\n`, 'utf8');
+      }
+      const logs = repository.listWikiLogs(ctx.workspaceId, projectId, 100);
+      const logMd = [
+        '# Project LLM Wiki Log',
+        '',
+        ...logs.map(
+          (l) =>
+            `- [${new Date(l.createdAtMs).toISOString()}] (${l.action}) \`${l.pagePath}\`${l.teammateSlug ? ` [@${l.teammateSlug}]` : ''}: ${l.summary}`,
+        ),
+        '',
+      ].join('\n');
+      fs.writeFileSync(path.join(exportRoot, 'log.md'), logMd, 'utf8');
+
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const rawDir = path.join(exportRoot, 'raw');
+      fs.mkdirSync(rawDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(rawDir, 'manifest.json'),
+        `${JSON.stringify(
+          assets.map((a) => ({
+            id: a.id,
+            uri: a.uri,
+            name: a.name,
+            kind: a.kind,
+            mimeType: a.mimeType,
+            sizeBytes: a.sizeBytes,
+            sha256: a.sha256,
+            tags: a.tags,
+          })),
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      repository.appendWikiLog({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        action: 'export',
+        pagePath: 'wiki/index.md',
+        summary: `已镜像导出 ${pages.length} 个 Wiki 页面与 ${assets.length} 个资产清单至 .rakko/wiki`,
+        actor: ctx.actorUserId,
+        nowMs: getNowMs(),
+      });
+      return {
+        exportRoot: exportRoot.replaceAll('\\', '/'),
+        pagesWritten: pages.length,
+        assetsManifestCount: assets.length,
+      };
     },
 
     // --- B2-03: Scheduler & HMAC Webhook Guard (KM-06 / KM-07) ---
@@ -2063,6 +2480,87 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
       })
       .parse(raw);
     return service.contextSearch(ctx, input);
+  });
+
+  // B2.5: Project LLM Wiki RPC endpoints
+  registry.register('knowledge-memory', 'wikiEnsureIndex', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1), projectName: z.string().optional() }).parse(raw);
+    return service.wikiEnsureIndex(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiList', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1), prefix: z.string().optional() }).parse(raw);
+    return service.wikiList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiRead', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1), path: z.string().min(1) }).parse(raw);
+    return service.wikiRead(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiWrite', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        content: z.string(),
+        title: z.string().optional(),
+        summary: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+        teammateSlug: z.string().optional(),
+        allowedWritePaths: z.array(z.string()).optional(),
+        sourceRunId: z.string().optional(),
+        logSummary: z.string().optional(),
+      })
+      .parse(raw);
+    return service.wikiWrite(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiDelete', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        teammateSlug: z.string().optional(),
+        allowedWritePaths: z.array(z.string()).optional(),
+      })
+      .parse(raw);
+    return service.wikiDelete(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiSearch', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        query: z.string().min(1),
+        limit: z.number().int().positive().max(50).optional(),
+      })
+      .parse(raw);
+    return service.wikiSearch(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiLog', (ctx, raw) => {
+    const input = z
+      .object({ projectId: z.string().min(1), limit: z.number().int().positive().max(100).optional() })
+      .parse(raw);
+    return service.wikiLog(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiLint', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1) }).parse(raw);
+    return service.wikiLint(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiGetPromptIndex', (ctx, raw) => {
+    const input = z
+      .object({ projectId: z.string().min(1), maxBytes: z.number().int().positive().optional() })
+      .parse(raw);
+    return service.wikiGetPromptIndex(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiExportToDir', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1), targetDir: z.string().min(1) }).parse(raw);
+    return service.wikiExportToDir(ctx, input);
   });
 
   // B2-03: Scheduler & Triggers

@@ -40,6 +40,8 @@ export const ID_PREFIXES = {
   contextEntry: 'ctx_',
   orcaReport: 'rpt_',
   orcaSavedTeam: 'stm_',
+  wikiPage: 'wik_',
+  wikiLog: 'wlg_',
 } as const;
 
 export type IdEntity = keyof typeof ID_PREFIXES;

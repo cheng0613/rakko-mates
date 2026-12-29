@@ -6,6 +6,8 @@ import {
   RakkoError,
   SidebarTagColorSchema,
   createPrefixedId,
+  type ProjectDeploymentTarget,
+  type ProjectPreferredMode,
   type ProjectSourceKind,
   type RequestContext,
   type SidebarTagColor,
@@ -59,6 +61,9 @@ export interface RegisterProjectInput {
   gitProviderId?: string;
   defaultBranch?: string;
   defaultDriver?: WorkspaceDriverKind;
+  preferredMode?: ProjectPreferredMode;
+  defaultWorkflowSlug?: string;
+  deploymentTarget?: ProjectDeploymentTarget;
   nodeId?: string;
   name?: string;
   cloneNow?: boolean;
@@ -67,7 +72,11 @@ export interface RegisterProjectInput {
 export interface UpdateProjectInput {
   projectId: string;
   name?: string;
+  repoUrl?: string | null;
   defaultDriver?: WorkspaceDriverKind;
+  preferredMode?: ProjectPreferredMode | null;
+  defaultWorkflowSlug?: string | null;
+  deploymentTarget?: ProjectDeploymentTarget;
   defaultBranch?: string | null;
   isPinned?: boolean;
   archivedAtMs?: number | null;
@@ -172,8 +181,10 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
     },
 
     async registerProject(ctx, input) {
-      const sourceKind: ProjectSourceKind = input.sourceKind ?? (input.repoUrl ? 'git_repo' : 'local_dir');
+      const sourceKind: ProjectSourceKind =
+        input.sourceKind ?? (input.repoUrl?.trim() && !input.rootPath?.trim() ? 'git_repo' : 'local_dir');
       const nodeId = input.nodeId ?? localNodeId;
+      const deploymentTarget: ProjectDeploymentTarget = input.deploymentTarget ?? 'local';
 
       if (sourceKind === 'git_repo') {
         const repoUrl = normalizeGitRepoUrl(input.repoUrl ?? '');
@@ -204,6 +215,9 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
           repoUrl,
           ...(input.gitProviderId ? { gitProviderId: input.gitProviderId } : {}),
           defaultDriver: input.defaultDriver ?? 'local_worktree',
+          ...(input.preferredMode ? { preferredMode: input.preferredMode } : {}),
+          ...(input.defaultWorkflowSlug ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
+          deploymentTarget,
           isGit: true,
           defaultBranch,
         });
@@ -215,15 +229,22 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       const absRoot = path.resolve(input.rootPath);
       const probe = probeGitRepo(absRoot);
       const name = input.name?.trim() || path.basename(absRoot) || absRoot;
+      const optionalRepoUrl = input.repoUrl?.trim() ? normalizeGitRepoUrl(input.repoUrl.trim()) : undefined;
+      const defaultBranch = input.defaultBranch?.trim() || probe.defaultBranch;
       return repository.upsertProject({
         workspaceId: ctx.workspaceId,
         name,
         sourceKind: 'local_dir',
         nodeId,
         rootPath: absRoot.replaceAll('\\', '/'),
+        ...(optionalRepoUrl ? { repoUrl: optionalRepoUrl } : {}),
+        ...(input.gitProviderId ? { gitProviderId: input.gitProviderId } : {}),
         defaultDriver: input.defaultDriver ?? 'local_worktree',
-        isGit: probe.isGit,
-        ...(probe.defaultBranch ? { defaultBranch: probe.defaultBranch } : {}),
+        ...(input.preferredMode ? { preferredMode: input.preferredMode } : {}),
+        ...(input.defaultWorkflowSlug ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
+        deploymentTarget,
+        isGit: probe.isGit || Boolean(optionalRepoUrl),
+        ...(defaultBranch ? { defaultBranch } : {}),
       });
     },
 
@@ -248,7 +269,11 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       }
       const updated = repository.updateProject(ctx.workspaceId, input.projectId, {
         ...(nextName !== undefined ? { name: nextName } : {}),
+        ...(input.repoUrl !== undefined ? { repoUrl: input.repoUrl } : {}),
         ...(input.defaultDriver !== undefined ? { defaultDriver: input.defaultDriver } : {}),
+        ...(input.preferredMode !== undefined ? { preferredMode: input.preferredMode } : {}),
+        ...(input.defaultWorkflowSlug !== undefined ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
+        ...(input.deploymentTarget !== undefined ? { deploymentTarget: input.deploymentTarget } : {}),
         ...(input.defaultBranch !== undefined ? { defaultBranch: input.defaultBranch } : {}),
         ...(input.isPinned !== undefined ? { isPinned: input.isPinned } : {}),
         ...(input.archivedAtMs !== undefined ? { archivedAtMs: input.archivedAtMs } : {}),

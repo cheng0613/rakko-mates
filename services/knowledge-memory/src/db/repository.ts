@@ -26,6 +26,10 @@ import {
   type ScheduleRunStatus,
   type ScheduleTriggerKind,
   type ScheduleTriggerSource,
+  type WikiLogAction,
+  type WikiLogEntry,
+  type WikiPageRecord,
+  type WikiSearchHit,
 } from '@rakko/contracts';
 import { formatAssetUri, wrapUntrustedKbChunk, type DocumentChunk } from '../kb-assets.js';
 
@@ -81,6 +85,8 @@ export class KnowledgeMemoryRepository {
   private ftsAvailable: boolean | null = null;
   private kbFtsInitialized = false;
   private kbFtsAvailable: boolean | null = null;
+  private wikiFtsInitialized = false;
+  private wikiFtsAvailable: boolean | null = null;
 
   constructor(dbPathOrInstance: string | DatabaseSync) {
     if (typeof dbPathOrInstance === 'string') {
@@ -299,6 +305,40 @@ export class KnowledgeMemoryRepository {
         finished_at_ms INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_km_schedule_runs_sched ON km_schedule_runs(schedule_id, started_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS km_wiki_pages (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        links_json TEXT NOT NULL DEFAULT '[]',
+        source_asset_uris_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_by TEXT NOT NULL,
+        updated_by_teammate TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, project_id, path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_km_wiki_pages_proj ON km_wiki_pages(workspace_id, project_id, path ASC);
+
+      CREATE TABLE IF NOT EXISTS km_wiki_logs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        page_path TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        teammate_slug TEXT,
+        source_run_id TEXT,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_km_wiki_logs_proj ON km_wiki_logs(workspace_id, project_id, created_at_ms DESC);
     `);
 
     const ftsRow = this.db
@@ -315,6 +355,14 @@ export class KnowledgeMemoryRepository {
     if (kbFtsRow?.name) {
       this.kbFtsInitialized = true;
       this.kbFtsAvailable = true;
+    }
+
+    const wikiFtsRow = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'km_wiki_pages_fts'")
+      .get() as { name?: string } | undefined;
+    if (wikiFtsRow?.name) {
+      this.wikiFtsInitialized = true;
+      this.wikiFtsAvailable = true;
     }
   }
 
@@ -1724,6 +1772,288 @@ export class KnowledgeMemoryRepository {
           )
           .all(workspaceId, limit) as Record<string, unknown>[]);
     return rows.map((r) => this.mapScheduleRunRow(r));
+  }
+
+  // --- B2.5: Project LLM Wiki Repository (km_wiki_pages / km_wiki_pages_fts / km_wiki_logs) ---
+
+  private ensureWikiFts(): boolean {
+    if (this.wikiFtsInitialized) return this.wikiFtsAvailable === true;
+    this.wikiFtsInitialized = true;
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS km_wiki_pages_fts USING fts5(
+          page_id UNINDEXED,
+          workspace_id UNINDEXED,
+          project_id UNINDEXED,
+          path,
+          title,
+          summary,
+          content,
+          tokenize = 'unicode61'
+        );
+      `);
+      this.wikiFtsAvailable = true;
+    } catch {
+      this.wikiFtsAvailable = false;
+    }
+    return this.wikiFtsAvailable;
+  }
+
+  private mapWikiPageRow(r: Record<string, unknown>): WikiPageRecord {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      projectId: String(r.project_id),
+      path: String(r.path),
+      title: String(r.title),
+      summary: String(r.summary ?? ''),
+      content: String(r.content ?? ''),
+      links: JSON.parse(String(r.links_json ?? '[]')) as string[],
+      sourceAssetUris: JSON.parse(String(r.source_asset_uris_json ?? '[]')) as string[],
+      tags: JSON.parse(String(r.tags_json ?? '[]')) as string[],
+      version: Number(r.version),
+      updatedBy: String(r.updated_by),
+      ...(r.updated_by_teammate ? { updatedByTeammate: String(r.updated_by_teammate) } : {}),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    };
+  }
+
+  private mapWikiLogRow(r: Record<string, unknown>): WikiLogEntry {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      projectId: String(r.project_id),
+      action: r.action as WikiLogAction,
+      pagePath: String(r.page_path),
+      summary: String(r.summary ?? ''),
+      actor: String(r.actor),
+      ...(r.teammate_slug ? { teammateSlug: String(r.teammate_slug) } : {}),
+      ...(r.source_run_id ? { sourceRunId: String(r.source_run_id) } : {}),
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  upsertWikiPage(input: {
+    workspaceId: string;
+    projectId: string;
+    path: string;
+    title: string;
+    summary: string;
+    content: string;
+    links: string[];
+    sourceAssetUris: string[];
+    tags: string[];
+    updatedBy: string;
+    updatedByTeammate?: string;
+    nowMs: number;
+  }): { page: WikiPageRecord; created: boolean } {
+    const existing = this.getWikiPage(input.workspaceId, input.projectId, input.path);
+    const id = existing?.id ?? createPrefixedId(ID_PREFIXES.wikiPage, input.nowMs);
+    const version = (existing?.version ?? 0) + 1;
+    const createdAtMs = existing?.createdAtMs ?? input.nowMs;
+
+    this.db
+      .prepare(
+        `INSERT INTO km_wiki_pages(
+           id, workspace_id, project_id, path, title, summary, content,
+           links_json, source_asset_uris_json, tags_json, version,
+           updated_by, updated_by_teammate, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, project_id, path) DO UPDATE SET
+           title = excluded.title,
+           summary = excluded.summary,
+           content = excluded.content,
+           links_json = excluded.links_json,
+           source_asset_uris_json = excluded.source_asset_uris_json,
+           tags_json = excluded.tags_json,
+           version = excluded.version,
+           updated_by = excluded.updated_by,
+           updated_by_teammate = excluded.updated_by_teammate,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.projectId,
+        input.path,
+        input.title,
+        input.summary,
+        input.content,
+        JSON.stringify(input.links),
+        JSON.stringify(input.sourceAssetUris),
+        JSON.stringify(input.tags),
+        version,
+        input.updatedBy,
+        input.updatedByTeammate ?? null,
+        createdAtMs,
+        input.nowMs,
+      );
+
+    if (this.ensureWikiFts()) {
+      this.db.prepare('DELETE FROM km_wiki_pages_fts WHERE page_id = ?').run(id);
+      this.db
+        .prepare(
+          `INSERT INTO km_wiki_pages_fts(page_id, workspace_id, project_id, path, title, summary, content)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, input.workspaceId, input.projectId, input.path, input.title, input.summary, input.content);
+    }
+
+    return {
+      page: this.getWikiPage(input.workspaceId, input.projectId, input.path)!,
+      created: !existing,
+    };
+  }
+
+  getWikiPage(workspaceId: string, projectId: string, pagePath: string): WikiPageRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM km_wiki_pages WHERE workspace_id = ? AND project_id = ? AND path = ?')
+      .get(workspaceId, projectId, pagePath) as Record<string, unknown> | undefined;
+    return row ? this.mapWikiPageRow(row) : undefined;
+  }
+
+  listWikiPages(workspaceId: string, projectId: string, prefix?: string): WikiPageRecord[] {
+    const rows = prefix
+      ? (this.db
+          .prepare(
+            `SELECT * FROM km_wiki_pages
+             WHERE workspace_id = ? AND project_id = ? AND path LIKE ?
+             ORDER BY CASE WHEN path = 'wiki/index.md' THEN 0 ELSE 1 END, path ASC`,
+          )
+          .all(workspaceId, projectId, `${prefix}%`) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM km_wiki_pages
+             WHERE workspace_id = ? AND project_id = ?
+             ORDER BY CASE WHEN path = 'wiki/index.md' THEN 0 ELSE 1 END, path ASC`,
+          )
+          .all(workspaceId, projectId) as Record<string, unknown>[]);
+    return rows.map((r) => this.mapWikiPageRow(r));
+  }
+
+  deleteWikiPage(workspaceId: string, projectId: string, pagePath: string): boolean {
+    const existing = this.getWikiPage(workspaceId, projectId, pagePath);
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM km_wiki_pages WHERE id = ?').run(existing.id);
+    if (this.wikiFtsAvailable) {
+      try {
+        this.db.prepare('DELETE FROM km_wiki_pages_fts WHERE page_id = ?').run(existing.id);
+      } catch {
+        // Ignore FTS cleanup if unavailable
+      }
+    }
+    return true;
+  }
+
+  searchWikiPages(workspaceId: string, projectId: string, query: string, limit = 15): WikiSearchHit[] {
+    const q = query.trim();
+    if (!q) return [];
+    const hits: WikiSearchHit[] = [];
+    const seen = new Set<string>();
+
+    if (this.wikiFtsAvailable) {
+      const ftsQ = buildFtsQuery(q);
+      if (ftsQ) {
+        try {
+          const rows = this.db
+            .prepare(
+              `SELECT p.id, p.path, p.title, p.content, p.updated_at_ms, bm25(km_wiki_pages_fts) AS rank
+               FROM km_wiki_pages_fts f
+               JOIN km_wiki_pages p ON p.id = f.page_id
+               WHERE f.workspace_id = ? AND f.project_id = ? AND km_wiki_pages_fts MATCH ?
+               ORDER BY rank ASC LIMIT ?`,
+            )
+            .all(workspaceId, projectId, ftsQ, limit) as Array<Record<string, unknown>>;
+          for (const r of rows) {
+            const pageId = String(r.id);
+            seen.add(pageId);
+            hits.push({
+              pageId,
+              path: String(r.path),
+              title: String(r.title),
+              snippet: makeSnippet(String(r.content ?? ''), q),
+              rank: Number(r.rank ?? 0),
+              updatedAtMs: Number(r.updated_at_ms),
+            });
+          }
+        } catch {
+          // Fall through to LIKE fallback
+        }
+      }
+    }
+
+    if (hits.length < limit) {
+      const like = `%${q}%`;
+      const rows = this.db
+        .prepare(
+          `SELECT id, path, title, content, updated_at_ms FROM km_wiki_pages
+           WHERE workspace_id = ? AND project_id = ?
+             AND (path LIKE ? OR title LIKE ? OR summary LIKE ? OR content LIKE ?)
+           ORDER BY updated_at_ms DESC LIMIT ?`,
+        )
+        .all(workspaceId, projectId, like, like, like, like, limit) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const pageId = String(r.id);
+        if (seen.has(pageId)) continue;
+        seen.add(pageId);
+        hits.push({
+          pageId,
+          path: String(r.path),
+          title: String(r.title),
+          snippet: makeSnippet(String(r.content ?? ''), q),
+          rank: 1,
+          updatedAtMs: Number(r.updated_at_ms),
+        });
+        if (hits.length >= limit) break;
+      }
+    }
+    return hits;
+  }
+
+  appendWikiLog(input: {
+    workspaceId: string;
+    projectId: string;
+    action: WikiLogAction;
+    pagePath: string;
+    summary: string;
+    actor: string;
+    teammateSlug?: string;
+    sourceRunId?: string;
+    nowMs: number;
+  }): WikiLogEntry {
+    const id = createPrefixedId(ID_PREFIXES.wikiLog, input.nowMs);
+    this.db
+      .prepare(
+        `INSERT INTO km_wiki_logs(
+           id, workspace_id, project_id, action, page_path, summary, actor, teammate_slug, source_run_id, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.projectId,
+        input.action,
+        input.pagePath,
+        input.summary,
+        input.actor,
+        input.teammateSlug ?? null,
+        input.sourceRunId ?? null,
+        input.nowMs,
+      );
+    const row = this.db.prepare('SELECT * FROM km_wiki_logs WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapWikiLogRow(row);
+  }
+
+  listWikiLogs(workspaceId: string, projectId: string, limit = 50): WikiLogEntry[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM km_wiki_logs
+         WHERE workspace_id = ? AND project_id = ?
+         ORDER BY created_at_ms DESC, id DESC LIMIT ?`,
+      )
+      .all(workspaceId, projectId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWikiLogRow(r));
   }
 
   close(): void {

@@ -20,6 +20,15 @@ export type SidebarTagColor = z.infer<typeof SidebarTagColorSchema>;
 export const ProjectSourceKindSchema = z.enum(['local_dir', 'git_repo']);
 export type ProjectSourceKind = z.infer<typeof ProjectSourceKindSchema>;
 
+export const ProjectPreferredModeSchema = z.enum(['workflow', 'orca', 'chat']);
+export type ProjectPreferredMode = z.infer<typeof ProjectPreferredModeSchema>;
+
+export const ProjectDeploymentTargetSchema = z.enum(['local', 'cloud_ready']);
+export type ProjectDeploymentTarget = z.infer<typeof ProjectDeploymentTargetSchema>;
+
+export const SessionKindSchema = z.enum(['chat', 'orca_lead', 'orca_worker', 'workflow_node', 'flow_copilot']);
+export type SessionKind = z.infer<typeof SessionKindSchema>;
+
 export const WorkspaceDriverKindSchema = z.enum(['local_worktree', 'docker_sandbox', 'cloud_runner', 'ssh']);
 export type WorkspaceDriverKind = z.infer<typeof WorkspaceDriverKindSchema>;
 

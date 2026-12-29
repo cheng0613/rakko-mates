@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   ID_PREFIXES,
   createPrefixedId,
+  type ProjectTeammateBinding,
   type TeamBlueprintRecord,
   type TeammateRecord,
 } from '@rakko/contracts';
@@ -120,6 +121,21 @@ export class IdentityTeamRepository {
         UNIQUE(workspace_id, slug, version)
       );
       CREATE INDEX IF NOT EXISTS idx_id_teammates_ws_slug ON id_teammates(workspace_id, slug, version DESC);
+
+      CREATE TABLE IF NOT EXISTS id_project_teammates (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        teammate_id TEXT NOT NULL,
+        teammate_slug TEXT NOT NULL,
+        role_override TEXT,
+        wiki_write_paths_override_json TEXT,
+        added_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, project_id, teammate_slug)
+      );
+      CREATE INDEX IF NOT EXISTS idx_id_proj_teammates ON id_project_teammates(workspace_id, project_id);
 
       CREATE TABLE IF NOT EXISTS id_team_blueprints (
         id TEXT PRIMARY KEY,
@@ -360,6 +376,16 @@ export class IdentityTeamRepository {
     return record;
   }
 
+  private normalizeTeammate(raw: TeammateRecord): TeammateRecord {
+    return {
+      ...raw,
+      kind: raw.kind ?? 'ai',
+      wikiWritePaths: Array.isArray(raw.wikiWritePaths) && raw.wikiWritePaths.length > 0 ? raw.wikiWritePaths : ['wiki/**'],
+      boundSkills: Array.isArray(raw.boundSkills) ? raw.boundSkills : [],
+      allowedMcpTools: raw.allowedMcpTools ?? '*',
+    };
+  }
+
   listTeammates(workspaceId: string, opts?: { includeAllVersions?: boolean }): TeammateRecord[] {
     const rows = this.db
       .prepare(
@@ -368,7 +394,7 @@ export class IdentityTeamRepository {
          ORDER BY slug ASC, version DESC`,
       )
       .all(workspaceId) as Array<{ spec_json: string }>;
-    const parsed = rows.map((r) => JSON.parse(r.spec_json) as TeammateRecord);
+    const parsed = rows.map((r) => this.normalizeTeammate(JSON.parse(r.spec_json) as TeammateRecord));
     if (opts?.includeAllVersions) return parsed;
     const seen = new Set<string>();
     const latest: TeammateRecord[] = [];
@@ -395,14 +421,98 @@ export class IdentityTeamRepository {
              ORDER BY version DESC LIMIT 1`,
           )
           .get(workspaceId, slugOrId, slugOrId) as { spec_json: string } | undefined);
-    return row ? (JSON.parse(row.spec_json) as TeammateRecord) : undefined;
+    return row ? this.normalizeTeammate(JSON.parse(row.spec_json) as TeammateRecord) : undefined;
   }
 
   deleteTeammate(workspaceId: string, slugOrId: string): boolean {
     const res = this.db
       .prepare('DELETE FROM id_teammates WHERE workspace_id = ? AND (slug = ? OR id = ?)')
       .run(workspaceId, slugOrId, slugOrId);
+    this.db
+      .prepare('DELETE FROM id_project_teammates WHERE workspace_id = ? AND (teammate_slug = ? OR teammate_id = ?)')
+      .run(workspaceId, slugOrId, slugOrId);
     return Number(res.changes) > 0;
+  }
+
+  bindProjectTeammate(input: {
+    workspaceId: string;
+    projectId: string;
+    teammateId: string;
+    teammateSlug: string;
+    roleOverride?: string;
+    wikiWritePathsOverride?: string[];
+    addedBy: string;
+  }): ProjectTeammateBinding {
+    const now = Date.now();
+    const id = createPrefixedId(ID_PREFIXES.teammate, now);
+    this.db
+      .prepare(
+        `INSERT INTO id_project_teammates(
+           id, workspace_id, project_id, teammate_id, teammate_slug, role_override,
+           wiki_write_paths_override_json, added_by, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, project_id, teammate_slug) DO UPDATE SET
+           teammate_id = excluded.teammate_id,
+           role_override = excluded.role_override,
+           wiki_write_paths_override_json = excluded.wiki_write_paths_override_json,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.projectId,
+        input.teammateId,
+        input.teammateSlug,
+        input.roleOverride ?? null,
+        input.wikiWritePathsOverride ? JSON.stringify(input.wikiWritePathsOverride) : null,
+        input.addedBy,
+        now,
+        now,
+      );
+    const row = this.db
+      .prepare(
+        'SELECT * FROM id_project_teammates WHERE workspace_id = ? AND project_id = ? AND teammate_slug = ?',
+      )
+      .get(input.workspaceId, input.projectId, input.teammateSlug) as Record<string, unknown>;
+    return this.mapProjectBinding(row);
+  }
+
+  listProjectTeammates(workspaceId: string, projectId: string): ProjectTeammateBinding[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM id_project_teammates
+         WHERE workspace_id = ? AND project_id = ?
+         ORDER BY created_at_ms ASC`,
+      )
+      .all(workspaceId, projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProjectBinding(r));
+  }
+
+  unbindProjectTeammate(workspaceId: string, projectId: string, slugOrId: string): boolean {
+    const res = this.db
+      .prepare(
+        `DELETE FROM id_project_teammates
+         WHERE workspace_id = ? AND project_id = ? AND (teammate_slug = ? OR teammate_id = ? OR id = ?)`,
+      )
+      .run(workspaceId, projectId, slugOrId, slugOrId, slugOrId);
+    return Number(res.changes) > 0;
+  }
+
+  private mapProjectBinding(r: Record<string, unknown>): ProjectTeammateBinding {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      projectId: String(r.project_id),
+      teammateId: String(r.teammate_id),
+      teammateSlug: String(r.teammate_slug),
+      ...(r.role_override ? { roleOverride: String(r.role_override) } : {}),
+      ...(r.wiki_write_paths_override_json
+        ? { wikiWritePathsOverride: JSON.parse(String(r.wiki_write_paths_override_json)) as string[] }
+        : {}),
+      addedBy: String(r.added_by),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    };
   }
 
   upsertTeamBlueprint(

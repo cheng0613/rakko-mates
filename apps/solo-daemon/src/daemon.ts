@@ -10,12 +10,14 @@ import {
   ClientWsFrameSchema,
   ID_PREFIXES,
   RakkoError,
+  WorkflowDslV1Schema,
   createPrefixedId,
   toRakkoError,
   type RuntimeKind,
   type ServerWsFrame,
   type ServiceName,
   type StreamChannel,
+  type WorkflowDslV1,
 } from '@rakko/contracts';
 import {
   InMemoryEventBus,
@@ -166,6 +168,15 @@ const CONTAINER_CALLBACK_PATHS = new Set([
   '/api/km/assets/get',
   '/api/km/assets/put',
   '/api/km/context/list',
+  '/api/km/wiki/read',
+  '/api/km/wiki/write',
+  '/api/km/wiki/search',
+  '/api/km/wiki/lint',
+  '/api/copilot/teammates/list',
+  '/api/copilot/teammates/create',
+  '/api/copilot/workflow/get',
+  '/api/copilot/workflow/apply-draft',
+  '/api/copilot/workflow/test-run',
 ]);
 
 function loadOrCreateLocalToken(dataDir: string): string {
@@ -493,6 +504,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   };
 
   let orcaCoordinatorRef: OrcaCoordinatorService | null = null;
+  const copilotDraftBySession = new Map<string, WorkflowDslV1>();
 
   // Register managed Pi via PiRuntimeVersionManager (resolved from module root, never cwd-dependent) + multi-harness adapters.
   let resolvedPi: ReturnType<PiRuntimeVersionManager['resolve']> | null = null;
@@ -568,6 +580,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           kmEndpointUrl: `${containerBaseUrl}/api/km`,
           orcaEndpointUrl: `${containerBaseUrl}/api/orca`,
           ...(orcaBinding ? { orcaRole: orcaBinding.orcaRole } : {}),
+          ...(session.sessionKind === 'flow_copilot' ? { copilotEndpointUrl: `${containerBaseUrl}/api/copilot` } : {}),
           dockerSandbox: {
             containerId,
             hostAgentDir,
@@ -586,16 +599,69 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         kmEndpointUrl: `${activeBaseUrl}/api/km`,
         orcaEndpointUrl: `${activeBaseUrl}/api/orca`,
         ...(orcaBinding ? { orcaRole: orcaBinding.orcaRole } : {}),
+        ...(session.sessionKind === 'flow_copilot' ? { copilotEndpointUrl: `${activeBaseUrl}/api/copilot` } : {}),
       };
     },
     resolveContextAppendix: async (ctx, session) => {
       const projectId = await resolveProjectIdForSession(ctx, session);
+      const teammate = session.teammateSlug
+        ? await identityTeam.getTeammate(ctx, { slugOrId: session.teammateSlug }).catch(() => null)
+        : null;
       const kmAppendix = await knowledgeMemory.buildPromptEcosystemAppendix(ctx, {
         workingDir: session.workingDir,
         ...(projectId ? { projectId } : {}),
+        ...(teammate?.boundSkills && teammate.boundSkills.length > 0 ? { boundSkills: teammate.boundSkills } : {}),
+        ...(teammate ? { allowedMcpTools: teammate.allowedMcpTools } : {}),
+        ...(teammate ? { readProjectMemory: teammate.readProjectMemory } : {}),
+        ...(teammate?.dedicatedMemoryScope ? { teammateId: teammate.dedicatedMemoryScope } : {}),
       });
       const orcaAppendix = orcaCoordinatorRef?.getPromptAppendixForSession(session.id) ?? '';
-      return [kmAppendix, orcaAppendix].filter(Boolean).join('\n\n') || undefined;
+      const teammateAppendix =
+        teammate && teammate.personaPrompt.trim()
+          ? [
+              `[Active Teammate Identity: ${teammate.displayName} (@${teammate.slug}, role=${teammate.roleCategory})]`,
+              teammate.personaPrompt.trim(),
+              teammate.wikiWritePaths.length > 0
+                ? `Allowed Project Wiki write paths: ${teammate.wikiWritePaths.join(', ')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : '';
+      let copilotAppendix = '';
+      if (session.sessionKind === 'flow_copilot') {
+        const allTms = await identityTeam.listTeammates(ctx).catch(() => []);
+        const bound = projectId ? await identityTeam.listProjectTeammates(ctx, { projectId }).catch(() => []) : [];
+        const boundSlugs = new Set(bound.map((b) => b.teammate.slug));
+        const projWfs = workflowOrchestratorRef
+          ? await workflowOrchestratorRef
+              .listWorkflows(ctx, { ...(projectId ? { projectId, includeGlobal: true } : {}) })
+              .catch(() => [])
+          : [];
+        copilotAppendix = [
+          '[Rakko Flow Copilot — System SOP Architect]',
+          'You are the built-in Flow Copilot embedded on the right side of the SOP Canvas.',
+          'Core rules:',
+          '1. REUSE FIRST: Before designing nodes or creating any teammate, ALWAYS call copilot_list_teammates(...) to check existing AI and Human teammates.',
+          '2. Every functional node in the SOP is a teammate: use type="teammate_agent" with config.teammateSlug for AI teammates (set config.contextMode="resume_on_rework" when reworkable), and type="human_gate" with config.approverTeammateSlugs=[slug] for Human approval teammates.',
+          '3. If a required capability/approver has NO matching teammate, call copilot_create_teammate(...) to create and bind it to the current project, then reference its slug in the SOP.',
+          '4. Call copilot_apply_workflow_draft({ summary, dsl, reusedTeammateSlugs, createdTeammateSlugs }) to push a valid WorkflowDslV1 (apiVersion="rakko.dev/v1", kind="Workflow", metadata.slug lowercase-hyphen) directly onto the user canvas.',
+          '5. When the user wants to test the flow, call copilot_trigger_test_run(...) and inspect any failed step to help fix it before saving/publishing.',
+          '6. Keep project docs synced in the shared Project LLM Wiki using wiki_read / wiki_write when appropriate.',
+          allTms.length > 0
+            ? `Available Teammates (${allTms.length}): ${allTms
+                .slice(0, 20)
+                .map((t) => `@${t.slug}(${t.displayName}, kind=${t.kind}, role=${t.roleCategory}${boundSlugs.has(t.slug) ? ', in-project' : ''})`)
+                .join('; ')}`
+            : 'Available Teammates: none yet — create teammates via copilot_create_teammate as needed.',
+          projWfs.length > 0
+            ? `Existing Workflows: ${projWfs.slice(0, 10).map((w) => `${w.slug} (v${w.version}, ${w.status})`).join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+      }
+      return [teammateAppendix, copilotAppendix, kmAppendix, orcaAppendix].filter(Boolean).join('\n\n') || undefined;
     },
     onAuditLog: async (ctx, ev) => {
       await identityTeam.appendAuditLog(ctx, {
@@ -752,16 +818,59 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         const persona = input.teammate?.personaPrompt
           ? `[Teammate: ${input.teammate.displayName} (${input.teammate.slug})]\n${input.teammate.personaPrompt}\n\n`
           : '';
+
+        // B2.5: resume_on_rework reuses this node's own prior session so the agent never loses rework context
+        if (input.resumeSessionId && input.contextMode === 'resume_on_rework') {
+          const existingSes = await sessionRuntime
+            .getSession(ctx, { sessionId: input.resumeSessionId })
+            .catch(() => null);
+          if (existingSes) {
+            const reworkPrefix = input.reworkReason
+              ? `[Human Gate Rework Request]\nReason: ${input.reworkReason}\nPlease refine your prior output in this same context.\n\n`
+              : '[Rework Continuation]\n';
+            const turn = await sessionRuntime.sendTurn(ctx, {
+              sessionId: existingSes.id,
+              prompt: `${reworkPrefix}${input.prompt}`,
+            });
+            return { text: turn.text, sessionId: existingSes.id, costMicros: 0 };
+          }
+        }
+
+        // Honor teammate worktreeMode='isolated_worktree' when project/workingDir is a Git repo
+        let effectiveWorkingDir = input.workingDir;
+        let worktreeId: string | undefined;
+        if (input.teammate?.worktreeMode === 'isolated_worktree') {
+          try {
+            const prepared = await workspaceNode.prepareWorkspaceRun(ctx, {
+              ...(input.projectId ? { projectId: input.projectId } : {}),
+              workingDir: input.workingDir,
+              useWorktree: true,
+              workerLabel: input.teammate.slug,
+              teamShortId: input.runId.slice(-6).toLowerCase(),
+            });
+            effectiveWorkingDir = prepared.workingDir;
+            worktreeId = prepared.worktreeId;
+          } catch {
+            // Non-git directories gracefully run in shared workingDir
+          }
+        }
+
         let lastErr: unknown;
         for (const group of routes) {
           try {
             const ses = await sessionRuntime.createSession(ctx, {
-              title: `SOP ${input.nodeId}`,
+              title: input.teammate ? `SOP ${input.nodeId} · ${input.teammate.displayName}` : `SOP ${input.nodeId}`,
               harness: input.teammate?.defaultHarness ?? 'pi',
               modelGroup: group,
+              ...(input.teammate?.modelPolicy.reasoningEffort
+                ? { reasoningEffort: input.teammate.modelPolicy.reasoningEffort }
+                : {}),
               permissionMode: input.teammate?.permissionMode ?? 'workspace-write',
-              workingDir: input.workingDir,
+              workingDir: effectiveWorkingDir,
+              ...(worktreeId ? { worktreeId } : {}),
               ...(input.projectId ? { projectId: input.projectId } : {}),
+              sessionKind: 'workflow_node',
+              ...(input.teammate?.slug ? { teammateSlug: input.teammate.slug } : {}),
             });
             const turn = await sessionRuntime.sendTurn(ctx, {
               sessionId: ses.id,
@@ -1513,27 +1622,37 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                 ...(workingDir ? { workingDir } : {}),
               });
               break;
-            case '/api/km/mcp/list-tools':
+            case '/api/km/mcp/list-tools': {
+              const tm = session?.teammateSlug
+                ? await identityTeam.getTeammate(ctx, { slugOrId: session.teammateSlug }).catch(() => null)
+                : null;
               result = await knowledgeMemory.mcpListTools(ctx, {
                 ...(typeof body.serverId === 'string' ? { serverId: body.serverId } : {}),
+                ...(tm && Array.isArray(tm.allowedMcpTools) ? { allowedQualifiedTools: tm.allowedMcpTools } : {}),
                 includeDrifted: false,
               });
               break;
+            }
             case '/api/km/mcp/describe-tool':
               result = await knowledgeMemory.mcpDescribeTool(ctx, {
                 serverId: String(body.serverId ?? ''),
                 toolName: String(body.toolName ?? ''),
               });
               break;
-            case '/api/km/mcp/call-tool':
+            case '/api/km/mcp/call-tool': {
+              const tm = session?.teammateSlug
+                ? await identityTeam.getTeammate(ctx, { slugOrId: session.teammateSlug }).catch(() => null)
+                : null;
               result = await knowledgeMemory.mcpCallTool(ctx, {
                 serverId: String(body.serverId ?? ''),
                 toolName: String(body.toolName ?? ''),
+                ...(tm && Array.isArray(tm.allowedMcpTools) ? { allowedQualifiedTools: tm.allowedMcpTools } : {}),
                 ...(body.arguments && typeof body.arguments === 'object'
                   ? { arguments: body.arguments as Record<string, unknown> }
                   : {}),
               });
               break;
+            }
             case '/api/km/kb/search':
               result = await knowledgeMemory.kbSearch(ctx, {
                 query: String(body.query ?? ''),
@@ -1594,6 +1713,56 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                       projectId,
                       ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
                     });
+              break;
+            case '/api/km/wiki/read':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiRead(ctx, {
+                projectId,
+                path: String(body.path ?? 'wiki/index.md'),
+              });
+              break;
+            case '/api/km/wiki/write': {
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              let allowedWritePaths: string[] | undefined;
+              let teammateSlug = session?.teammateSlug;
+              if (teammateSlug) {
+                const tm = await identityTeam.getTeammate(ctx, { slugOrId: teammateSlug }).catch(() => null);
+                const projBindings = await identityTeam.listProjectTeammates(ctx, { projectId }).catch(() => []);
+                const binding = projBindings.find((b) => b.teammate.slug === teammateSlug);
+                allowedWritePaths = binding?.binding.wikiWritePathsOverride ?? tm?.wikiWritePaths;
+              }
+              result = await knowledgeMemory.wikiWrite(ctx, {
+                projectId,
+                path: String(body.path ?? ''),
+                content: String(body.content ?? ''),
+                ...(typeof body.title === 'string' ? { title: body.title } : {}),
+                ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
+                ...(Array.isArray(body.tags) ? { tags: body.tags.map(String) } : {}),
+                ...(teammateSlug ? { teammateSlug } : {}),
+                ...(allowedWritePaths ? { allowedWritePaths } : {}),
+                ...(typeof body.logSummary === 'string' ? { logSummary: body.logSummary } : {}),
+              });
+              break;
+            }
+            case '/api/km/wiki/search':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiSearch(ctx, {
+                projectId,
+                query: String(body.query ?? ''),
+                ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+              });
+              break;
+            case '/api/km/wiki/lint':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiLint(ctx, { projectId });
               break;
             default:
               throw new RakkoError('NOT_FOUND', `Unknown KM endpoint: ${url.pathname}`);
@@ -1837,6 +2006,201 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             }
           } else {
             throw new RakkoError('NOT_FOUND', `Unknown Orca endpoint: ${url.pathname}`);
+          }
+
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result }));
+        } catch (err) {
+          const rk = toRakkoError(err);
+          res.writeHead(rk.httpStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: { code: rk.code, message: rk.message, details: rk.details } }));
+        }
+      })();
+      return;
+    }
+
+    // Stage B2.5: Host-authenticated Flow Copilot HTTP bridge (/api/copilot/*) for Canvas SOP Architect sessions
+    if (req.method === 'POST' && url.pathname.startsWith('/api/copilot/')) {
+      void (async () => {
+        try {
+          const rawSessionToken = req.headers['x-rakko-session-token'];
+          if (typeof rawSessionToken !== 'string' || !rawSessionToken) {
+            throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
+          }
+          const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const ctx = db.createRequestContext(`trc_copilot_${Date.now()}`);
+          const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
+          if (!session || session.sessionKind !== 'flow_copilot') {
+            throw new RakkoError('FORBIDDEN', 'Copilot tools are restricted to flow_copilot sessions');
+          }
+          const projectId = await resolveProjectIdForSession(ctx, session);
+
+          let result: unknown;
+          switch (url.pathname) {
+            case '/api/copilot/teammates/list': {
+              const matches = await identityTeam.searchTeammates(ctx, {
+                ...(typeof body.query === 'string' ? { query: body.query } : {}),
+                ...(body.kind === 'ai' || body.kind === 'human' ? { kind: body.kind } : {}),
+                ...(projectId ? { projectId } : {}),
+              });
+              result = {
+                teammates: matches.map((t) => ({
+                  slug: t.slug,
+                  displayName: t.displayName,
+                  kind: t.kind,
+                  roleCategory: t.roleCategory,
+                  boundToProject: t.boundToProject,
+                  modelRoute: t.modelPolicy.primaryRoute,
+                  permissionMode: t.permissionMode,
+                  worktreeMode: t.worktreeMode,
+                  wikiWritePaths: t.wikiWritePaths,
+                  humanProfile: t.humanProfile,
+                  personaSummary: t.personaPrompt.slice(0, 140),
+                })),
+              };
+              break;
+            }
+            case '/api/copilot/teammates/create': {
+              const kind = body.kind === 'human' ? 'human' : 'ai';
+              const created = await identityTeam.upsertTeammate(ctx, {
+                slug: String(body.slug ?? ''),
+                displayName: String(body.displayName ?? body.slug ?? ''),
+                kind,
+                ...(typeof body.roleCategory === 'string'
+                  ? { roleCategory: body.roleCategory as Parameters<IdentityTeamService['upsertTeammate']>[1]['roleCategory'] }
+                  : {}),
+                personaPrompt: typeof body.personaPrompt === 'string' ? body.personaPrompt : '',
+                ...(typeof body.modelRoute === 'string'
+                  ? { modelPolicy: { primaryRoute: body.modelRoute, fallbackRoutes: [] } }
+                  : {}),
+                ...(typeof body.permissionMode === 'string'
+                  ? { permissionMode: body.permissionMode as 'read-only' | 'workspace-write' | 'full-access' }
+                  : {}),
+                ...(typeof body.worktreeMode === 'string'
+                  ? { worktreeMode: body.worktreeMode as 'shared_root' | 'isolated_worktree' | 'cua_sandbox' }
+                  : {}),
+                ...(Array.isArray(body.boundSkills) ? { boundSkills: body.boundSkills.map(String) } : {}),
+                ...(Array.isArray(body.wikiWritePaths) ? { wikiWritePaths: body.wikiWritePaths.map(String) } : {}),
+                ...(body.humanProfile && typeof body.humanProfile === 'object'
+                  ? { humanProfile: body.humanProfile as Parameters<IdentityTeamService['upsertTeammate']>[1]['humanProfile'] }
+                  : {}),
+                ...(projectId ? { bindProjectId: projectId } : {}),
+              });
+              result = { teammate: created, boundToProject: Boolean(projectId) };
+              break;
+            }
+            case '/api/copilot/workflow/get': {
+              const saved = await workflowOrchestrator.listWorkflows(ctx, {
+                ...(projectId ? { projectId, includeGlobal: true } : {}),
+              });
+              const activeDraft = copilotDraftBySession.get(session.id) ?? null;
+              const bySlug =
+                typeof body.slug === 'string' && body.slug.trim()
+                  ? saved.find((w) => w.slug === body.slug)
+                  : saved[0];
+              result = {
+                activeDraft: activeDraft ?? bySlug?.definition ?? null,
+                workflows: saved.map((w) => ({
+                  id: w.id,
+                  slug: w.slug,
+                  name: w.name,
+                  version: w.version,
+                  status: w.status,
+                  projectId: w.projectId,
+                  verified: Boolean(w.lastVerifiedRunId),
+                })),
+              };
+              break;
+            }
+            case '/api/copilot/workflow/apply-draft': {
+              const parsed = WorkflowDslV1Schema.parse(body.dsl);
+              const validated = await workflowOrchestrator.validateWorkflow(ctx, { definition: parsed });
+              // Auto-assign clean layered coordinates to any node missing ui layout
+              const depth = new Map<string, number>();
+              for (const nodeId of validated.topoOrder) {
+                const parents = parsed.edges.filter((e) => e.to === nodeId && !e.condition?.startsWith('loop:'));
+                const d = parents.length === 0 ? 0 : Math.max(...parents.map((p) => (depth.get(p.from) ?? 0) + 1));
+                depth.set(nodeId, d);
+              }
+              const rowPerCol = new Map<number, number>();
+              const laidOut: WorkflowDslV1 = {
+                ...validated.definition,
+                nodes: validated.definition.nodes.map((n) => {
+                  if (n.ui && Number.isFinite(n.ui.x) && Number.isFinite(n.ui.y)) return n;
+                  const col = depth.get(n.id) ?? 0;
+                  const row = rowPerCol.get(col) ?? 0;
+                  rowPerCol.set(col, row + 1);
+                  return { ...n, ui: { x: 80 + col * 300, y: 120 + row * 150 } };
+                }),
+              };
+              copilotDraftBySession.set(session.id, laidOut);
+
+              // Auto-bind referenced teammates into this project when projectId is set
+              const reusedSlugs = Array.isArray(body.reusedTeammateSlugs) ? body.reusedTeammateSlugs.map(String) : [];
+              const createdSlugs = Array.isArray(body.createdTeammateSlugs) ? body.createdTeammateSlugs.map(String) : [];
+              if (projectId) {
+                const refSlugs = new Set<string>([...reusedSlugs, ...createdSlugs]);
+                for (const n of laidOut.nodes) {
+                  if (typeof n.config.teammateSlug === 'string' && n.config.teammateSlug) refSlugs.add(n.config.teammateSlug);
+                  if (typeof n.config.approverTeammateSlug === 'string' && n.config.approverTeammateSlug) {
+                    refSlugs.add(n.config.approverTeammateSlug);
+                  }
+                  if (Array.isArray(n.config.approverTeammateSlugs)) {
+                    for (const s of n.config.approverTeammateSlugs) if (typeof s === 'string' && s) refSlugs.add(s);
+                  }
+                }
+                for (const slug of refSlugs) {
+                  await identityTeam.bindProjectTeammate(ctx, { projectId, teammateSlugOrId: slug }).catch(() => {});
+                }
+              }
+
+              const proposal = {
+                proposalId: createPrefixedId(ID_PREFIXES.workflow),
+                ...(projectId ? { projectId } : {}),
+                workflowSlug: laidOut.metadata.slug,
+                summary: typeof body.summary === 'string' && body.summary.trim() ? body.summary.trim() : '已生成 SOP 流程草稿',
+                dsl: laidOut,
+                reusedTeammateSlugs: reusedSlugs,
+                createdTeammateSlugs: createdSlugs,
+              };
+              await sessionRuntime.appendEvent(ctx, {
+                sessionId: session.id,
+                topic: 'workflow.draft.proposed',
+                data: proposal,
+              });
+              result = { applied: true, proposalId: proposal.proposalId, nodeCount: laidOut.nodes.length, edgeCount: laidOut.edges.length };
+              break;
+            }
+            case '/api/copilot/workflow/test-run': {
+              const rawDsl = body.dsl ? WorkflowDslV1Schema.parse(body.dsl) : copilotDraftBySession.get(session.id);
+              if (!rawDsl) {
+                throw new RakkoError('INVALID_PARAMS', 'No workflow draft available; call copilot_apply_workflow_draft first');
+              }
+              const detail = await workflowOrchestrator.startTestRun(ctx, {
+                definition: rawDsl,
+                ...(body.inputs && typeof body.inputs === 'object' ? { inputs: body.inputs as Record<string, unknown> } : {}),
+                ...(projectId ? { projectId } : {}),
+                workingDir: session.workingDir,
+              });
+              result = {
+                runId: detail.run.id,
+                status: detail.run.status,
+                pendingGateNodeId: detail.run.pendingGateNodeId,
+                error: detail.run.error,
+                steps: detail.steps.map((s) => ({
+                  nodeId: s.nodeId,
+                  nodeType: s.nodeType,
+                  status: s.status,
+                  error: s.error,
+                })),
+              };
+              break;
+            }
+            default:
+              throw new RakkoError('NOT_FOUND', `Unknown Copilot endpoint: ${url.pathname}`);
           }
 
           res.writeHead(200, { 'content-type': 'application/json' });

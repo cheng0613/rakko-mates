@@ -17,6 +17,9 @@ import {
   type OrcaTeamRecord,
   type OrcaWorkerRecord,
   type PermissionMode,
+  type ProjectAssetRecord,
+  type ProjectDeploymentTarget,
+  type ProjectPreferredMode,
   type ProjectSourceKind,
   type QueuedTurnRecord,
   type ReasoningEffort,
@@ -27,6 +30,9 @@ import {
   type SidebarTagColor,
   type TeamBlueprintRecord,
   type TeammateRecord,
+  type TeammateRoleCategory,
+  type WikiPageRecord,
+  type WorkflowRecord,
   type WorkflowRunRecord,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
@@ -40,7 +46,7 @@ import {
 } from '@rakko/ui-host-sdk';
 import { AppHostingWorkbench, HostedAppSidePanelRunner } from '@rakko/ui-app-hosting';
 import { OrcaSplitView } from '@rakko/ui-orca';
-import { WorkflowWorkbench } from '@rakko/ui-workflow';
+import { WorkflowWorkbench, type WorkflowWorkbenchTab } from '@rakko/ui-workflow';
 import {
   SessionWorkbench,
   type AsyncQuestionItem,
@@ -53,6 +59,7 @@ import {
 } from '@rakko/ui-session';
 import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
+import { ProjectWikiPanel } from './components/ProjectWikiPanel.js';
 
 interface RouteSummary {
   group: string;
@@ -98,6 +105,9 @@ interface ProjectSummary {
   rootPath: string;
   repoUrl?: string;
   defaultDriver?: WorkspaceDriverKind;
+  preferredMode?: ProjectPreferredMode;
+  defaultWorkflowSlug?: string;
+  deploymentTarget?: ProjectDeploymentTarget;
   isGit: boolean;
   defaultBranch?: string;
   isPinned?: boolean;
@@ -219,7 +229,8 @@ function normalizePathKey(p: string): string {
 
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
-  const [mainView, setMainView] = useState<'session' | 'workflows' | 'apps'>('session');
+  const [mainView, setMainView] = useState<'session' | 'workflows' | 'project_wiki' | 'apps'>('session');
+  const [workflowWorkbenchTab, setWorkflowWorkbenchTab] = useState<WorkflowWorkbenchTab>('designer');
   const [waitingWfRuns, setWaitingWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [appWorkbenchTab, setAppWorkbenchTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [sandboxOrigin, setSandboxOrigin] = useState('');
@@ -288,11 +299,21 @@ export function App() {
   const [driverCapabilities, setDriverCapabilities] = useState<WorkspaceDriverCapability[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
   const [newProjectTab, setNewProjectTab] = useState<ProjectSourceKind>('local_dir');
+  const [newProjectName, setNewProjectName] = useState('');
   const [newProjectPath, setNewProjectPath] = useState('');
   const [newProjectRepoUrl, setNewProjectRepoUrl] = useState('');
   const [newProjectBranch, setNewProjectBranch] = useState('main');
   const [newProjectDriver, setNewProjectDriver] = useState<WorkspaceDriverKind>('local_worktree');
+  const [newProjectDeployment, setNewProjectDeployment] = useState<ProjectDeploymentTarget>('local');
   const [addingProject, setAddingProject] = useState(false);
+  const [wizardStep, setWizardStep] = useState<1 | 2>(1);
+  const [wizardBusy, setWizardBusy] = useState(false);
+  const [saveTmOpen, setSaveTmOpen] = useState(false);
+  const [saveTmSlug, setSaveTmSlug] = useState('');
+  const [saveTmName, setSaveTmName] = useState('');
+  const [saveTmRole, setSaveTmRole] = useState<TeammateRoleCategory>('developer');
+  const [saveTmPrompt, setSaveTmPrompt] = useState('');
+  const [saveTmBusy, setSaveTmBusy] = useState(false);
   const [worktrees, setWorktrees] = useState<WorktreeSummary[]>([]);
 
   // File explorer state
@@ -1200,35 +1221,184 @@ export function App() {
     showToast(`已删除会话「${s.title}」`);
   };
 
-  const handleRegisterProject = async () => {
+  const handleCreateProjectFromWizard = async (preferredMode: 'workflow' | 'orca') => {
     if (!clientRef.current || wsState !== 'connected') return;
+    setWizardBusy(true);
     try {
+      const trimmedName = newProjectName.trim();
       let proj: ProjectSummary;
       if (newProjectTab === 'git_repo') {
         const repoUrl = newProjectRepoUrl.trim();
-        if (!repoUrl) return;
+        if (!repoUrl) {
+          showToast('请先填写 Git 仓库地址');
+          setWizardStep(1);
+          return;
+        }
         proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
+          ...(trimmedName ? { name: trimmedName } : {}),
           sourceKind: 'git_repo',
           repoUrl,
           defaultBranch: newProjectBranch.trim() || 'main',
           defaultDriver: newProjectDriver,
+          preferredMode,
+          deploymentTarget: newProjectDeployment,
         });
       } else {
-        const p = newProjectPath.trim();
-        if (!p) return;
+        const p = newProjectPath.trim() || '.';
         proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
+          ...(trimmedName ? { name: trimmedName } : {}),
           sourceKind: 'local_dir',
           rootPath: p,
+          ...(newProjectRepoUrl.trim() ? { repoUrl: newProjectRepoUrl.trim() } : {}),
+          ...(newProjectBranch.trim() ? { defaultBranch: newProjectBranch.trim() } : {}),
           defaultDriver: newProjectDriver,
+          preferredMode,
+          deploymentTarget: newProjectDeployment,
         });
       }
+      // Automatically initialize the shared Project LLM Wiki index so all agents share one living KB
+      await clientRef.current
+        .rpc('knowledge-memory.wikiEnsureIndex', { projectId: proj.id, projectName: proj.name })
+        .catch(() => {});
+
       setProjects((prev) => [proj, ...prev.filter((x) => x.id !== proj.id)]);
       setActiveProjectId(proj.id);
+      setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
+      setNewProjectName('');
       setNewProjectPath('');
       setNewProjectRepoUrl('');
+      setNewProjectBranch('main');
+      setNewProjectDeployment('local');
+      setWizardStep(1);
       setAddingProject(false);
+
+      if (preferredMode === 'workflow') {
+        setWorkflowWorkbenchTab('designer');
+        setMainView('workflows');
+        showToast(`已创建项目「${proj.name}」并初始化 LLM Wiki，可在右侧编排助手描述流程`);
+      } else {
+        handleCreateTask();
+        setPendingOrcaMode(true);
+        showToast(`已创建项目「${proj.name}」并开启 Orca 协同模式，直接输入目标即可启动`);
+      }
     } catch (err) {
-      window.alert(`添加项目失败：${err instanceof Error ? err.message : String(err)}`);
+      window.alert(`创建项目失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWizardBusy(false);
+    }
+  };
+
+  const handleSaveSessionAsTeammate = async () => {
+    if (!clientRef.current || wsState !== 'connected') return;
+    const slug = saveTmSlug.trim();
+    const displayName = saveTmName.trim();
+    if (!slug || !displayName) return;
+    setSaveTmBusy(true);
+    try {
+      const saved = await clientRef.current.rpc<TeammateRecord>('identity-team.upsertTeammate', {
+        slug,
+        displayName,
+        kind: 'ai',
+        roleCategory: saveTmRole,
+        personaPrompt: saveTmPrompt.trim(),
+        defaultHarness: activeSession?.harness ?? 'pi',
+        modelPolicy: {
+          primaryRoute: activeSession?.modelGroup ?? routes[0]?.group ?? 'standard',
+          fallbackRoutes: ['fast'],
+        },
+        permissionMode: activeSession?.permissionMode ?? 'workspace-write',
+        worktreeMode: 'isolated_worktree',
+        ...(activeProject?.id ? { bindProjectId: activeProject.id } : {}),
+      });
+      setSaveTmOpen(false);
+      setSaveTmSlug('');
+      setSaveTmName('');
+      setSaveTmPrompt('');
+      showToast(`已沉淀 AI 伙伴「${saved.displayName}」(@${saved.slug})，所有项目 SOP 画布均可优先复用`);
+    } catch (err) {
+      showToast(`保存伙伴失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaveTmBusy(false);
+    }
+  };
+
+  const handleExportProjectBundle = async () => {
+    if (!clientRef.current || !activeProject) return;
+    try {
+      const [wfs, projTms, wikiPages, assets] = await Promise.all([
+        clientRef.current
+          .rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', { projectId: activeProject.id })
+          .catch(() => []),
+        clientRef.current
+          .rpc<Array<{ teammate: TeammateRecord }>>('identity-team.listProjectTeammates', { projectId: activeProject.id })
+          .catch(() => []),
+        clientRef.current.rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: activeProject.id }).catch(() => []),
+        clientRef.current
+          .rpc<ProjectAssetRecord[]>('knowledge-memory.assetList', { projectId: activeProject.id, limit: 200 })
+          .catch(() => []),
+      ]);
+      const bundle = {
+        format: 'rakko.project-bundle/v1',
+        exportedAt: new Date().toISOString(),
+        project: {
+          name: activeProject.name,
+          sourceKind: activeProject.sourceKind,
+          repoUrl: activeProject.repoUrl,
+          defaultBranch: activeProject.defaultBranch,
+          defaultDriver: activeProject.defaultDriver,
+          preferredMode: activeProject.preferredMode,
+          deploymentTarget: activeProject.deploymentTarget ?? 'local',
+        },
+        teammates: projTms.map(({ teammate }) => ({
+          slug: teammate.slug,
+          displayName: teammate.displayName,
+          kind: teammate.kind,
+          roleCategory: teammate.roleCategory,
+          personaPrompt: teammate.personaPrompt,
+          defaultHarness: teammate.defaultHarness,
+          modelPolicy: teammate.modelPolicy,
+          permissionMode: teammate.permissionMode,
+          worktreeMode: teammate.worktreeMode,
+          boundSkills: teammate.boundSkills,
+          wikiWritePaths: teammate.wikiWritePaths,
+          humanProfile: teammate.humanProfile,
+        })),
+        workflows: wfs.map((w) => ({
+          slug: w.slug,
+          name: w.name,
+          version: w.version,
+          status: w.status,
+          verified: Boolean(w.lastVerifiedRunId),
+          definition: w.definition,
+        })),
+        wiki: wikiPages.map((p) => ({
+          path: p.path,
+          title: p.title,
+          summary: p.summary,
+          content: p.content,
+          links: p.links,
+          sourceAssetUris: p.sourceAssetUris,
+        })),
+        rawAssets: assets.map((a) => ({
+          id: a.id,
+          uri: a.uri,
+          name: a.name,
+          kind: a.kind,
+          mimeType: a.mimeType,
+          sizeBytes: a.sizeBytes,
+          sha256: a.sha256,
+        })),
+      };
+      const blob = new Blob([`${JSON.stringify(bundle, null, 2)}\n`], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeProject.name.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5-]+/g, '-')}-rakko-bundle.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`已导出「${activeProject.name}」可移植项目包（含伙伴/流程/Wiki，支持后续一键上云）`);
+    } catch (err) {
+      showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1741,14 +1911,20 @@ export function App() {
 
   const topbarTitle =
     mainView === 'workflows'
-      ? 'SOP 可视化编排 · AI 伙伴 · 调度'
-      : mainView === 'apps'
-        ? appWorkbenchTab === 'space'
-          ? 'Space 与 GitHub / GitLab'
-          : '应用托管与分发市场'
-        : activeSession
-          ? activeSession.title
-          : '新建任务';
+      ? activeProject
+        ? `${activeProject.name} · 流程与伙伴`
+        : 'SOP 可视化编排 · AI 伙伴 · 调度'
+      : mainView === 'project_wiki'
+        ? activeProject
+          ? `${activeProject.name} · 项目 LLM Wiki`
+          : '项目知识库 (LLM Wiki)'
+        : mainView === 'apps'
+          ? appWorkbenchTab === 'space'
+            ? 'Space 与 GitHub / GitLab'
+            : '应用托管与分发市场'
+          : activeSession
+            ? activeSession.title
+            : '新建任务';
 
   const topbarBranch = activeWorktree?.branch ?? (activeProject?.isGit ? activeProject.defaultBranch : undefined);
 
@@ -1949,6 +2125,40 @@ export function App() {
         </div>
         {isExpanded && (
           <div className="rk-sb-nested">
+            <div className="rk-sb-proj-shortcuts">
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => {
+                  setActiveProjectId(p.id);
+                  setWorkflowWorkbenchTab('designer');
+                  setMainView('workflows');
+                }}
+              >
+                流程
+              </button>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => {
+                  setActiveProjectId(p.id);
+                  setWorkflowWorkbenchTab('teammates');
+                  setMainView('workflows');
+                }}
+              >
+                伙伴
+              </button>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => {
+                  setActiveProjectId(p.id);
+                  setMainView('project_wiki');
+                }}
+              >
+                知识库
+              </button>
+            </div>
             {childSessions.length > 0 ? (
               childSessions.map((cs) => (
                 <button
@@ -2258,82 +2468,17 @@ export function App() {
                   <span>项目</span>
                   {secChevronSvg}
                 </button>
-                <button type="button" className="rk-sb-sec-action" onClick={() => setAddingProject((v) => !v)}>
-                  {addingProject ? '取消' : '+ 添加'}
+                <button
+                  type="button"
+                  className="rk-sb-sec-action"
+                  onClick={() => {
+                    setWizardStep(1);
+                    setAddingProject(true);
+                  }}
+                >
+                  + 新建项目
                 </button>
               </div>
-              {addingProject && (
-                <div className="rk-project-add" style={{ flexDirection: 'column', gap: 6 }}>
-                  <div className="rk-new-ws-seg" role="tablist" aria-label="项目来源">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={newProjectTab === 'local_dir'}
-                      className={`rk-new-ws-opt${newProjectTab === 'local_dir' ? ' active' : ''}`}
-                      onClick={() => setNewProjectTab('local_dir')}
-                    >
-                      本地目录
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={newProjectTab === 'git_repo'}
-                      className={`rk-new-ws-opt${newProjectTab === 'git_repo' ? ' active' : ''}`}
-                      onClick={() => setNewProjectTab('git_repo')}
-                    >
-                      云端 Git 仓库
-                    </button>
-                  </div>
-                  {newProjectTab === 'local_dir' ? (
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="输入本地项目目录绝对路径..."
-                      value={newProjectPath}
-                      onChange={(e) => setNewProjectPath(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleRegisterProject();
-                      }}
-                    />
-                  ) : (
-                    <>
-                      <input
-                        className="rk-field font-mono"
-                        placeholder="https://github.com/org/repo.git"
-                        value={newProjectRepoUrl}
-                        onChange={(e) => setNewProjectRepoUrl(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void handleRegisterProject();
-                        }}
-                      />
-                      <input
-                        className="rk-field font-mono"
-                        placeholder="默认分支（默认 main）"
-                        value={newProjectBranch}
-                        onChange={(e) => setNewProjectBranch(e.target.value)}
-                      />
-                    </>
-                  )}
-                  <div className="rk-capsules" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                    <select
-                      className="rk-field"
-                      aria-label="默认执行驱动"
-                      value={newProjectDriver}
-                      onChange={(e) => setNewProjectDriver(e.target.value as WorkspaceDriverKind)}
-                    >
-                      <option value="local_worktree">本地 Worktree</option>
-                      <option
-                        value="docker_sandbox"
-                        disabled={!driverCapabilities.find((c) => c.kind === 'docker_sandbox')?.available}
-                      >
-                        Docker 沙箱
-                      </option>
-                    </select>
-                    <button type="button" className="rk-btn-solid" onClick={() => void handleRegisterProject()}>
-                      确认
-                    </button>
-                  </div>
-                </div>
-              )}
               {!collapsedSections.projects && (
                 <div className="rk-sb-list">
                   {unpinnedProjects.length === 0 ? (
@@ -2786,6 +2931,26 @@ export function App() {
           </div>
 
           <div className="rk-topbar-right">
+            {mainView === 'session' && wsState === 'connected' && (
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                title="将当前对话专家沉淀为可复用 AI 伙伴，供项目 SOP 画布优先复用"
+                onClick={() => {
+                  const baseSlug = (activeSession?.title ?? 'coding-expert')
+                    .toLowerCase()
+                    .replace(/[^a-z0-9-]+/g, '-')
+                    .replace(/^-+|-+$/g, '') || `expert-${Date.now().toString().slice(-4)}`;
+                  setSaveTmSlug(baseSlug.slice(0, 32));
+                  setSaveTmName(activeSession?.title || '编码专家伙伴');
+                  setSaveTmRole('developer');
+                  setSaveTmPrompt(`你是专注于「${activeSession?.title || '工程研发'}」领域的专家 AI 伙伴，负责产出可验证的实现并同步更新项目 Wiki。`);
+                  setSaveTmOpen(true);
+                }}
+              >
+                + 沉淀为伙伴
+              </button>
+            )}
             {mainView === 'session' && (orcaTeam?.status === 'active' || orcaSplitOpen) && (
               <button
                 type="button"
@@ -2845,18 +3010,82 @@ export function App() {
           </div>
         )}
 
+        {/* Unified Project Space Strip: Project = SOP Workflows + Teammates + Shared LLM Wiki + Orca/Chat */}
+        {activeProject && mainView !== 'apps' && (
+          <div className="rk-proj-space-bar" role="navigation" aria-label="项目三要素空间">
+            <div className="rk-capsules">
+              <strong style={{ fontSize: 12.5 }}>{activeProject.name}</strong>
+              <span className="rk-pill font-mono">
+                {activeProject.deploymentTarget === 'cloud_ready' ? '本地先研 · 云端就绪' : '本地项目'}
+              </span>
+              {activeProject.repoUrl && (
+                <span className="rk-pill font-mono rk-truncate" style={{ maxWidth: 220 }} title={activeProject.repoUrl}>
+                  Git: {activeProject.defaultBranch || 'main'}
+                </span>
+              )}
+            </div>
+            <div className="rk-capsules">
+              <button
+                type="button"
+                className={mainView === 'workflows' && workflowWorkbenchTab !== 'teammates' ? 'rk-btn-solid' : 'rk-btn-outline'}
+                onClick={() => {
+                  setWorkflowWorkbenchTab('designer');
+                  setMainView('workflows');
+                }}
+              >
+                流程 SOP
+              </button>
+              <button
+                type="button"
+                className={mainView === 'workflows' && workflowWorkbenchTab === 'teammates' ? 'rk-btn-solid' : 'rk-btn-outline'}
+                onClick={() => {
+                  setWorkflowWorkbenchTab('teammates');
+                  setMainView('workflows');
+                }}
+              >
+                伙伴 (AI / 真人)
+              </button>
+              <button
+                type="button"
+                className={mainView === 'project_wiki' ? 'rk-btn-solid' : 'rk-btn-outline'}
+                onClick={() => setMainView('project_wiki')}
+              >
+                知识库 (LLM Wiki)
+              </button>
+              <button
+                type="button"
+                className={mainView === 'session' ? 'rk-btn-solid' : 'rk-btn-outline'}
+                onClick={() => setMainView('session')}
+              >
+                对话 / Orca
+              </button>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                title="导出项目可移植包（含伙伴/流程/LLM Wiki/raw 清单），便于后期上云迁移"
+                onClick={() => void handleExportProjectBundle()}
+              >
+                导出项目包
+              </button>
+            </div>
+          </div>
+        )}
+
         {mainView === 'workflows' ? (
           <WorkflowWorkbench
             connected={wsState === 'connected'}
             workingDir={currentWorkingDir}
-            {...(activeSession?.projectId
-              ? { projectId: activeSession.projectId }
-              : activeProject?.id
-                ? { projectId: activeProject.id }
+            {...(activeProject?.id
+              ? { projectId: activeProject.id, projectName: activeProject.name }
+              : activeSession?.projectId
+                ? { projectId: activeSession.projectId }
                 : {})}
+            activeTabOverride={workflowWorkbenchTab}
+            onTabChange={setWorkflowWorkbenchTab}
             modelGroups={routes.map((r) => r.group)}
             invokeRpc={invokeAppRpc}
             subscribeWorkflowRun={subscribeChildWorkflowRun}
+            subscribeSession={subscribeChildSession}
             onBorrowWorkspace={(dir, runId) => {
               void (async () => {
                 if (!clientRef.current) return;
@@ -2889,6 +3118,7 @@ export function App() {
                   modelGroup: tm.modelPolicy.primaryRoute,
                   workingDir: currentWorkingDir,
                   permissionMode: tm.permissionMode,
+                  teammateSlug: tm.slug,
                   ...(activeProject?.id ? { projectId: activeProject.id } : {}),
                 });
                 setSessions((prev) => [created, ...prev]);
@@ -2932,6 +3162,21 @@ export function App() {
               })();
             }}
           />
+        ) : mainView === 'project_wiki' ? (
+          activeProject ? (
+            <ProjectWikiPanel
+              connected={wsState === 'connected'}
+              projectId={activeProject.id}
+              projectName={activeProject.name}
+              workingDir={activeProject.rootPath}
+              invokeKmRpc={invokeKmRpc}
+              onNotice={showToast}
+            />
+          ) : (
+            <div className="rk-sb-empty-hint" style={{ padding: 24 }}>
+              请先在左侧新建或选择一个项目，以访问该项目专属的共享 LLM Wiki 与静态资产库。
+            </div>
+          )
         ) : mainView === 'apps' ? (
           <AppHostingWorkbench
             connected={wsState === 'connected'}
@@ -4319,6 +4564,290 @@ export function App() {
                   ))}
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= TWO-STEP NEW PROJECT WIZARD MODAL (B2.5) ================= */}
+      {addingProject && (
+        <div
+          className="rk-cmd-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="新建项目向导"
+          onClick={() => {
+            if (!wizardBusy) {
+              setAddingProject(false);
+              setWizardStep(1);
+            }
+          }}
+        >
+          <div className="rk-wizard-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="rk-approval-head">
+              <div>
+                <strong style={{ fontSize: 15 }}>
+                  新建项目 · 步骤 {wizardStep} / 2
+                </strong>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  {wizardStep === 1
+                    ? '为项目命名、关联 Git 仓库并选择本地 / 云端就绪研发形态'
+                    : '选择该项目的协作方式：结构化 SOP 编排画布，或自由拆解的 Orca 协同'}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => {
+                  setAddingProject(false);
+                  setWizardStep(1);
+                }}
+              >
+                ×
+              </button>
+            </div>
+
+            {wizardStep === 1 ? (
+              <div className="rk-rp-stack" style={{ marginTop: 12 }}>
+                <label className="rk-wf-field-label">
+                  <span>项目名称</span>
+                  <input
+                    className="rk-field"
+                    placeholder="例如：电商结算中心 / 内部审批应用"
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    autoFocus
+                  />
+                </label>
+
+                <div className="rk-wf-field-label">
+                  <span>代码与目录来源</span>
+                  <div className="rk-new-ws-seg" role="tablist" aria-label="项目来源">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={newProjectTab === 'local_dir'}
+                      className={`rk-new-ws-opt${newProjectTab === 'local_dir' ? ' active' : ''}`}
+                      onClick={() => setNewProjectTab('local_dir')}
+                    >
+                      本地目录（可关联 Git）
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={newProjectTab === 'git_repo'}
+                      className={`rk-new-ws-opt${newProjectTab === 'git_repo' ? ' active' : ''}`}
+                      onClick={() => setNewProjectTab('git_repo')}
+                    >
+                      远端 Git 仓库
+                    </button>
+                  </div>
+                </div>
+
+                {newProjectTab === 'local_dir' && (
+                  <label className="rk-wf-field-label">
+                    <span>本地项目目录路径（留空默认当前目录 .）</span>
+                    <input
+                      className="rk-field font-mono"
+                      placeholder="例如：C:/Users/.../my-project 或 ."
+                      value={newProjectPath}
+                      onChange={(e) => setNewProjectPath(e.target.value)}
+                    />
+                  </label>
+                )}
+
+                <div className="rk-form-row">
+                  <label className="rk-wf-field-label" style={{ flex: 2 }}>
+                    <span>
+                      关联 Git 仓库地址{newProjectTab === 'local_dir' ? '（可选）' : '（必填）'}
+                    </span>
+                    <input
+                      className="rk-field font-mono"
+                      placeholder="https://github.com/org/repo.git"
+                      value={newProjectRepoUrl}
+                      onChange={(e) => setNewProjectRepoUrl(e.target.value)}
+                    />
+                  </label>
+                  <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                    <span>默认分支</span>
+                    <input
+                      className="rk-field font-mono"
+                      placeholder="main"
+                      value={newProjectBranch}
+                      onChange={(e) => setNewProjectBranch(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div className="rk-form-row">
+                  <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                    <span>部署规划</span>
+                    <select
+                      className="rk-field"
+                      value={newProjectDeployment}
+                      onChange={(e) => setNewProjectDeployment(e.target.value as ProjectDeploymentTarget)}
+                    >
+                      <option value="local">本地单机研发（Solo）</option>
+                      <option value="cloud_ready">本地先研发 · 后期一键上云（含真人审批节点）</option>
+                    </select>
+                  </label>
+                  <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                    <span>默认执行驱动</span>
+                    <select
+                      className="rk-field"
+                      value={newProjectDriver}
+                      onChange={(e) => setNewProjectDriver(e.target.value as WorkspaceDriverKind)}
+                    >
+                      <option value="local_worktree">本地 Worktree（推荐）</option>
+                      <option
+                        value="docker_sandbox"
+                        disabled={!driverCapabilities.find((c) => c.kind === 'docker_sandbox')?.available}
+                      >
+                        本机 Docker 容器沙箱
+                      </option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="rk-approval-head" style={{ marginTop: 8 }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                    创建后自动初始化本项目专属 LLM Wiki 与共享资产库
+                  </span>
+                  <button
+                    type="button"
+                    className="rk-btn-solid"
+                    disabled={newProjectTab === 'git_repo' && !newProjectRepoUrl.trim()}
+                    onClick={() => setWizardStep(2)}
+                  >
+                    下一步：选择协作模式 →
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="rk-rp-stack" style={{ marginTop: 12 }}>
+                <div className="rk-wizard-mode-grid">
+                  <button
+                    type="button"
+                    className="rk-wizard-mode-card recommended"
+                    disabled={wizardBusy}
+                    onClick={() => void handleCreateProjectFromWizard('workflow')}
+                  >
+                    <div className="rk-approval-head">
+                      <strong style={{ fontSize: 14 }}>SOP 编排流程（推荐）</strong>
+                      <span className="rk-pill-ok">画布 + 编排助手</span>
+                    </div>
+                    <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '6px 0 0', textAlign: 'left' }}>
+                      直接进入项目 Canvas 画布，右侧由系统编排助手对话生成节点与连线。每个节点绑定独立上下文的 AI 伙伴或真人审批伙伴，优先复用已有伙伴，跑通后保存发布。
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="rk-wizard-mode-card"
+                    disabled={wizardBusy}
+                    onClick={() => void handleCreateProjectFromWizard('orca')}
+                  >
+                    <div className="rk-approval-head">
+                      <strong style={{ fontSize: 14 }}>Orca 动态协同模式</strong>
+                      <span className="rk-pill">Lead + 并行 Worker</span>
+                    </div>
+                    <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '6px 0 0', textAlign: 'left' }}>
+                      适合探索性任务：直接描述你的目标，由主控 Agent 自动拆解子任务并调度多个并行 Worker 在隔离 Worktree 内协同实现，随时可再沉淀为 SOP。
+                    </p>
+                  </button>
+                </div>
+
+                <div className="rk-approval-head" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="rk-btn-ghost-sm"
+                    disabled={wizardBusy}
+                    onClick={() => setWizardStep(1)}
+                  >
+                    ← 返回上一步
+                  </button>
+                  {wizardBusy && <span className="rk-pill">正在创建项目并初始化 LLM Wiki…</span>}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ================= SAVE CHAT AGENT AS REUSABLE TEAMMATE MODAL ================= */}
+      {saveTmOpen && (
+        <div
+          className="rk-cmd-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="沉淀为 AI 伙伴"
+          onClick={() => !saveTmBusy && setSaveTmOpen(false)}
+        >
+          <div className="rk-wizard-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="rk-approval-head">
+              <strong style={{ fontSize: 14.5 }}>沉淀为可复用 AI 伙伴（Workspace 伙伴池）</strong>
+              <button type="button" className="rk-btn-ghost-sm" onClick={() => setSaveTmOpen(false)}>
+                ×
+              </button>
+            </div>
+            <div className="rk-rp-stack" style={{ marginTop: 10 }}>
+              <div className="rk-form-row">
+                <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                  <span>Slug 标识</span>
+                  <input
+                    className="rk-field font-mono"
+                    value={saveTmSlug}
+                    onChange={(e) => setSaveTmSlug(e.target.value)}
+                    placeholder="coding-expert"
+                  />
+                </label>
+                <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                  <span>伙伴名称</span>
+                  <input
+                    className="rk-field"
+                    value={saveTmName}
+                    onChange={(e) => setSaveTmName(e.target.value)}
+                    placeholder="全栈编码专家"
+                  />
+                </label>
+              </div>
+              <label className="rk-wf-field-label">
+                <span>角色分类</span>
+                <select
+                  className="rk-field"
+                  value={saveTmRole}
+                  onChange={(e) => setSaveTmRole(e.target.value as TeammateRoleCategory)}
+                >
+                  <option value="developer">developer（研发编码）</option>
+                  <option value="lead">lead（架构统筹）</option>
+                  <option value="reviewer">reviewer（代码审查）</option>
+                  <option value="tester">tester（测试验收）</option>
+                  <option value="analyst">analyst（需求分析）</option>
+                  <option value="custom">custom（自定义专家）</option>
+                </select>
+              </label>
+              <label className="rk-wf-field-label">
+                <span>职责与 Prompt</span>
+                <textarea
+                  className="rk-field"
+                  rows={3}
+                  value={saveTmPrompt}
+                  onChange={(e) => setSaveTmPrompt(e.target.value)}
+                />
+              </label>
+              <div className="rk-approval-head">
+                <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                  保存后在任意项目 SOP 编排时将被优先检索复用
+                </span>
+                <button
+                  type="button"
+                  className="rk-btn-solid"
+                  disabled={saveTmBusy || !saveTmSlug.trim() || !saveTmName.trim()}
+                  onClick={() => void handleSaveSessionAsTeammate()}
+                >
+                  {saveTmBusy ? '保存中…' : '保存为伙伴'}
+                </button>
+              </div>
             </div>
           </div>
         </div>
