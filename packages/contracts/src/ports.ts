@@ -95,6 +95,8 @@ export interface WorkspaceNodePort {
   revertFile: PortMethod;
   mergeWorktree: PortMethod;
   removeWorktree: PortMethod;
+  createWorkspaceSnapshot: PortMethod;
+  restoreWorkspaceSnapshot: PortMethod;
   openPty: PortMethod;
   checkRemoteProcessAlive: PortMethod;
 }
@@ -119,15 +121,24 @@ export interface SessionRuntimePort {
   listSessions: PortMethod;
   getSessionRunState: PortMethod;
   getSessionStats: PortMethod;
+  getWorkLedger: PortMethod;
   compactSession: PortMethod;
   sendTurn: PortMethod;
+  enqueueTurn: PortMethod;
+  listQueuedTurns: PortMethod;
+  updateQueuedTurn: PortMethod;
+  cancelQueuedTurn: PortMethod;
+  promoteQueuedTurnToSteer: PortMethod;
   steerTurn: PortMethod;
   interruptTurn: PortMethod;
   idleReleaseSession: PortMethod;
   closeSession: PortMethod;
   switchHarnessHandover: PortMethod;
+  listCheckpoints: PortMethod;
+  rewindToCheckpoint: PortMethod;
   appendEvent: PortMethod;
   listEvents: PortMethod;
+  searchEvents: PortMethod;
   resolveApproval: PortMethod;
   askAsyncQuestion: PortMethod;
   answerAsyncQuestion: PortMethod;

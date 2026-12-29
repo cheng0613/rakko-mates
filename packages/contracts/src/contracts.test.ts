@@ -21,9 +21,9 @@ import {
 } from './index.js';
 
 describe('@rakko/contracts', () => {
-  it('generates valid monotonic prefixed ULIDs for all 30 entities', () => {
+  it('generates valid monotonic prefixed ULIDs for all 32 entities', () => {
     const prefixes = Object.values(ID_PREFIXES);
-    expect(prefixes).toHaveLength(30);
+    expect(prefixes).toHaveLength(32);
 
     const fixedTime = 1_760_000_000_000;
     const id1 = createPrefixedId(ID_PREFIXES.session, fixedTime);

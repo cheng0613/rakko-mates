@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveModelPricing, type ProviderRouteSpec, type SemanticModelGroup } from '@rakko/service-model-gateway';
 import { createSoloDaemon } from './daemon.js';
+import { runSoloBackup, runSoloDoctor, runSoloRestore } from './ops-cli.js';
 
 function loadLocalEnvFile(filePath: string): void {
   if (!fs.existsSync(filePath)) return;
@@ -27,8 +28,58 @@ function optionalIntEnv(name: string): number | undefined {
 
 loadLocalEnvFile(path.join(process.cwd(), '.env.local'));
 
+function readFlag(args: readonly string[], name: string): string | undefined {
+  const idx = args.indexOf(name);
+  if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
+  return undefined;
+}
+
+const cliArgs = process.argv.slice(2);
+const subcmd = cliArgs[0] && !cliArgs[0].startsWith('-') ? cliArgs[0] : 'serve';
+const dataDir = path.resolve(
+  readFlag(cliArgs, '--data-dir') ?? process.env.RAKKO_DATA_DIR ?? path.join(process.cwd(), '.rakko-data'),
+);
+const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
+
+if (subcmd === 'backup') {
+  const outPath = readFlag(cliArgs, '--out');
+  const res = runSoloBackup({ dataDir, ...(outPath ? { outPath } : {}) });
+  console.log(JSON.stringify(res, null, 2));
+  process.exit(0);
+}
+
+if (subcmd === 'restore') {
+  const backupPath = cliArgs[1] && !cliArgs[1].startsWith('-') ? cliArgs[1] : readFlag(cliArgs, '--from');
+  if (!backupPath) {
+    console.error('Usage: rakko restore <backup-sqlite-path> [--data-dir <dir>]');
+    process.exit(1);
+  }
+  const res = runSoloRestore({ dataDir, backupPath });
+  console.log(JSON.stringify(res, null, 2));
+  process.exit(0);
+}
+
+if (subcmd === 'doctor') {
+  const bundleFlagIdx = cliArgs.indexOf('--bundle');
+  let bundlePath: string | undefined;
+  if (bundleFlagIdx >= 0) {
+    const next = cliArgs[bundleFlagIdx + 1];
+    bundlePath =
+      next && !next.startsWith('-')
+        ? next
+        : path.join(dataDir, `doctor-bundle-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+  }
+  const res = runSoloDoctor({ dataDir, repoRoot, ...(bundlePath ? { bundlePath } : {}) });
+  for (const c of res.checks) {
+    console.log(`[${c.ok ? 'OK' : 'FAIL'}] ${c.name}: ${c.detail}`);
+  }
+  if (res.bundlePath) {
+    console.log(`[rakko:doctor] Redacted diagnostic bundle written to: ${res.bundlePath}`);
+  }
+  process.exit(res.healthy ? 0 : 1);
+}
+
 const port = Number(process.env.RAKKO_PORT ?? 3741);
-const dataDir = path.resolve(process.env.RAKKO_DATA_DIR ?? path.join(process.cwd(), '.rakko-data'));
 
 let modelRoutes: Record<SemanticModelGroup, ProviderRouteSpec[]> | undefined;
 if (process.env.RAKKO_LLM_BASE_URL && process.env.RAKKO_LLM_MODEL) {

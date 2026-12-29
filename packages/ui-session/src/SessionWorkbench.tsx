@@ -3,8 +3,11 @@ import {
   microsToUsd,
   type PermissionMode,
   type ProjectSourceKind,
+  type QueuedTurnRecord,
   type ReasoningEffort,
   type RuntimeKind,
+  type SessionCheckpointRecord,
+  type SessionWorkLedger,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
@@ -115,6 +118,9 @@ export interface SessionWorkbenchProps {
   pendingApprovals: PendingApprovalItem[];
   pendingQuestions?: AsyncQuestionItem[];
   sessionStats?: SessionStatsSummary | null;
+  workLedger?: SessionWorkLedger | null;
+  queuedTurns?: QueuedTurnRecord[];
+  checkpoints?: SessionCheckpointRecord[];
   pendingExternalAttachments?: PromptAttachment[];
   onConsumeExternalAttachments?: () => void;
   onSendPrompt: (opts: {
@@ -128,6 +134,14 @@ export interface SessionWorkbenchProps {
     permissionMode: PermissionMode;
     attachments: PromptAttachment[];
   }) => Promise<void>;
+  onEnqueueTurn?: (prompt: string, attachments: PromptAttachment[]) => Promise<void>;
+  onUpdateQueuedTurn?: (queueItemId: string, prompt: string) => Promise<void>;
+  onCancelQueuedTurn?: (queueItemId: string) => Promise<void>;
+  onPromoteQueuedTurnToSteer?: (queueItemId: string) => Promise<void>;
+  onRewindToCheckpoint?: (
+    checkpointId: string,
+    opts: { restoreFiles: boolean; editedPrompt?: string },
+  ) => Promise<void>;
   onUpdateSession?: (patch: {
     title?: string;
     modelGroup?: string;
@@ -162,6 +176,7 @@ interface ToolStepItem {
 
 interface RenderedTurn {
   id: string;
+  turnId?: string;
   kind: 'user' | 'assistant' | 'system';
   harness?: string;
   text: string;
@@ -341,6 +356,7 @@ function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn[] {
     if (role === 'user') {
       turns.push({
         id: `ev_${ev.seq ?? i}`,
+        ...(typeof d.turnId === 'string' && d.turnId ? { turnId: d.turnId } : {}),
         kind: 'user',
         text: String(d.text ?? ''),
         ...(createdAtMs ? { createdAtMs } : {}),
@@ -416,7 +432,7 @@ export function buildScrubberItems(turns: readonly RenderedTurn[], fallbackHarne
   return items;
 }
 
-type OpenPopover = 'plus' | 'perm' | 'model' | 'effort' | 'ws' | null;
+type OpenPopover = 'plus' | 'perm' | 'model' | 'effort' | 'ws' | 'ledger' | null;
 
 /**
  * Cindy-style autonomous single-session workbench UI (UX-08 / SVC-08 compliant).
@@ -449,9 +465,17 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     pendingApprovals,
     pendingQuestions = [],
     sessionStats,
+    workLedger = null,
+    queuedTurns = [],
+    checkpoints = [],
     pendingExternalAttachments = [],
     onConsumeExternalAttachments,
     onSendPrompt,
+    onEnqueueTurn,
+    onUpdateQueuedTurn,
+    onCancelQueuedTurn,
+    onPromoteQueuedTurnToSteer,
+    onRewindToCheckpoint,
     onUpdateSession,
     onCompactSession,
     onSteerTurn,
@@ -495,6 +519,12 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const [micNotice, setMicNotice] = useState('');
   const [activeScrubberIdx, setActiveScrubberIdx] = useState(0);
   const [flashedTurnId, setFlashedTurnId] = useState<string | null>(null);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState('');
+  const [rewindTargetId, setRewindTargetId] = useState<string | null>(null);
+  const [rewindPromptDraft, setRewindPromptDraft] = useState('');
+  const [rewindRestoreFiles, setRewindRestoreFiles] = useState(true);
+  const [rewindBusy, setRewindBusy] = useState(false);
 
   const canvasRef = useRef<HTMLElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
@@ -554,6 +584,13 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const groupOptions = modelGroups.length > 0 ? modelGroups : ['fast', 'standard', 'expert', 'vision-cua'];
 
   const turns = useMemo(() => groupEventsIntoTurns(events), [events]);
+  const checkpointsByTurnId = useMemo(() => {
+    const map = new Map<string, SessionCheckpointRecord>();
+    for (const cp of checkpoints) {
+      map.set(cp.turnId, cp);
+    }
+    return map;
+  }, [checkpoints]);
   const scrubberItems = useMemo(
     () => buildScrubberItems(turns, `${HARNESS_DISPLAY[effectiveHarness]?.name ?? effectiveHarness} · 本机`),
     [turns, effectiveHarness],
@@ -814,8 +851,17 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     setOpenPop(null);
     stickToBottomRef.current = true;
 
-    if (isStreaming && onSteerTurn) {
-      await onSteerTurn(text);
+    if (isStreaming) {
+      const toSend = [...attachments];
+      setAttachments([]);
+      if (onEnqueueTurn) {
+        await onEnqueueTurn(text, toSend);
+        return;
+      }
+      if (onSteerTurn) {
+        await onSteerTurn(text);
+        return;
+      }
       return;
     }
     const toSend = [...attachments];
@@ -1089,6 +1135,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
             <div className="rk-thread">
               {turns.map((turn) => {
                 if (turn.kind === 'user') {
+                  const cp = turn.turnId ? checkpointsByTurnId.get(turn.turnId) : undefined;
+                  const isRewindOpen = Boolean(cp && rewindTargetId === cp.id);
                   return (
                     <div
                       key={turn.id}
@@ -1107,6 +1155,98 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                           </div>
                         )}
                       </article>
+                      {!isStreaming && cp && onRewindToCheckpoint && (
+                        <div className="rk-turn-rewind-bar">
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            title="回溯到此轮之前（可编辑重跑并还原工作区代码快照）"
+                            onClick={() => {
+                              if (isRewindOpen) {
+                                setRewindTargetId(null);
+                              } else {
+                                setRewindTargetId(cp.id);
+                                setRewindPromptDraft(turn.text);
+                                setRewindRestoreFiles(Boolean(cp.gitRef));
+                              }
+                            }}
+                          >
+                            {isRewindOpen ? '收起回溯' : cp.gitRef ? '回溯 / 编辑重跑 (含快照)' : '回溯 / 编辑重跑'}
+                          </button>
+                        </div>
+                      )}
+                      {isRewindOpen && cp && onRewindToCheckpoint && (
+                        <div className="rk-rewind-box">
+                          <div className="rk-approval-head">
+                            <strong style={{ fontSize: 12 }}>从该轮检查点回溯</strong>
+                            <span className="rk-pill font-mono">seq ≤ {cp.seq}</span>
+                          </div>
+                          <textarea
+                            className="rk-field"
+                            rows={2}
+                            value={rewindPromptDraft}
+                            onChange={(e) => setRewindPromptDraft(e.target.value)}
+                          />
+                          {cp.gitRef && (
+                            <label className="rk-rewind-check">
+                              <input
+                                type="checkbox"
+                                checked={rewindRestoreFiles}
+                                onChange={(e) => setRewindRestoreFiles(e.target.checked)}
+                              />
+                              <span>同时还原该轮前的代码文件快照 ({cp.gitRef.slice(0, 7)})</span>
+                            </label>
+                          )}
+                          <div className="rk-capsules">
+                            <button
+                              type="button"
+                              className="rk-btn-solid"
+                              disabled={rewindBusy || !rewindPromptDraft.trim()}
+                              onClick={async () => {
+                                setRewindBusy(true);
+                                try {
+                                  const nextPrompt = rewindPromptDraft.trim();
+                                  setRewindTargetId(null);
+                                  await onRewindToCheckpoint(cp.id, {
+                                    restoreFiles: Boolean(cp.gitRef) && rewindRestoreFiles,
+                                    editedPrompt: nextPrompt,
+                                  });
+                                } finally {
+                                  setRewindBusy(false);
+                                }
+                              }}
+                            >
+                              回溯并重发
+                            </button>
+                            <button
+                              type="button"
+                              className="rk-btn-outline"
+                              disabled={rewindBusy}
+                              onClick={async () => {
+                                setRewindBusy(true);
+                                try {
+                                  setDraft(rewindPromptDraft);
+                                  setRewindTargetId(null);
+                                  await onRewindToCheckpoint(cp.id, {
+                                    restoreFiles: Boolean(cp.gitRef) && rewindRestoreFiles,
+                                  });
+                                } finally {
+                                  setRewindBusy(false);
+                                }
+                              }}
+                            >
+                              仅回溯并填回输入框
+                            </button>
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => setRewindTargetId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 }
@@ -1300,6 +1440,95 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       <div className="rk-composer-dock">
         <div ref={composerWrapRef} className="rk-composer-wrap">
           {micNotice && <div className="rk-inline-toast">{micNotice}</div>}
+
+          {queuedTurns.length > 0 && (
+            <div className="rk-queue-dock" aria-label="排队中的后续指令">
+              <div className="rk-queue-head tabular-nums">
+                <span>排队队列（{queuedTurns.length} 条 · 当前轮结束后自动顺序执行）</span>
+              </div>
+              {queuedTurns.map((qItem, qIdx) => {
+                const isEditing = editingQueueId === qItem.id;
+                return (
+                  <div key={qItem.id} className="rk-queue-row">
+                    <span className="rk-pill font-mono">#{qIdx + 1}</span>
+                    {isEditing ? (
+                      <input
+                        className="rk-field"
+                        style={{ flex: 1 }}
+                        value={editingQueueText}
+                        onChange={(e) => setEditingQueueText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && editingQueueText.trim() && onUpdateQueuedTurn) {
+                            void onUpdateQueuedTurn(qItem.id, editingQueueText.trim()).then(() => setEditingQueueId(null));
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span className="rk-queue-text rk-truncate">{qItem.prompt}</span>
+                    )}
+                    <div className="rk-queue-actions">
+                      {isEditing ? (
+                        <>
+                          <button
+                            type="button"
+                            className="rk-btn-solid"
+                            onClick={() => {
+                              if (editingQueueText.trim() && onUpdateQueuedTurn) {
+                                void onUpdateQueuedTurn(qItem.id, editingQueueText.trim()).then(() =>
+                                  setEditingQueueId(null),
+                                );
+                              }
+                            }}
+                          >
+                            保存
+                          </button>
+                          <button type="button" className="rk-btn-ghost-sm" onClick={() => setEditingQueueId(null)}>
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {isStreaming &&
+                            onPromoteQueuedTurnToSteer &&
+                            activeHarnessMeta?.capabilities?.supportsSteer !== false && (
+                              <button
+                                type="button"
+                                className="rk-btn-outline"
+                                title="提前出队并以 Steer 立即纠偏"
+                                onClick={() => void onPromoteQueuedTurnToSteer(qItem.id)}
+                              >
+                                插话
+                              </button>
+                            )}
+                          {onUpdateQueuedTurn && (
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => {
+                                setEditingQueueId(qItem.id);
+                                setEditingQueueText(qItem.prompt);
+                              }}
+                            >
+                              编辑
+                            </button>
+                          )}
+                          {onCancelQueuedTurn && (
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => void onCancelQueuedTurn(qItem.id)}
+                            >
+                              移除
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           <div className="rk-composer-box">
             {atSuggestions.length > 0 && (
@@ -1659,7 +1888,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 micActive
                   ? '正在聆听语音输入…（再次点击麦克风停止）'
                   : isStreaming
-                    ? '运行中：输入补充指令按回车插话 (Steer)，或点击右侧停止…'
+                    ? onEnqueueTurn
+                      ? '运行中：回车排入队列等待当前步结束，或点击「插话」立即纠偏…'
+                      : '运行中：输入补充指令按回车插话 (Steer)，或点击右侧停止…'
                     : '继续聊一聊…（支持粘贴截图、@文件名 引用代码、/compact 压缩）'
               }
               value={draft}
@@ -1758,6 +1989,26 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   </svg>
                 </button>
 
+                {isStreaming &&
+                  draft.trim() &&
+                  onEnqueueTurn &&
+                  onSteerTurn &&
+                  activeHarnessMeta?.capabilities?.supportsSteer !== false && (
+                    <button
+                      type="button"
+                      className="rk-steer-pill"
+                      title="不排队，立即注入正在运行的 Agent 进行纠偏 (Steer)"
+                      onClick={() => {
+                        const msg = draft.trim();
+                        if (!msg) return;
+                        setDraft('');
+                        void onSteerTurn(msg);
+                      }}
+                    >
+                      插话
+                    </button>
+                  )}
+
                 {isStreaming && onInterruptTurn && !draft.trim() ? (
                   <button
                     type="button"
@@ -1774,10 +2025,11 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   <button
                     type="button"
                     className="rk-send-circle"
-                    title={isStreaming ? '插话 (Steer)' : '发送 (Enter)'}
-                    aria-label={isStreaming ? '插话' : '发送'}
+                    title={isStreaming ? (onEnqueueTurn ? '排入队列 (Enter)' : '插话 (Steer)') : '发送 (Enter)'}
+                    aria-label={isStreaming ? (onEnqueueTurn ? '排入队列' : '插话') : '发送'}
                     disabled={
                       isStreaming &&
+                      !onEnqueueTurn &&
                       (!onSteerTurn || activeHarnessMeta?.capabilities?.supportsSteer === false || !draft.trim())
                     }
                     onClick={() => void handleSubmit()}
@@ -1868,6 +2120,66 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               </div>
 
               <div className="rk-status-group">
+                {openPop === 'ledger' && workLedger && (
+                  <div className="rk-popover rk-ledger-popover" role="dialog" aria-label="会话工作台账">
+                    <div className="rk-approval-head">
+                      <strong style={{ fontSize: 13 }}>工作台账（跨压缩自动保持）</strong>
+                      <span className="rk-pill tabular-nums">压缩 {workLedger.compactedCount} 次</span>
+                    </div>
+                    {workLedger.filesTouched.length > 0 && (
+                      <div className="rk-ledger-section">
+                        <div className="rk-pop-group-label">涉及文件 ({workLedger.filesTouched.length})</div>
+                        <div className="rk-ledger-list font-mono">
+                          {workLedger.filesTouched.slice(-8).map((f) => (
+                            <div key={f} className="rk-truncate">
+                              {f}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {workLedger.commandsRun.length > 0 && (
+                      <div className="rk-ledger-section">
+                        <div className="rk-pop-group-label">最近命令 ({workLedger.commandsRun.length})</div>
+                        <div className="rk-ledger-list font-mono">
+                          {workLedger.commandsRun.slice(-5).map((c) => (
+                            <div key={c} className="rk-truncate">
+                              $ {c}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {workLedger.conclusions.length > 0 && (
+                      <div className="rk-ledger-section">
+                        <div className="rk-pop-group-label">阶段进展</div>
+                        <div className="rk-ledger-list">
+                          {workLedger.conclusions.slice(-4).map((c, idx) => (
+                            <div key={idx} className="rk-truncate">
+                              • {c}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {workLedger &&
+                  (workLedger.filesTouched.length > 0 ||
+                    workLedger.commandsRun.length > 0 ||
+                    workLedger.compactedCount > 0) && (
+                    <button
+                      type="button"
+                      className="rk-status-chip"
+                      title="查看自动维护的工作台账（文件/命令/压缩次数）"
+                      onClick={() => setOpenPop((p) => (p === 'ledger' ? null : 'ledger'))}
+                    >
+                      台账 · {workLedger.filesTouched.length}文件
+                      {workLedger.compactedCount > 0 ? ` · ${workLedger.compactedCount}压` : ''}
+                    </button>
+                  )}
+
                 <button
                   type="button"
                   className="rk-status-chip"

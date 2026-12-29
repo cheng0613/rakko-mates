@@ -13,6 +13,7 @@ import {
 import type { ServiceRegistry } from '@rakko/service-kit';
 import { WorkspaceNodeRepository, type ProjectRecord, type WorktreeRecord } from '../db/repository.js';
 import {
+  createGitWorkspaceSnapshot,
   createGitWorktree,
   getGitWorktreeDiff,
   listWorkspaceDirectory,
@@ -21,6 +22,7 @@ import {
   readWorkspaceFilePreview,
   removeGitWorktree,
   resolveMainRepoRoot,
+  restoreGitWorkspaceSnapshot,
   revertGitFile,
   searchWorkspaceFiles,
   type DirectoryEntry,
@@ -122,6 +124,11 @@ export interface WorkspaceNodeService {
     input: { worktreeId: string; targetBranch: string; strategy?: 'merge' | 'squash' | 'cherry_pick' },
   ): Promise<MergeWorktreeResult>;
   removeWorktree(ctx: RequestContext, input: { worktreeId: string; deleteBranch?: boolean }): Promise<{ removed: boolean }>;
+  createWorkspaceSnapshot(ctx: RequestContext, input: { path: string }): Promise<{ isGit: boolean; gitRef?: string }>;
+  restoreWorkspaceSnapshot(
+    ctx: RequestContext,
+    input: { path: string; gitRef: string },
+  ): Promise<{ restored: boolean; removedFiles: number }>;
   openPty(ctx: RequestContext, input: { cwd: string; worktreeId?: string; cols?: number; rows?: number }): Promise<PtySessionInfo>;
   close(): Promise<void>;
 }
@@ -453,6 +460,14 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       return ptyManager.open(input);
     },
 
+    async createWorkspaceSnapshot(_ctx, input) {
+      return createGitWorkspaceSnapshot(input.path);
+    },
+
+    async restoreWorkspaceSnapshot(_ctx, input) {
+      return restoreGitWorkspaceSnapshot(input.path, input.gitRef);
+    },
+
     async close() {
       for (const cid of ephemeralContainers) {
         stopDockerSandboxContainer(cid);
@@ -511,6 +526,12 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   );
   registry.register('workspace-node', 'removeWorktree', (ctx, i) =>
     service.removeWorktree(ctx, i as { worktreeId: string; deleteBranch?: boolean }),
+  );
+  registry.register('workspace-node', 'createWorkspaceSnapshot', (ctx, i) =>
+    service.createWorkspaceSnapshot(ctx, i as { path: string }),
+  );
+  registry.register('workspace-node', 'restoreWorkspaceSnapshot', (ctx, i) =>
+    service.restoreWorkspaceSnapshot(ctx, i as { path: string; gitRef: string }),
   );
   registry.register('workspace-node', 'openPty', (ctx, i) =>
     service.openPty(ctx, i as { cwd: string; worktreeId?: string; cols?: number; rows?: number }),

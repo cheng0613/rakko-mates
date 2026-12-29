@@ -71,3 +71,52 @@ export interface NodeHarnessCapability {
   source: 'bundled' | 'managed' | 'custom';
   healthy: boolean;
 }
+
+export interface SessionWorkLedger {
+  sessionId: string;
+  filesTouched: string[];
+  commandsRun: string[];
+  conclusions: string[];
+  compactedCount: number;
+  lastCompactedSeq: number;
+  updatedAtMs: number;
+}
+
+export type QueuedTurnStatus = 'queued' | 'dispatched' | 'cancelled';
+
+export interface QueuedTurnAttachment {
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  textExcerpt?: string;
+}
+
+export interface QueuedTurnRecord {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  attachments?: QueuedTurnAttachment[];
+  position: number;
+  status: QueuedTurnStatus;
+  createdAtMs: number;
+}
+
+export interface SessionCheckpointRecord {
+  id: string;
+  sessionId: string;
+  turnId: string;
+  seq: number;
+  promptPreview: string;
+  gitRef?: string;
+  workingDir: string;
+  createdAtMs: number;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  seq: number;
+  role: string;
+  snippet: string;
+  createdAtMs: number;
+}

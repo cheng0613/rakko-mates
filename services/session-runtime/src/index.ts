@@ -5,5 +5,6 @@ export * from './adapters/pi/pi-adapter.js';
 export * from './adapters/multi-harness.js';
 export * from './policy/guards.js';
 export * from './handover.js';
+export * from './work-ledger.js';
 export * from './db/repository.js';
 export * from './domain/service.js';

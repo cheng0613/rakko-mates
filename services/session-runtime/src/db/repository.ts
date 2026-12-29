@@ -5,8 +5,14 @@ import {
   ID_PREFIXES,
   createPrefixedId,
   type PermissionMode,
+  type QueuedTurnAttachment,
+  type QueuedTurnRecord,
+  type QueuedTurnStatus,
   type ReasoningEffort,
   type RuntimeKind,
+  type SessionCheckpointRecord,
+  type SessionSearchHit,
+  type SessionWorkLedger,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
 
@@ -79,10 +85,51 @@ export interface HandoverRecord {
   createdAtMs: number;
 }
 
+function extractSearchableEvent(topic: string, data: unknown): { role: string; text: string } | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  if (topic === 'session.event.appended') {
+    const role = typeof d.role === 'string' ? d.role : 'system';
+    const parts: string[] = [];
+    if (typeof d.text === 'string' && d.text.trim()) parts.push(d.text.trim());
+    if (typeof d.error === 'string' && d.error.trim()) parts.push(d.error.trim());
+    if (parts.length === 0) return null;
+    return { role, text: parts.join('\n') };
+  }
+  if (topic === 'tool.call.started') {
+    const toolName = typeof d.toolName === 'string' ? d.toolName : '';
+    const inputPreview = d.input !== undefined ? JSON.stringify(d.input).slice(0, 400) : '';
+    const text = `${toolName} ${inputPreview}`.trim();
+    return text ? { role: 'tool', text } : null;
+  }
+  return null;
+}
+
+function buildSafeFtsQuery(raw: string): string {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, '""'))
+    .filter(Boolean);
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"`).join(' AND ');
+}
+
+function buildExcerptSnippet(text: string, query: string, maxLen = 180): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const idx = clean.toLowerCase().indexOf(query.trim().toLowerCase());
+  if (idx < 0) return `${clean.slice(0, maxLen)}…`;
+  const start = Math.max(0, idx - 48);
+  const end = Math.min(clean.length, start + maxLen);
+  return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`;
+}
+
 /** Exclusive session-runtime SQLite repository (only touches sr_* tables). */
 export class SessionRuntimeRepository {
   private readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
+  private fts5Enabled = false;
 
   constructor(dbOrPath: DatabaseSync | string) {
     if (typeof dbOrPath === 'string') {
@@ -171,6 +218,35 @@ export class SessionRuntimeRepository {
         PRIMARY KEY (session_id, tool_name)
       );
 
+      CREATE TABLE IF NOT EXISTS sr_work_ledgers (
+        session_id TEXT PRIMARY KEY,
+        ledger_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sr_turn_queue (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        attachments_json TEXT,
+        position INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sr_turn_queue_session_pos ON sr_turn_queue(session_id, status, position);
+
+      CREATE TABLE IF NOT EXISTS sr_checkpoints (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        prompt_preview TEXT NOT NULL,
+        git_ref TEXT,
+        working_dir TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sr_checkpoints_session_seq ON sr_checkpoints(session_id, seq);
+
       CREATE TABLE IF NOT EXISTS sr_outbox_events (
         id TEXT PRIMARY KEY,
         topic TEXT NOT NULL,
@@ -205,6 +281,40 @@ export class SessionRuntimeRepository {
       this.db.exec('ALTER TABLE sr_sessions ADD COLUMN sandbox_agent_dir TEXT');
     } catch {
       // Column already exists
+    }
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS sr_session_events_fts USING fts5(
+          session_id UNINDEXED,
+          seq UNINDEXED,
+          role UNINDEXED,
+          text,
+          tokenize='unicode61'
+        );
+      `);
+      this.fts5Enabled = true;
+      // Backfill existing events once if FTS table is empty on upgrade
+      const ftsRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM sr_session_events_fts').get() as { cnt: number };
+      if (Number(ftsRow.cnt) === 0) {
+        const evRows = this.db
+          .prepare('SELECT session_id, seq, topic, payload_json FROM sr_session_events ORDER BY session_id, seq ASC')
+          .all() as Array<{ session_id: string; seq: number; topic: string; payload_json: string }>;
+        if (evRows.length > 0) {
+          const ins = this.db.prepare(
+            'INSERT INTO sr_session_events_fts(session_id, seq, role, text) VALUES (?, ?, ?, ?)',
+          );
+          for (const r of evRows) {
+            try {
+              const extracted = extractSearchableEvent(r.topic, JSON.parse(r.payload_json));
+              if (extracted) ins.run(r.session_id, Number(r.seq), extracted.role, extracted.text);
+            } catch {
+              // Ignore malformed legacy row
+            }
+          }
+        }
+      }
+    } catch {
+      this.fts5Enabled = false;
     }
   }
 
@@ -321,6 +431,12 @@ export class SessionRuntimeRepository {
       this.db.prepare('DELETE FROM sr_approvals WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM sr_session_allowed_tools WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM sr_async_questions WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_work_ledgers WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_turn_queue WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM sr_checkpoints WHERE session_id = ?').run(sessionId);
+      if (this.fts5Enabled) {
+        this.db.prepare('DELETE FROM sr_session_events_fts WHERE session_id = ?').run(sessionId);
+      }
       const res = this.db.prepare('DELETE FROM sr_sessions WHERE id = ?').run(sessionId);
       this.db.exec('COMMIT');
       return Number(res.changes) > 0;
@@ -364,6 +480,18 @@ export class SessionRuntimeRepository {
     this.db
       .prepare('UPDATE sr_sessions SET last_seq = ?, updated_at_ms = ? WHERE id = ?')
       .run(seq, createdAtMs, sessionId);
+    if (this.fts5Enabled) {
+      const extracted = extractSearchableEvent(topic, data);
+      if (extracted) {
+        try {
+          this.db
+            .prepare('INSERT INTO sr_session_events_fts(session_id, seq, role, text) VALUES (?, ?, ?, ?)')
+            .run(sessionId, seq, extracted.role, extracted.text);
+        } catch {
+          // Non-fatal index error
+        }
+      }
+    }
     return { sessionId, seq, topic, data, createdAtMs };
   }
 
@@ -518,6 +646,365 @@ export class SessionRuntimeRepository {
       ...(row.answer ? { answer: String(row.answer) } : {}),
       createdAtMs: Number(row.created_at_ms),
       ...(row.answered_at_ms ? { answeredAtMs: Number(row.answered_at_ms) } : {}),
+    };
+  }
+
+  getWorkLedger(sessionId: string): SessionWorkLedger | undefined {
+    const row = this.db.prepare('SELECT ledger_json FROM sr_work_ledgers WHERE session_id = ?').get(sessionId) as
+      | { ledger_json: string }
+      | undefined;
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.ledger_json) as SessionWorkLedger;
+    } catch {
+      return undefined;
+    }
+  }
+
+  upsertWorkLedger(ledger: SessionWorkLedger): SessionWorkLedger {
+    this.db
+      .prepare(
+        `INSERT INTO sr_work_ledgers(session_id, ledger_json, updated_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET ledger_json = excluded.ledger_json, updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(ledger.sessionId, JSON.stringify(ledger), ledger.updatedAtMs);
+    return ledger;
+  }
+
+  enqueueTurn(sessionId: string, prompt: string, attachments?: QueuedTurnAttachment[]): QueuedTurnRecord {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const posRow = this.db
+        .prepare("SELECT COALESCE(MAX(position), 0) AS max_pos FROM sr_turn_queue WHERE session_id = ? AND status = 'queued'")
+        .get(sessionId) as { max_pos: number };
+      const rec: QueuedTurnRecord = {
+        id: createPrefixedId(ID_PREFIXES.sessionQueueItem),
+        sessionId,
+        prompt,
+        ...(attachments?.length ? { attachments } : {}),
+        position: Number(posRow.max_pos) + 1,
+        status: 'queued',
+        createdAtMs: Date.now(),
+      };
+      this.db
+        .prepare(
+          `INSERT INTO sr_turn_queue(id, session_id, prompt, attachments_json, position, status, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, 'queued', ?)`,
+        )
+        .run(
+          rec.id,
+          rec.sessionId,
+          rec.prompt,
+          rec.attachments ? JSON.stringify(rec.attachments) : null,
+          rec.position,
+          rec.createdAtMs,
+        );
+      this.db.exec('COMMIT');
+      return rec;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  getQueuedTurn(id: string): QueuedTurnRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM sr_turn_queue WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapQueuedTurn(row) : undefined;
+  }
+
+  listQueuedTurns(sessionId: string, status: QueuedTurnStatus = 'queued'): QueuedTurnRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sr_turn_queue WHERE session_id = ? AND status = ? ORDER BY position ASC, created_at_ms ASC')
+      .all(sessionId, status) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapQueuedTurn(r));
+  }
+
+  updateQueuedTurn(id: string, prompt: string): { status: 'updated' | 'not_found' | 'already_dispatched'; record?: QueuedTurnRecord } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const cur = this.getQueuedTurn(id);
+      if (!cur) {
+        this.db.exec('COMMIT');
+        return { status: 'not_found' };
+      }
+      if (cur.status !== 'queued') {
+        this.db.exec('COMMIT');
+        return { status: 'already_dispatched', record: cur };
+      }
+      this.db.prepare("UPDATE sr_turn_queue SET prompt = ? WHERE id = ? AND status = 'queued'").run(prompt, id);
+      const updated = this.getQueuedTurn(id)!;
+      this.db.exec('COMMIT');
+      return { status: 'updated', record: updated };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  cancelQueuedTurn(id: string): { status: 'cancelled' | 'not_found' | 'already_dispatched'; record?: QueuedTurnRecord } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const cur = this.getQueuedTurn(id);
+      if (!cur) {
+        this.db.exec('COMMIT');
+        return { status: 'not_found' };
+      }
+      if (cur.status !== 'queued') {
+        this.db.exec('COMMIT');
+        return { status: 'already_dispatched', record: cur };
+      }
+      this.db.prepare("UPDATE sr_turn_queue SET status = 'cancelled' WHERE id = ? AND status = 'queued'").run(id);
+      const updated = this.getQueuedTurn(id)!;
+      this.db.exec('COMMIT');
+      return { status: 'cancelled', record: updated };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  claimNextQueuedTurn(sessionId: string): QueuedTurnRecord | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM sr_turn_queue WHERE session_id = ? AND status = 'queued' ORDER BY position ASC, created_at_ms ASC LIMIT 1",
+        )
+        .get(sessionId) as Record<string, unknown> | undefined;
+      if (!row) {
+        this.db.exec('COMMIT');
+        return undefined;
+      }
+      const id = String(row.id);
+      this.db.prepare("UPDATE sr_turn_queue SET status = 'dispatched' WHERE id = ?").run(id);
+      const claimed = this.getQueuedTurn(id);
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  claimSpecificQueuedTurn(id: string): { status: 'claimed' | 'not_found' | 'already_dispatched'; record?: QueuedTurnRecord } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const cur = this.getQueuedTurn(id);
+      if (!cur) {
+        this.db.exec('COMMIT');
+        return { status: 'not_found' };
+      }
+      if (cur.status !== 'queued') {
+        this.db.exec('COMMIT');
+        return { status: 'already_dispatched', record: cur };
+      }
+      this.db.prepare("UPDATE sr_turn_queue SET status = 'dispatched' WHERE id = ? AND status = 'queued'").run(id);
+      const claimed = this.getQueuedTurn(id)!;
+      this.db.exec('COMMIT');
+      return { status: 'claimed', record: claimed };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  insertCheckpoint(input: Omit<SessionCheckpointRecord, 'id' | 'createdAtMs'>): SessionCheckpointRecord {
+    const rec: SessionCheckpointRecord = {
+      ...input,
+      id: createPrefixedId(ID_PREFIXES.sessionCheckpoint),
+      createdAtMs: Date.now(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO sr_checkpoints(id, session_id, turn_id, seq, prompt_preview, git_ref, working_dir, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.id,
+        rec.sessionId,
+        rec.turnId,
+        rec.seq,
+        rec.promptPreview,
+        rec.gitRef ?? null,
+        rec.workingDir,
+        rec.createdAtMs,
+      );
+    return rec;
+  }
+
+  getCheckpoint(checkpointId: string): SessionCheckpointRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM sr_checkpoints WHERE id = ?').get(checkpointId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapCheckpoint(row) : undefined;
+  }
+
+  listCheckpoints(sessionId: string): SessionCheckpointRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sr_checkpoints WHERE session_id = ? ORDER BY seq ASC, created_at_ms ASC')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCheckpoint(r));
+  }
+
+  truncateSessionAfterSeq(sessionId: string, keepUpToSeq: number): { deletedEvents: number; deletedCheckpoints: number } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const evRes = this.db
+        .prepare('DELETE FROM sr_session_events WHERE session_id = ? AND seq > ?')
+        .run(sessionId, keepUpToSeq);
+      const cpRes = this.db
+        .prepare('DELETE FROM sr_checkpoints WHERE session_id = ? AND seq >= ?')
+        .run(sessionId, keepUpToSeq);
+      if (this.fts5Enabled) {
+        this.db
+          .prepare('DELETE FROM sr_session_events_fts WHERE session_id = ? AND CAST(seq AS INTEGER) > ?')
+          .run(sessionId, keepUpToSeq);
+      }
+      this.db
+        .prepare('UPDATE sr_sessions SET last_seq = ?, updated_at_ms = ? WHERE id = ?')
+        .run(keepUpToSeq, Date.now(), sessionId);
+      this.db.exec('COMMIT');
+      return {
+        deletedEvents: Number(evRes.changes),
+        deletedCheckpoints: Number(cpRes.changes),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  searchEvents(
+    workspaceId: string,
+    rawQuery: string,
+    opts?: { sessionId?: string; limit?: number },
+  ): SessionSearchHit[] {
+    const q = rawQuery.trim();
+    if (!q) return [];
+    const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
+    const hits: SessionSearchHit[] = [];
+    const seen = new Set<string>();
+
+    if (this.fts5Enabled) {
+      const ftsQuery = buildSafeFtsQuery(q);
+      if (ftsQuery) {
+        try {
+          const sql = opts?.sessionId
+            ? `SELECT f.session_id, s.title AS session_title, CAST(f.seq AS INTEGER) AS seq, f.role,
+                      snippet(sr_session_events_fts, 3, '', '', '…', 24) AS snippet, e.created_at_ms
+               FROM sr_session_events_fts f
+               JOIN sr_sessions s ON s.id = f.session_id
+               JOIN sr_session_events e ON e.session_id = f.session_id AND e.seq = CAST(f.seq AS INTEGER)
+               WHERE s.workspace_id = ? AND f.session_id = ? AND sr_session_events_fts MATCH ?
+               ORDER BY bm25(sr_session_events_fts), e.created_at_ms DESC
+               LIMIT ?`
+            : `SELECT f.session_id, s.title AS session_title, CAST(f.seq AS INTEGER) AS seq, f.role,
+                      snippet(sr_session_events_fts, 3, '', '', '…', 24) AS snippet, e.created_at_ms
+               FROM sr_session_events_fts f
+               JOIN sr_sessions s ON s.id = f.session_id
+               JOIN sr_session_events e ON e.session_id = f.session_id AND e.seq = CAST(f.seq AS INTEGER)
+               WHERE s.workspace_id = ? AND sr_session_events_fts MATCH ?
+               ORDER BY bm25(sr_session_events_fts), e.created_at_ms DESC
+               LIMIT ?`;
+          const rows = (
+            opts?.sessionId
+              ? this.db.prepare(sql).all(workspaceId, opts.sessionId, ftsQuery, limit)
+              : this.db.prepare(sql).all(workspaceId, ftsQuery, limit)
+          ) as Array<Record<string, unknown>>;
+          for (const r of rows) {
+            const key = `${String(r.session_id)}:${Number(r.seq)}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            hits.push({
+              sessionId: String(r.session_id),
+              sessionTitle: String(r.session_title),
+              seq: Number(r.seq),
+              role: String(r.role),
+              snippet: String(r.snippet ?? ''),
+              createdAtMs: Number(r.created_at_ms),
+            });
+          }
+        } catch {
+          // Fall through to LIKE fallback on unusual query syntax
+        }
+      }
+    }
+
+    // Supplement with case-insensitive LIKE scan so CJK substrings & special symbols always match reliably
+    if (hits.length < limit) {
+      const remaining = limit - hits.length;
+      const likePattern = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+      const sql = opts?.sessionId
+        ? `SELECT e.session_id, s.title AS session_title, e.seq, e.topic, e.payload_json, e.created_at_ms
+           FROM sr_session_events e
+           JOIN sr_sessions s ON s.id = e.session_id
+           WHERE s.workspace_id = ? AND e.session_id = ? AND e.payload_json LIKE ? ESCAPE '\\'
+           ORDER BY e.created_at_ms DESC
+           LIMIT ?`
+        : `SELECT e.session_id, s.title AS session_title, e.seq, e.topic, e.payload_json, e.created_at_ms
+           FROM sr_session_events e
+           JOIN sr_sessions s ON s.id = e.session_id
+           WHERE s.workspace_id = ? AND e.payload_json LIKE ? ESCAPE '\\'
+           ORDER BY e.created_at_ms DESC
+           LIMIT ?`;
+      const rows = (
+        opts?.sessionId
+          ? this.db.prepare(sql).all(workspaceId, opts.sessionId, likePattern, remaining * 2)
+          : this.db.prepare(sql).all(workspaceId, likePattern, remaining * 2)
+      ) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        if (hits.length >= limit) break;
+        const key = `${String(r.session_id)}:${Number(r.seq)}`;
+        if (seen.has(key)) continue;
+        let extracted: { role: string; text: string } | null = null;
+        try {
+          extracted = extractSearchableEvent(String(r.topic), JSON.parse(String(r.payload_json)));
+        } catch {
+          continue;
+        }
+        if (!extracted || !extracted.text.toLowerCase().includes(q.toLowerCase())) continue;
+        seen.add(key);
+        hits.push({
+          sessionId: String(r.session_id),
+          sessionTitle: String(r.session_title),
+          seq: Number(r.seq),
+          role: extracted.role,
+          snippet: buildExcerptSnippet(extracted.text, q),
+          createdAtMs: Number(r.created_at_ms),
+        });
+      }
+    }
+
+    return hits;
+  }
+
+  private mapQueuedTurn(row: Record<string, unknown>): QueuedTurnRecord {
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      prompt: String(row.prompt),
+      ...(row.attachments_json
+        ? { attachments: JSON.parse(String(row.attachments_json)) as QueuedTurnAttachment[] }
+        : {}),
+      position: Number(row.position),
+      status: row.status as QueuedTurnStatus,
+      createdAtMs: Number(row.created_at_ms),
+    };
+  }
+
+  private mapCheckpoint(row: Record<string, unknown>): SessionCheckpointRecord {
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      turnId: String(row.turn_id),
+      seq: Number(row.seq),
+      promptPreview: String(row.prompt_preview),
+      ...(row.git_ref ? { gitRef: String(row.git_ref) } : {}),
+      workingDir: String(row.working_dir),
+      createdAtMs: Number(row.created_at_ms),
     };
   }
 

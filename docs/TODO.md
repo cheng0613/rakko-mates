@@ -47,10 +47,10 @@
 - [x] **A2-04 · Module 2 闭环收口**：Pi 调 `app_pack_draft` 时在聊天气泡自动渲染结构化「应用预览卡 + 一键右侧沙箱打开」；为 `@rakko/app-sdk` 与 `app-sandbox-server` 补齐 `rakko.ai.stream` SSE 流式接口与独立分享态内置访客 BYOK 弹窗（**APP-06、APP-10**）
 
 ### A3 · Pi 深度控制力与日常体验（对标 Cindy）
-- [ ] **A3-01 · Auto-Compaction 自动压缩与工作台账**：Token 逼近上下文阈值时自动触发压缩，并提取结构化工作台账（修改文件、执行命令、结论）持久化注入新上下文
-- [ ] **A3-02 · 运行中消息排队队列（Turn Queue + Steer 分流）**：会话运行中支持连续输入补充指令，自由选择「立即插话（Steer）」或「入队等当前轮结束自动发」，支持查看/改写/取消排队项
-- [ ] **A3-03 · 历史轮次 Edit/Rewind 与 Git Checkpoint 回滚**：支持按轮次打轻量化代码快照并一键回滚对话 + 工作区文件
-- [ ] **A3-04 · 检索、Markdown 增强与运维 CLI（原 `M2-04`）**：`sr_session_events` FTS5 全局搜索、Markdown 代码高亮/表格/一键复制、以及 `rakko backup`（`VACUUM INTO`）/ `rakko restore` / `rakko doctor --bundle`（**SEC-05**）
+- [x] **A3-01 · Auto-Compaction 自动压缩与工作台账**：Token 逼近上下文阈值时自动触发压缩，并提取结构化工作台账（修改文件、执行命令、结论）持久化注入新上下文
+- [x] **A3-02 · 运行中消息排队队列（Turn Queue + Steer 分流）**：会话运行中支持连续输入补充指令，自由选择「立即插话（Steer）」或「入队等当前轮结束自动发」，支持查看/改写/取消排队项
+- [x] **A3-03 · 历史轮次 Edit/Rewind 与 Git Checkpoint 回滚**：支持按轮次打轻量化代码快照并一键回滚对话 + 工作区文件
+- [x] **A3-04 · 检索、Markdown 增强与运维 CLI（原 `M2-04`）**：`sr_session_events` FTS5 全局搜索、Markdown 代码高亮/表格/一键复制、以及 `rakko backup`（`VACUUM INTO`）/ `rakko restore` / `rakko doctor --bundle`（**SEC-05**）
 
 ### A4 · 轻量 Agent 生态核（`services/knowledge-memory` 首期）
 - [ ] **A4-01 · 跨引擎长期记忆（User / Project Memory）**：Markdown 分片 + FTS5 检索 + 主仓 `git-common-dir` 归并 + 12KB 硬上限 + 预置 `orcaRole === 'worker'` 硬只读拦截（**CT-10、KM-01、KM-02**）

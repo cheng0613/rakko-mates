@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { RakkoError } from '@rakko/contracts';
 
@@ -28,13 +30,14 @@ export interface MergeWorktreeResult {
   conflictFiles: string[];
 }
 
-function runGit(cwd: string, args: string[]): string {
+function runGit(cwd: string, args: string[], extraEnv?: Record<string, string>): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
   });
 }
 
@@ -427,4 +430,86 @@ export function revertGitFile(dir: string, relPath: string): { reverted: boolean
     }
     return { reverted: false, action: 'checkout' };
   }
+}
+
+const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+/**
+ * Non-invasive working-tree snapshot using a temporary GIT_INDEX_FILE (A3-03).
+ * Never mutates HEAD or the user's real Git staging index; captures tracked + untracked (non-ignored) files.
+ */
+export function createGitWorkspaceSnapshot(dir: string): { isGit: boolean; gitRef?: string } {
+  const absDir = path.resolve(dir);
+  let probe: { isGit: boolean };
+  try {
+    probe = probeGitRepo(absDir);
+  } catch {
+    return { isGit: false };
+  }
+  if (!probe.isGit) return { isGit: false };
+
+  const tmpIndex = path.join(os.tmpdir(), `rakko-chk-idx-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
+  try {
+    const env = { GIT_INDEX_FILE: tmpIndex };
+    runGit(absDir, ['add', '-A'], env);
+    const treeSha = runGit(absDir, ['write-tree'], env).trim();
+    if (!GIT_SHA_RE.test(treeSha)) return { isGit: true };
+    return { isGit: true, gitRef: treeSha };
+  } finally {
+    fs.rmSync(tmpIndex, { force: true });
+  }
+}
+
+/**
+ * Restores a working tree to a previously captured tree snapshot without altering HEAD or `.git/index` (A3-03).
+ */
+export function restoreGitWorkspaceSnapshot(dir: string, gitRef: string): { restored: boolean; removedFiles: number } {
+  if (!GIT_SHA_RE.test(gitRef)) {
+    throw new RakkoError('INVALID_PARAMS', `Invalid git snapshot ref "${gitRef}"`);
+  }
+  const absDir = path.resolve(dir);
+  const objType = runGit(absDir, ['cat-file', '-t', gitRef]).trim();
+  if (objType !== 'tree') {
+    throw new RakkoError('NOT_FOUND', `Git snapshot tree "${gitRef}" not found`);
+  }
+
+  const snapshotRaw = runGit(absDir, ['ls-tree', '-r', '--name-only', '-z', gitRef]);
+  const snapshotPaths = new Set(snapshotRaw.split('\0').filter(Boolean));
+
+  const currentRaw = runGit(absDir, ['ls-files', '-c', '-o', '--exclude-standard', '-z']);
+  const currentPaths = currentRaw.split('\0').filter(Boolean);
+
+  let removedFiles = 0;
+  for (const rel of currentPaths) {
+    if (snapshotPaths.has(rel)) continue;
+    const absTarget = resolveStrictlyInside(absDir, rel);
+    if (fs.existsSync(absTarget)) {
+      fs.rmSync(absTarget, { force: true });
+      removedFiles += 1;
+      // Prune empty parent folders strictly inside absDir
+      let parent = path.dirname(absTarget);
+      while (parent !== absDir && parent.startsWith(absDir)) {
+        try {
+          if (fs.readdirSync(parent).length === 0) {
+            fs.rmdirSync(parent);
+            parent = path.dirname(parent);
+          } else {
+            break;
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+
+  const tmpIndex = path.join(os.tmpdir(), `rakko-rst-idx-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
+  try {
+    const env = { GIT_INDEX_FILE: tmpIndex };
+    runGit(absDir, ['read-tree', gitRef], env);
+    runGit(absDir, ['checkout-index', '-a', '-f'], env);
+  } finally {
+    fs.rmSync(tmpIndex, { force: true });
+  }
+  return { restored: true, removedFiles };
 }
