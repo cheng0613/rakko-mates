@@ -177,6 +177,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [runInputText, setRunInputText] = useState('实现核心功能并通过单测验收');
   const [lastTestRun, setLastTestRun] = useState<{ run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] } | null>(null);
+  const [testRunning, setTestRunning] = useState(false);
 
   // Flow Copilot right-pane chat state (B2.5)
   const [copilotSessionId, setCopilotSessionId] = useState<string>('');
@@ -336,13 +337,25 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
       }
       if (ev.topic === 'session.event.appended') {
         const data = ev.data as { role?: string; text?: string; error?: string };
-        const text = (data.text || data.error || '').trim();
+        let text = (data.text || data.error || '').trim();
         if (!text) return;
         const role = data.role === 'user' ? 'user' : data.role === 'assistant' ? 'assistant' : 'system';
+        if (role === 'user' && text.includes('[用户指令]\n')) {
+          text = text.slice(text.indexOf('[用户指令]\n') + '[用户指令]\n'.length).trim();
+        }
         setCopilotStreaming('');
         setCopilotMessages((prev) => {
           const id = `ev_${ev.seq ?? Date.now()}`;
           if (prev.some((m) => m.id === id)) return prev;
+          // Replace optimistic local user bubble instead of duplicating it once persisted
+          if (role === 'user') {
+            const dupIdx = prev.findIndex((m) => m.id.startsWith('local_u_') && m.text === text);
+            if (dupIdx >= 0) {
+              const next = [...prev];
+              next[dupIdx] = { id, role, text };
+              return next;
+            }
+          }
           return [...prev, { id, role, text }];
         });
       }
@@ -564,7 +577,8 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
 
   const handleTestRunDraft = async () => {
     setBusy(true);
-    setNotice('');
+    setTestRunning(true);
+    setNotice('正在试跑当前草稿…');
     try {
       const latestDsl = applyReactFlowToDsl(dsl, rfNodes, rfEdges);
       const detail = await invokeRpc<{ run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] }>(
@@ -578,11 +592,13 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
       );
       setLastTestRun(detail);
       setActiveRunDetail(detail);
+      const firstNonGate = detail.run.definitionSnapshot.nodes.find((n) => n.type !== 'human_gate');
+      if (firstNonGate) setRejectTargetId((prev) => prev || firstNonGate.id);
       syncCanvasFromDsl(latestDsl, detail.steps);
       if (detail.run.status === 'succeeded') {
-        setNotice(`✅ 草稿试跑通过 (${detail.run.id.slice(-6)})！现在可点击「保存并发布」`);
+        setNotice(`✅ 草稿试跑通过 (${detail.run.id.slice(-6)})！现在可点击「✓ 验真保存」`);
       } else if (detail.run.status === 'waiting_human') {
-        setNotice(`⏸ 试跑到达人工审批节点「${detail.run.pendingGateNodeId}」，可切换「运行监控」审批继续`);
+        setNotice(`⏸ 试跑到达人工审批节点「${detail.run.pendingGateNodeId}」，可切换「运行与审批」继续`);
       } else {
         setNotice(`❌ 试跑未通过（${detail.run.status}）：${detail.run.error ?? '请查看节点详情或让右侧编排助手修复'}`);
       }
@@ -590,6 +606,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     } catch (err) {
       setNotice(`试跑失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      setTestRunning(false);
       setBusy(false);
     }
   };
@@ -616,6 +633,8 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         },
       );
       setActiveRunDetail(detail);
+      const firstNonGate = detail.run.definitionSnapshot.nodes.find((n) => n.type !== 'human_gate');
+      if (firstNonGate) setRejectTargetId((prev) => prev || firstNonGate.id);
       setTab('runs');
       setNotice(`已启动 SOP 运行 ${detail.run.id}（状态：${detail.run.status}）`);
       await refreshAll();
@@ -1081,8 +1100,17 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
               </button>
             </div>
 
-            {/* Test Run Status Banner right inside Designer */}
-            {lastTestRun && (
+            {/* Live Test Run Progress / Status Banner right inside Designer */}
+            {testRunning ? (
+              <div className="rk-wf-testbar">
+                <div className="rk-capsules">
+                  <span className="rk-pill-warn">试跑进行中…</span>
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    正在执行画布中的 AI 伙伴与脚本节点（隔离 Worktree / 共享 LLM Wiki），请稍候…
+                  </span>
+                </div>
+              </div>
+            ) : lastTestRun ? (
               <div className="rk-wf-testbar">
                 <div className="rk-capsules">
                   <span
@@ -1129,7 +1157,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                   </button>
                 </div>
               </div>
-            )}
+            ) : null}
 
             <div className="rk-wf-canvas-split">
               <div className="rk-wf-flow-wrap">

@@ -819,12 +819,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           ? `[Teammate: ${input.teammate.displayName} (${input.teammate.slug})]\n${input.teammate.personaPrompt}\n\n`
           : '';
 
+        const sumSessionCostMicros = async (sid: string): Promise<number> => {
+          const rows = await modelGateway.queryUsageLedger(ctx, { limit: 200 }).catch(() => []);
+          return rows.filter((r) => r.sessionId === sid).reduce((acc, r) => acc + r.costMicros, 0);
+        };
+
         // B2.5: resume_on_rework reuses this node's own prior session so the agent never loses rework context
         if (input.resumeSessionId && input.contextMode === 'resume_on_rework') {
           const existingSes = await sessionRuntime
             .getSession(ctx, { sessionId: input.resumeSessionId })
             .catch(() => null);
           if (existingSes) {
+            const beforeMicros = await sumSessionCostMicros(existingSes.id);
             const reworkPrefix = input.reworkReason
               ? `[Human Gate Rework Request]\nReason: ${input.reworkReason}\nPlease refine your prior output in this same context.\n\n`
               : '[Rework Continuation]\n';
@@ -832,7 +838,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               sessionId: existingSes.id,
               prompt: `${reworkPrefix}${input.prompt}`,
             });
-            return { text: turn.text, sessionId: existingSes.id, costMicros: 0 };
+            const afterMicros = await sumSessionCostMicros(existingSes.id);
+            return { text: turn.text, sessionId: existingSes.id, costMicros: Math.max(0, afterMicros - beforeMicros) };
           }
         }
 
@@ -876,7 +883,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               sessionId: ses.id,
               prompt: `${persona}${input.prompt}`,
             });
-            return { text: turn.text, sessionId: ses.id, costMicros: 0 };
+            const spentMicros = await sumSessionCostMicros(ses.id);
+            return { text: turn.text, sessionId: ses.id, costMicros: spentMicros };
           } catch (err) {
             lastErr = err;
           }
