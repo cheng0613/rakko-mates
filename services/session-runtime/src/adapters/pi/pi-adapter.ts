@@ -258,65 +258,132 @@ export class PiAdapter implements AgentAdapter {
       throw new AgentStartupStoppedError();
     }
 
-    const cliPath = this.resolveCliPath();
-    const agentDir = path.join(this.agentHomesRoot, input.sessionId);
-    fs.mkdirSync(agentDir, { recursive: true });
-    const bridgePath = path.join(agentDir, 'rakko-pi-bridge.ts');
-    const sessionFile =
-      input.resumeNativeSessionId && input.resumeNativeSessionId.endsWith('.jsonl')
-        ? input.resumeNativeSessionId
-        : path.join(agentDir, 'session.jsonl');
-    fs.writeFileSync(bridgePath, buildPiBridgeExtensionSource(input.modelRef.modelId), 'utf8');
+    const sandbox = input.dockerSandbox;
+    const hostAgentDir = sandbox
+      ? path.resolve(sandbox.hostAgentDir)
+      : path.join(this.agentHomesRoot, input.sessionId);
+    fs.mkdirSync(hostAgentDir, { recursive: true });
+    const hostBridgePath = path.join(hostAgentDir, 'rakko-pi-bridge.ts');
+    fs.writeFileSync(hostBridgePath, buildPiBridgeExtensionSource(input.modelRef.modelId), 'utf8');
 
-    const childEnv: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of STRIP_API_KEY_ENVS) delete childEnv[key];
-    if (input.proxyAuth) {
-      childEnv.RAKKO_PROXY_URL = input.proxyAuth.baseUrl;
-      childEnv.RAKKO_SESSION_TOKEN = input.proxyAuth.sessionToken;
-    }
-    if (input.policyEndpointUrl) {
-      childEnv.RAKKO_POLICY_URL = input.policyEndpointUrl;
-    }
-    if (input.forgeEndpointUrl) {
-      childEnv.RAKKO_FORGE_URL = input.forgeEndpointUrl;
-    }
-    if (input.questionEndpointUrl) {
-      childEnv.RAKKO_QUESTION_URL = input.questionEndpointUrl;
-    }
+    let hostAppendixPath: string | undefined;
     if (input.systemAppendix?.trim()) {
-      const appendixPath = path.join(agentDir, 'system-appendix.txt');
-      fs.writeFileSync(appendixPath, input.systemAppendix.trim(), 'utf8');
-      childEnv.RAKKO_SYSTEM_APPENDIX_PATH = appendixPath;
+      hostAppendixPath = path.join(hostAgentDir, 'system-appendix.txt');
+      fs.writeFileSync(hostAppendixPath, input.systemAppendix.trim(), 'utf8');
     }
-    if (input.reasoningEffort) {
-      childEnv.RAKKO_REASONING_EFFORT = input.reasoningEffort;
+
+    const providerArg = input.proxyAuth ? 'rakko-proxy' : input.modelRef.providerId;
+    let sessionFile: string;
+    let child: ChildProcess;
+
+    if (sandbox) {
+      // Execute Pi strictly inside the isolated Docker container via `docker exec -i` (zero host env/secrets leaked).
+      const cAgent = sandbox.containerAgentDir.replace(/\/+$/, '');
+      const cBridgePath = `${cAgent}/rakko-pi-bridge.ts`;
+      const cAppendixPath = hostAppendixPath ? `${cAgent}/system-appendix.txt` : undefined;
+      sessionFile =
+        input.resumeNativeSessionId && input.resumeNativeSessionId.startsWith(`${cAgent}/`)
+          ? input.resumeNativeSessionId
+          : `${cAgent}/session.jsonl`;
+
+      const dockerArgs: string[] = [
+        'exec',
+        '-i',
+        '-w',
+        sandbox.containerWorkspaceDir,
+        '-e',
+        `HOME=${cAgent}`,
+        '-e',
+        `RAKKO_PERMISSION_MODE=${input.permissionMode}`,
+      ];
+      if (input.proxyAuth) {
+        dockerArgs.push('-e', `RAKKO_PROXY_URL=${input.proxyAuth.baseUrl}`);
+        dockerArgs.push('-e', `RAKKO_SESSION_TOKEN=${input.proxyAuth.sessionToken}`);
+      }
+      if (input.policyEndpointUrl) dockerArgs.push('-e', `RAKKO_POLICY_URL=${input.policyEndpointUrl}`);
+      if (input.forgeEndpointUrl) dockerArgs.push('-e', `RAKKO_FORGE_URL=${input.forgeEndpointUrl}`);
+      if (input.questionEndpointUrl) dockerArgs.push('-e', `RAKKO_QUESTION_URL=${input.questionEndpointUrl}`);
+      if (cAppendixPath) dockerArgs.push('-e', `RAKKO_SYSTEM_APPENDIX_PATH=${cAppendixPath}`);
+      if (input.reasoningEffort) dockerArgs.push('-e', `RAKKO_REASONING_EFFORT=${input.reasoningEffort}`);
+
+      dockerArgs.push(
+        sandbox.containerId,
+        'node',
+        sandbox.containerPiCliPath,
+        '--mode',
+        'rpc',
+        '--session',
+        sessionFile,
+        '--no-extensions',
+        '-e',
+        cBridgePath,
+        '--agent-dir',
+        cAgent,
+        '--provider',
+        providerArg,
+        '--model',
+        input.modelRef.modelId,
+      );
+
+      child = spawn('docker', dockerArgs, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } else {
+      const cliPath = this.resolveCliPath();
+      sessionFile =
+        input.resumeNativeSessionId && input.resumeNativeSessionId.endsWith('.jsonl')
+          ? input.resumeNativeSessionId
+          : path.join(hostAgentDir, 'session.jsonl');
+
+      const childEnv: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of STRIP_API_KEY_ENVS) delete childEnv[key];
+      if (input.proxyAuth) {
+        childEnv.RAKKO_PROXY_URL = input.proxyAuth.baseUrl;
+        childEnv.RAKKO_SESSION_TOKEN = input.proxyAuth.sessionToken;
+      }
+      if (input.policyEndpointUrl) {
+        childEnv.RAKKO_POLICY_URL = input.policyEndpointUrl;
+      }
+      if (input.forgeEndpointUrl) {
+        childEnv.RAKKO_FORGE_URL = input.forgeEndpointUrl;
+      }
+      if (input.questionEndpointUrl) {
+        childEnv.RAKKO_QUESTION_URL = input.questionEndpointUrl;
+      }
+      if (hostAppendixPath) {
+        childEnv.RAKKO_SYSTEM_APPENDIX_PATH = hostAppendixPath;
+      }
+      if (input.reasoningEffort) {
+        childEnv.RAKKO_REASONING_EFFORT = input.reasoningEffort;
+      }
+      childEnv.RAKKO_PERMISSION_MODE = input.permissionMode;
+
+      // Persistent --session JSONL enables native multi-turn continuity across restarts & idle release.
+      const args = [
+        cliPath,
+        '--mode',
+        'rpc',
+        '--session',
+        sessionFile,
+        '--no-extensions',
+        '-e',
+        hostBridgePath,
+        '--agent-dir',
+        hostAgentDir,
+        '--provider',
+        providerArg,
+        '--model',
+        input.modelRef.modelId,
+      ];
+
+      child = spawn(process.execPath, args, {
+        cwd: path.resolve(input.workingDir),
+        env: childEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
     }
-    childEnv.RAKKO_PERMISSION_MODE = input.permissionMode;
-
-    // Persistent --session JSONL enables native multi-turn continuity across restarts & idle release.
-    const args = [
-      cliPath,
-      '--mode',
-      'rpc',
-      '--session',
-      sessionFile,
-      '--no-extensions',
-      '-e',
-      bridgePath,
-      '--agent-dir',
-      agentDir,
-      '--provider',
-      input.proxyAuth ? 'rakko-proxy' : input.modelRef.providerId,
-      '--model',
-      input.modelRef.modelId,
-    ];
-
-    const child: ChildProcess = spawn(process.execPath, args, {
-      cwd: path.resolve(input.workingDir),
-      env: childEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
 
     const framer = new StrictLfJsonlFramer();
     const listeners = new Set<(rec: Record<string, unknown>) => void>();

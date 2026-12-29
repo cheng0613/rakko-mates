@@ -433,7 +433,7 @@ erDiagram
 - **工程执行主待办清单**：[TODO.md](./TODO.md)（`v2.0` · Stage A–D 可勾选任务表）
 - **架构决策记录（ADR）**：[ADR-0001 受管 Pi 运行时](./adr/0001-managed-pi-runtime-versioning.md)（`v1.0`）· [ADR-0002 双模工作区、桌面壳与 LoopForge 路线重排](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)（`v1.0`）
 - **UI 设计与提交规范**：[DESIGN.md](./design-rules/DESIGN.md)（`v1.1`）· [git-commit-conventions.md](./contributing/git-commit-conventions.md)（`v1.1`）
-- **依赖源码核实报告**：[verification/dependency-audit-2026-12-20.md](./verification/dependency-audit-2026-12-20.md)（`v1.0`）
+- **依赖源码核实报告**：[verification/dependency-audit-2026-12-20.md](./verification/dependency-audit-2026-12-20.md)（`v1.0`）· [verification/docker-sandbox-spike-2026-12-29.md](./verification/docker-sandbox-spike-2026-12-29.md)（`v1.0` · Docker 沙箱跑 Pi 真机验证）
 
 | 方案文档 | 版本 | 覆盖模块 | 核心内容与验收测试 |
 | --- | :---: | --- | --- |

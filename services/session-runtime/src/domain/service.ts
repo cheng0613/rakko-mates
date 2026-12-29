@@ -19,6 +19,7 @@ import type {
   AdapterSessionStats,
   AgentAdapter,
   CanonicalAgentEvent,
+  DockerSandboxExecConfig,
 } from '../adapters/types.js';
 import {
   SessionRuntimeRepository,
@@ -69,6 +70,7 @@ export interface RuntimeSessionBindings {
   policyEndpointUrl?: string;
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
+  dockerSandbox?: DockerSandboxExecConfig;
 }
 
 export interface SessionAuditEvent {
@@ -102,6 +104,8 @@ export interface CreateSessionInput {
   reasoningEffort?: ReasoningEffort;
   nodeId?: string;
   workspaceDriver?: WorkspaceDriverKind;
+  sandboxContainerId?: string;
+  sandboxAgentDir?: string;
   workingDir: string;
   worktreeId?: string;
   permissionMode?: PermissionMode;
@@ -346,6 +350,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(bindings.policyEndpointUrl ? { policyEndpointUrl: bindings.policyEndpointUrl } : {}),
       ...(bindings.forgeEndpointUrl ? { forgeEndpointUrl: bindings.forgeEndpointUrl } : {}),
       ...(bindings.questionEndpointUrl ? { questionEndpointUrl: bindings.questionEndpointUrl } : {}),
+      ...(bindings.dockerSandbox ? { dockerSandbox: bindings.dockerSandbox } : {}),
     });
     activeHandles.set(session.id, {
       handle,
@@ -410,6 +415,8 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
         nodeId: input.nodeId ?? 'local',
         ...(input.workspaceDriver ? { workspaceDriver: input.workspaceDriver } : {}),
+        ...(input.sandboxContainerId ? { sandboxContainerId: input.sandboxContainerId } : {}),
+        ...(input.sandboxAgentDir ? { sandboxAgentDir: input.sandboxAgentDir } : {}),
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
@@ -892,6 +899,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         toolName: input.toolName,
         input: input.toolInput,
         isIsolatedSandbox,
+        ...(session.workspaceDriver === 'docker_sandbox' ? { containerWorkspaceDir: '/workspace' } : {}),
         ...(allowSet ? { sessionAllowedTools: allowSet } : {}),
       });
       if (verdict.decision === 'allow') {

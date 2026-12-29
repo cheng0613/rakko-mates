@@ -16,6 +16,7 @@ export interface WorktreeRecord {
   nodeId: string;
   driver: WorkspaceDriverKind;
   containerId?: string;
+  containerAgentDir?: string;
   repoRoot: string;
   branch: string;
   baseCommitSha: string;
@@ -68,6 +69,7 @@ export class WorkspaceNodeRepository {
         node_id TEXT NOT NULL,
         driver TEXT NOT NULL DEFAULT 'local_worktree',
         container_id TEXT,
+        container_agent_dir TEXT,
         repo_root TEXT NOT NULL,
         branch TEXT NOT NULL,
         base_commit_sha TEXT NOT NULL,
@@ -114,6 +116,7 @@ export class WorkspaceNodeRepository {
     };
     safeAlter("ALTER TABLE wn_worktrees ADD COLUMN driver TEXT NOT NULL DEFAULT 'local_worktree'");
     safeAlter('ALTER TABLE wn_worktrees ADD COLUMN container_id TEXT');
+    safeAlter('ALTER TABLE wn_worktrees ADD COLUMN container_agent_dir TEXT');
     safeAlter("ALTER TABLE wn_projects ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'local_dir'");
     safeAlter("ALTER TABLE wn_projects ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'");
     safeAlter('ALTER TABLE wn_projects ADD COLUMN repo_url TEXT');
@@ -154,8 +157,8 @@ export class WorkspaceNodeRepository {
     this.db
       .prepare(
         `INSERT INTO wn_worktrees(
-           id, req_id, org_id, workspace_id, node_id, driver, container_id, repo_root, branch, base_commit_sha, path, status, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, req_id, org_id, workspace_id, node_id, driver, container_id, container_agent_dir, repo_root, branch, base_commit_sha, path, status, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -165,6 +168,7 @@ export class WorkspaceNodeRepository {
         record.nodeId,
         record.driver,
         record.containerId ?? null,
+        record.containerAgentDir ?? null,
         record.repoRoot,
         record.branch,
         record.baseCommitSha,
@@ -275,6 +279,7 @@ export class WorkspaceNodeRepository {
       nodeId: String(row.node_id),
       driver: (row.driver as WorkspaceDriverKind | undefined) ?? 'local_worktree',
       ...(row.container_id ? { containerId: String(row.container_id) } : {}),
+      ...(row.container_agent_dir ? { containerAgentDir: String(row.container_agent_dir) } : {}),
       repoRoot: String(row.repo_root),
       branch: String(row.branch),
       baseCommitSha: String(row.base_commit_sha),
