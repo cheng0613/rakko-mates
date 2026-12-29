@@ -44,16 +44,26 @@
 
 ---
 
-## 3. 排版、数字与代码字体纪律
+## 3. 排版、尺寸与组件 Size Token 正本（`packages/design-system`）
 
-- **正文与界面字体**：`-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`
+- **正文与界面字体**：`-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif`
 - **等宽字体**：`"JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
-- **五档字阶**：
-  - 页面主标题：`18px / 600`（line-height `1.35`）
-  - 区域/卡片标题：`14px / 600`（line-height `1.4`）
-  - 对话正文与主交互：`14px / 400`（line-height `1.62`）
-  - 侧栏与胶囊控件：`13px / 500`（line-height `1.4`）
-  - 元信息与时间戳：`12px / 400`（line-height `1.35`）
+- **字号与行高 Token（与 Cindy 原型逐像素对齐）**：
+  - `--font-size-display`: `22px`（新建任务空态主标题）
+  - `--font-size-title`: `20px`（页面主标题、右侧栏“添加面板”标题）
+  - `--font-size-base`: `14px`（正文段落、用户/助手消息、输入框、极简浮窗行名、卡片标题）
+  - `--font-size-ui-lg`: `13.5px`（顶栏标题、`+` 菜单项、双栏模型名、Scrubber 预览提示、面板启动器项名）
+  - `--font-size-ui`: `13px`（侧栏主导航、用户名、模型/推理胶囊、表单控件 `input/select`、步骤卡标题与步骤项）
+  - `--font-size-ui-sm`: `12.5px`（会话/项目行标题、标准按钮 `.btn`、分段 Tab、文件树项、工作摘要）
+  - `--font-size-sm`: `12px`（底部微状态条、提醒胶囊、消息铃铛药丸、行内代码、命令预览、描述副文）
+  - `--font-size-caption`: `11.5px`（分组小标题、分支标签、任务路径副文、沙箱地址条、代码块）
+  - `--font-size-xs`: `11px`（时间戳、导航数字徽章、版本号、快捷键标注）
+  - `--font-size-2xs`: `10.5px`（极简图标栏快捷标签）
+  - 行高：`--line-height-tight: 1.25` / `--line-height-base: 1.55` / `--line-height-prose: 1.68`
+- **布局与组件尺寸 Token**：
+  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 256px`（`210px ~ 380px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 740px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`
+  - 控件高度：`--size-ctrl-xs: 24px`（上下文芯片）、`--size-ctrl-sm: 28px`（图标按钮/右侧 Tab/消息药丸/模型子钮）、`--size-ctrl-md: 30px`（标准按钮/项目行/用户头像）、`--size-ctrl-lg: 32px`（侧栏主导航/输入圆钮 `+` `🔒` `🎤` `➤`）、`--size-ctrl-input: 34px`（表单 `input/select`/钉选应用方块）、`--size-ctrl-row: 36px`（搜索框/`+` 菜单行/模型引擎轨钮）、`--size-ctrl-mini-btn: 38px`（极简栏圆钮/浮窗行/沙箱地址工具条）
+  - 圆角阶梯：`--radius-xs: 6px` / `--radius-sm: 8px` / `--radius-md: 10px` / `--radius-lg: 13px` / `--radius-xl: 14px` / `--radius-popover: 16px` / `--radius-composer: 18px` / `--radius-pill: 999px`
 - **数字与等宽红线**：
   - 时间、计数、百分比、金额（`$0.14`）、版本号、Diff 行数变化（`+42 -8`）一律使用**界面正文字体 + `font-variant-numeric: tabular-nums`**；
   - `font-mono` **严格限定**用于代码块、Git Diff 正文、命令输出、文件路径、URL、ULID、分支名与快捷键提示。
