@@ -21,6 +21,8 @@ export const RAKKO_ERROR_CODES = [
   'MCP_SCHEMA_DRIFTED',
   'NODE_OFFLINE',
   'RATE_LIMITED',
+  'STALE_SNAPSHOT',
+  'HUMAN_TAKEOVER_REQUIRED',
   'INTERNAL_ERROR',
 ] as const;
 
@@ -53,6 +55,8 @@ export const RAKKO_ERROR_META: Record<RakkoErrorCode, RakkoErrorMeta> = {
   MCP_SCHEMA_DRIFTED: { httpStatus: 412, retryable: false },
   NODE_OFFLINE: { httpStatus: 503, retryable: true },
   RATE_LIMITED: { httpStatus: 429, retryable: true },
+  STALE_SNAPSHOT: { httpStatus: 409, retryable: false },
+  HUMAN_TAKEOVER_REQUIRED: { httpStatus: 428, retryable: false },
   INTERNAL_ERROR: { httpStatus: 500, retryable: 'conditional' },
 };
 

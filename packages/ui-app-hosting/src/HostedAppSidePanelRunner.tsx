@@ -132,7 +132,7 @@ export function HostedAppSidePanelRunner({
             {onOpenMarketManage && (
               <button
                 type="button"
-                className="rk-btn rk-btn-primary"
+                className="rk-btn-solid"
                 onClick={() => onOpenMarketManage(app.id)}
               >
                 前往应用托管管理
