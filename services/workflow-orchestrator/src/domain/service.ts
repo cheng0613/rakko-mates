@@ -11,7 +11,9 @@ import {
   createPrefixedId,
   usdToMicros,
   type CallContext,
+  type ExternalWikiRef,
   type HumanGateDecision,
+  type ProjectWorkflowBinding,
   type RequestContext,
   type TeamBlueprintRecord,
   type TeammateRecord,
@@ -126,11 +128,21 @@ export interface WorkflowRuntimeDeps {
       projectId: string;
       readWikiPaths: string[];
       pinnedWikiPaths: string[];
+      externalWikiRefs?: ExternalWikiRef[];
+      teammateSlug?: string;
       contextSnapshotId?: string;
       injectReworkLessons?: boolean;
       maxContextTokens?: number;
     },
   ): Promise<string>;
+  onDistillRunSummary?(
+    ctx: RequestContext,
+    input: { projectId: string; run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] },
+  ): Promise<void>;
+  onRecordReworkLesson?(
+    ctx: RequestContext,
+    input: { projectId: string; run: WorkflowRunRecord; gateNodeId?: string; targetNodeId: string; reason: string },
+  ): Promise<void>;
   writeWikiFromNode?(
     ctx: RequestContext,
     input: {
@@ -206,6 +218,23 @@ export interface WorkflowOrchestratorService {
     ctx: RequestContext,
     input: { slug: string; version: number },
   ): Promise<{ workflow: WorkflowRecord; yaml: string }>;
+  bindWorkflowToProject(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      workflowIdOrSlug: string;
+      pinnedVersion?: number | undefined;
+      isDefault?: boolean | undefined;
+    },
+  ): Promise<{ binding: ProjectWorkflowBinding; workflow: WorkflowRecord }>;
+  unbindWorkflowFromProject(
+    ctx: RequestContext,
+    input: { projectId: string; workflowIdOrSlug: string },
+  ): Promise<{ unbound: boolean }>;
+  listProjectWorkflowBindings(
+    ctx: RequestContext,
+    input: { projectId: string },
+  ): Promise<Array<{ binding: ProjectWorkflowBinding; workflow?: WorkflowRecord }>>;
 
   startRun(
     ctx: RequestContext,
@@ -596,18 +625,25 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           const contextChunks: string[] = [];
           const pinnedWikiPaths = run.definitionSnapshot.contextPolicy?.pinnedWikiPaths ?? [];
           const readWikiPaths = contextConfig?.readWikiPaths ?? [];
+          const externalWikiRefs = contextConfig?.externalWikiRefs ?? [];
           if (
-            run.projectId &&
             runtime.resolveNodeContextBlock &&
-            (pinnedWikiPaths.length > 0 || readWikiPaths.length > 0 || contextConfig?.injectReworkLessons)
+            ((run.projectId &&
+              (pinnedWikiPaths.length > 0 ||
+                readWikiPaths.length > 0 ||
+                contextConfig?.injectReworkLessons ||
+                Boolean(slug))) ||
+              externalWikiRefs.length > 0)
           ) {
             const effectiveMaxTokens =
               contextConfig?.maxContextTokens ?? run.definitionSnapshot.contextPolicy?.maxContextTokens;
             const ctxBlock = await runtime
               .resolveNodeContextBlock(ctx, {
-                projectId: run.projectId,
+                projectId: run.projectId ?? '',
                 readWikiPaths,
                 pinnedWikiPaths,
+                ...(externalWikiRefs.length > 0 ? { externalWikiRefs } : {}),
+                ...(slug ? { teammateSlug: slug } : {}),
                 ...(run.contextSnapshotId ? { contextSnapshotId: run.contextSnapshotId } : {}),
                 ...(contextConfig?.injectReworkLessons !== undefined
                   ? { injectReworkLessons: contextConfig.injectReworkLessons }
@@ -1307,6 +1343,15 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
             updatedAtMs: Date.now(),
           })!;
           emitRunUpdated(ctx, failedRun, [blockedByUnroutedFailure.nodeId]);
+          if (failedRun.projectId && runtime.onDistillRunSummary) {
+            await runtime
+              .onDistillRunSummary(ctx, {
+                projectId: failedRun.projectId,
+                run: failedRun,
+                steps: repository.listStepRuns(failedRun.id),
+              })
+              .catch(() => {});
+          }
         } else {
           const finishedAt = Date.now();
           const doneRun = repository.updateRun(run.id, {
@@ -1316,6 +1361,15 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           })!;
           if (doneRun.workflowId && doneRun.workflowId !== 'wf_draft_test') {
             repository.markWorkflowVerified(doneRun.workflowId, doneRun.id, finishedAt);
+          }
+          if (doneRun.projectId && runtime.onDistillRunSummary) {
+            await runtime
+              .onDistillRunSummary(ctx, {
+                projectId: doneRun.projectId,
+                run: doneRun,
+                steps: repository.listStepRuns(doneRun.id),
+              })
+              .catch(() => {});
           }
           if (
             doneRun.projectId &&
@@ -1580,6 +1634,47 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         throw new RakkoError('NOT_FOUND', `Workflow "${input.slug}" v${input.version} not found`, { traceId: ctx.traceId });
       }
       return { workflow: updated, yaml: workflowDslToYaml(updated.definition) };
+    },
+
+    async bindWorkflowToProject(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const wf =
+        repository.getWorkflowById(input.workflowIdOrSlug) ??
+        repository.getWorkflowBySlug(ctx.workspaceId, input.workflowIdOrSlug, input.pinnedVersion);
+      if (!wf || wf.workspaceId !== ctx.workspaceId) {
+        throw new RakkoError('NOT_FOUND', `Workflow "${input.workflowIdOrSlug}" not found`, { traceId: ctx.traceId });
+      }
+      const binding = repository.bindWorkflowToProject({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        workflowId: wf.id,
+        workflowSlug: wf.slug,
+        ...(input.pinnedVersion !== undefined ? { pinnedVersion: input.pinnedVersion } : {}),
+        ...(input.isDefault !== undefined ? { isDefault: input.isDefault } : {}),
+        createdBy: ctx.actorUserId,
+        nowMs: Date.now(),
+      });
+      return { binding, workflow: { ...wf, bindingKind: wf.projectId === projectId ? 'owned' : 'bound' } };
+    },
+
+    async unbindWorkflowFromProject(ctx, input) {
+      const unbound = repository.unbindWorkflowFromProject(
+        ctx.workspaceId,
+        input.projectId.trim(),
+        input.workflowIdOrSlug.trim(),
+      );
+      return { unbound };
+    },
+
+    async listProjectWorkflowBindings(ctx, input) {
+      const bindings = repository.listProjectWorkflowBindings(ctx.workspaceId, input.projectId.trim());
+      return bindings.map((binding) => {
+        const wf =
+          repository.getWorkflowById(binding.workflowId) ??
+          repository.getWorkflowBySlug(ctx.workspaceId, binding.workflowSlug, binding.pinnedVersion);
+        return { binding, ...(wf ? { workflow: wf } : {}) };
+      });
     },
 
     async startRun(ctx, input) {
@@ -2134,6 +2229,18 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         updatedAtMs: now,
       });
 
+      if (run.projectId && runtime.onRecordReworkLesson) {
+        await runtime
+          .onRecordReworkLesson(ctx, {
+            projectId: run.projectId,
+            run,
+            ...(run.pendingGateNodeId ? { gateNodeId: run.pendingGateNodeId } : {}),
+            targetNodeId: input.targetNodeId,
+            reason: input.reason ?? 'Rework requested at human gate',
+          })
+          .catch(() => {});
+      }
+
       const detail = await driveRun(ctx, run.id);
       await propagateChildRunCompletion(ctx, detail);
       return detail;
@@ -2291,6 +2398,28 @@ export function registerWorkflowOrchestratorEndpoints(
   registry.register('workflow-orchestrator', 'rollbackWorkflowVersion', (ctx, raw) => {
     const input = z.object({ slug: z.string().min(1), version: z.number().int().positive() }).parse(raw);
     return service.rollbackWorkflowVersion(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'bindWorkflowToProject', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        workflowIdOrSlug: z.string().min(1),
+        pinnedVersion: z.number().int().positive().optional(),
+        isDefault: z.boolean().optional(),
+      })
+      .parse(raw);
+    return service.bindWorkflowToProject(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'unbindWorkflowFromProject', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1), workflowIdOrSlug: z.string().min(1) }).parse(raw);
+    return service.unbindWorkflowFromProject(ctx, input);
+  });
+
+  registry.register('workflow-orchestrator', 'listProjectWorkflowBindings', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1) }).parse(raw);
+    return service.listProjectWorkflowBindings(ctx, input);
   });
 
   registry.register('workflow-orchestrator', 'startRun', (ctx, raw) => {

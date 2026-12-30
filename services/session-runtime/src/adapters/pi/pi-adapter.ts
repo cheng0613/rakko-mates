@@ -1026,7 +1026,7 @@ export default function (pi: ExtensionAPI) {
 
     registerCopilotTool(
       "copilot_apply_workflow_draft",
-      "Validate and push a complete WorkflowDslV1 draft directly to the user's canvas in real time. Every teammate_agent node should reference a reused or newly created teammateSlug; human approval nodes should use human_gate with approverTeammateSlugs.",
+      "Validate and push a complete WorkflowDslV1 draft directly to the user's canvas in real time. Reuse existing teammates first; for any needed role not yet in the teammate roster, include a draft entry in missingTeammates so the user can confirm creation or pick an existing mate.",
       {
         type: "object",
         properties: {
@@ -1034,6 +1034,23 @@ export default function (pi: ExtensionAPI) {
           dsl: { type: "object" },
           reusedTeammateSlugs: { type: "array", items: { type: "string" } },
           createdTeammateSlugs: { type: "array", items: { type: "string" } },
+          missingTeammates: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                slug: { type: "string" },
+                displayName: { type: "string" },
+                kind: { type: "string", enum: ["ai", "human"] },
+                roleCategory: { type: "string" },
+                personaPrompt: { type: "string" },
+                permissionMode: { type: "string" },
+                boundSkills: { type: "array", items: { type: "string" } },
+                reason: { type: "string" },
+              },
+              required: ["slug", "displayName"],
+            },
+          },
         },
         required: ["summary", "dsl"],
       },
