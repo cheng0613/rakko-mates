@@ -381,6 +381,7 @@ export class IdentityTeamRepository {
       ...raw,
       kind: raw.kind ?? 'ai',
       wikiWritePaths: Array.isArray(raw.wikiWritePaths) && raw.wikiWritePaths.length > 0 ? raw.wikiWritePaths : ['wiki/**'],
+      externalWikiRefs: Array.isArray(raw.externalWikiRefs) ? raw.externalWikiRefs : [],
       boundSkills: Array.isArray(raw.boundSkills) ? raw.boundSkills : [],
       allowedMcpTools: raw.allowedMcpTools ?? '*',
       boundPlugins: Array.isArray(raw.boundPlugins) ? raw.boundPlugins : [],

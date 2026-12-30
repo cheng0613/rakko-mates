@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   microsToUsd,
   usdToMicros,
+  type ExternalWikiRef,
   type HostedAppSummary,
   type PermissionMode,
   type RuntimeKind,
@@ -13,6 +14,7 @@ import {
   type TeammateWorktreeMode,
   type WorkflowVisibility,
 } from '@rakko/contracts';
+import { CrossProjectWikiPicker } from './CrossProjectWikiPicker.js';
 
 export interface MatesViewProps {
   teammates: TeammateRecord[];
@@ -109,6 +111,7 @@ export function MatesView(props: MatesViewProps) {
   const [tmPerm, setTmPerm] = useState<PermissionMode>('workspace-write');
   const [tmWorktreeMode, setTmWorktreeMode] = useState<TeammateWorktreeMode>('isolated_worktree');
   const [tmWikiPaths, setTmWikiPaths] = useState('wiki/**');
+  const [tmExternalWikiRefs, setTmExternalWikiRefs] = useState<ExternalWikiRef[]>([]);
   const [tmSelectedSkills, setTmSelectedSkills] = useState<string[]>([]);
   const [tmExtraSkills, setTmExtraSkills] = useState('');
   const [tmSelectedPlugins, setTmSelectedPlugins] = useState<string[]>([]);
@@ -163,6 +166,7 @@ export function MatesView(props: MatesViewProps) {
       setTmPerm(mate.permissionMode);
       setTmWorktreeMode(mate.worktreeMode);
       setTmWikiPaths(mate.wikiWritePaths.join(', '));
+      setTmExternalWikiRefs(mate.externalWikiRefs ?? []);
       const installedSet = new Set(installedSkills.map((s) => s.slug));
       setTmSelectedSkills(mate.boundSkills.filter((s) => installedSet.has(s)));
       setTmExtraSkills(mate.boundSkills.filter((s) => !installedSet.has(s)).join(', '));
@@ -185,6 +189,7 @@ export function MatesView(props: MatesViewProps) {
       setTmPerm('workspace-write');
       setTmWorktreeMode('isolated_worktree');
       setTmWikiPaths('wiki/**');
+      setTmExternalWikiRefs([]);
       setTmSelectedSkills([]);
       setTmExtraSkills('');
       setTmSelectedPlugins([]);
@@ -240,6 +245,7 @@ export function MatesView(props: MatesViewProps) {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean),
+        externalWikiRefs: tmExternalWikiRefs,
         ...(tmKind === 'human'
           ? {
               humanProfile: {
@@ -943,6 +949,12 @@ export function MatesView(props: MatesViewProps) {
                     <span>启用浏览器 CDP / 视觉验收能力 (CUA)</span>
                     <input type="checkbox" checked={tmCua} onChange={(e) => setTmCua(e.target.checked)} />
                   </label>
+                  <CrossProjectWikiPicker
+                    currentProjectId={projectId}
+                    value={tmExternalWikiRefs}
+                    onChange={setTmExternalWikiRefs}
+                    invokeRpc={invokeRpc}
+                  />
                 </>
               ) : (
                 <>

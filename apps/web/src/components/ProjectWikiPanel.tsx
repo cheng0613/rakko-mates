@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
-import type {
-  ContextSnapshotDiff,
-  ContextSnapshotRecord,
-  ProjectAssetContent,
-  ProjectAssetKind,
-  ProjectAssetRecord,
-  ProjectContextLocateHit,
-  ProjectContextLocateResult,
-  WikiDiffResult,
-  WikiLintReport,
-  WikiLogEntry,
-  WikiPageRecord,
-  WikiRevisionRecord,
+import {
+  WIKI_LAYER_META,
+  classifyWikiPathLayer,
+  type ContextSnapshotDiff,
+  type ContextSnapshotRecord,
+  type ProjectAssetContent,
+  type ProjectAssetKind,
+  type ProjectAssetRecord,
+  type ProjectContextLocateHit,
+  type ProjectContextLocateResult,
+  type WikiDiffResult,
+  type WikiLayerId,
+  type WikiLintReport,
+  type WikiLogEntry,
+  type WikiPageRecord,
+  type WikiRevisionRecord,
 } from '@rakko/contracts';
 
 export interface ProjectWikiPanelProps {
@@ -321,7 +324,7 @@ export function ProjectWikiPanel({
       {/* Left Navigation: wiki/ pages + raw/ static assets */}
       <aside className="rk-wiki-rail">
         <div className="rk-approval-head">
-          <strong style={{ fontSize: 12.5 }}>wiki/ 活文档 ({pages.length})</strong>
+          <strong style={{ fontSize: 12.5 }}>6 层 LLM Wiki ({pages.length})</strong>
           <button type="button" className="rk-btn-ghost-sm" onClick={() => setShowNewPage((v) => !v)}>
             + 新建页
           </button>
@@ -444,29 +447,49 @@ export function ProjectWikiPanel({
           </div>
         ) : (
           <div className="rk-wf-list">
-            {pages.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={`rk-wf-list-item${selectedPath === p.path ? ' active' : ''}`}
-                onClick={() => setSelectedPath(p.path)}
-              >
-                <div className="rk-truncate" style={{ fontWeight: 500, fontSize: 12.5 }}>
-                  {p.path === 'wiki/index.md' ? '📌 ' : '📄 '}
-                  {p.title}
-                </div>
-                <div className="rk-orca-worker-meta font-mono">
-                  <span className="rk-truncate">{p.path}</span>
-                  <span>v{p.version}</span>
-                </div>
-              </button>
-            ))}
+            {(['L0_index', 'L2_domain', 'L3_orchestration', 'L4_activity', 'L5_archive'] as WikiLayerId[]).map(
+              (layerId) => {
+                const group = pages.filter((p) => classifyWikiPathLayer(p.path) === layerId);
+                if (group.length === 0) return null;
+                const meta = WIKI_LAYER_META[layerId];
+                return (
+                  <div key={layerId} style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
+                    <div
+                      className="rk-section-label"
+                      style={{ margin: '2px 0 0', display: 'flex', justifyContent: 'space-between' }}
+                      title={meta.description}
+                    >
+                      <span>
+                        {meta.code} · {meta.label}
+                      </span>
+                      <span className="tabular-nums">{group.length}</span>
+                    </div>
+                    {group.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`rk-wf-list-item${selectedPath === p.path ? ' active' : ''}`}
+                        onClick={() => setSelectedPath(p.path)}
+                      >
+                        <div className="rk-truncate" style={{ fontWeight: 500, fontSize: 12.5 }}>
+                          {p.title}
+                        </div>
+                        <div className="rk-orca-worker-meta font-mono">
+                          <span className="rk-truncate">{p.path}</span>
+                          <span>v{p.version}</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                );
+              },
+            )}
           </div>
         )}
 
-        {/* raw/ Static Assets */}
+        {/* L1 raw/ Static Assets */}
         <div className="rk-approval-head" style={{ marginTop: 10 }}>
-          <strong style={{ fontSize: 12.5 }}>raw/ 静态资源 ({assets.length})</strong>
+          <strong style={{ fontSize: 12.5 }}>L1 · raw/ 原始资产 ({assets.length})</strong>
           <label className="rk-btn-ghost-sm" style={{ cursor: 'pointer' }}>
             + 上传
             <input type="file" hidden onChange={(e) => void handleUploadRawAsset(e)} />

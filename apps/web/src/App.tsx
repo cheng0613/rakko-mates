@@ -332,9 +332,39 @@ export function App() {
   const [newProjectBranch, setNewProjectBranch] = useState('main');
   const [newProjectDriver, setNewProjectDriver] = useState<WorkspaceDriverKind>('local_worktree');
   const [newProjectDeployment, setNewProjectDeployment] = useState<ProjectDeploymentTarget>('local');
+  const [newProjectDraftMode, setNewProjectDraftMode] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [wizardStep, setWizardStep] = useState<1 | 2>(1);
   const [wizardBusy, setWizardBusy] = useState(false);
+  // B2.7-2 / B2.7-5: Late-binding Project Settings (GitLab / local-cloud / workflow bindings) & L5 Archival Modal
+  const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
+  const [projEditName, setProjEditName] = useState('');
+  const [projEditRepoUrl, setProjEditRepoUrl] = useState('');
+  const [projEditBranch, setProjEditBranch] = useState('main');
+  const [projEditDeployment, setProjEditDeployment] = useState<ProjectDeploymentTarget>('local');
+  const [projEditDriver, setProjEditDriver] = useState<WorkspaceDriverKind>('local_worktree');
+  const [projBoundWorkflowIds, setProjBoundWorkflowIds] = useState<string[]>([]);
+  const [projSettingsBusy, setProjSettingsBusy] = useState(false);
+  const [archiveProjectTarget, setArchiveProjectTarget] = useState<ProjectSummary | null>(null);
+  const [archiveSummaryNote, setArchiveSummaryNote] = useState('');
+  const [archiveCreateL5Snapshot, setArchiveCreateL5Snapshot] = useState(true);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [recentWfRuns, setRecentWfRuns] = useState<WorkflowRunRecord[]>([]);
+  const [mentionWorkflows, setMentionWorkflows] = useState<WorkflowRecord[]>([]);
+  const [mentionTeammates, setMentionTeammates] = useState<TeammateRecord[]>([]);
+  const [mentionWikiPages, setMentionWikiPages] = useState<WikiPageRecord[]>([]);
+
+  useEffect(() => {
+    const pid = activeProjectId;
+    if (!clientRef.current || wsState !== 'connected' || !pid) {
+      setMentionWikiPages([]);
+      return;
+    }
+    void clientRef.current
+      .rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: pid })
+      .then((pgs) => setMentionWikiPages(pgs))
+      .catch(() => setMentionWikiPages([]));
+  }, [activeProjectId, wsState]);
   const [saveTmOpen, setSaveTmOpen] = useState(false);
   const [saveTmSlug, setSaveTmSlug] = useState('');
   const [saveTmName, setSaveTmName] = useState('');
@@ -1027,6 +1057,9 @@ export function App() {
     ]).then(([runList, wfList, tmList, schList]) => {
       const waiting = runList.filter((r) => r.status === 'waiting_human');
       setWaitingWfRuns(waiting);
+      setRecentWfRuns(runList);
+      setMentionWorkflows(wfList);
+      setMentionTeammates(tmList);
       setWorkflowCounts({
         flows: wfList.length,
         mates: tmList.length,
@@ -1213,6 +1246,7 @@ export function App() {
   );
 
   const handleCreateTask = () => {
+    setNewProjectDraftMode(false);
     setMainView('session');
     setActiveSessionId('');
     unsubRef.current?.();
@@ -1504,6 +1538,78 @@ export function App() {
     await refreshOrcaState(clientRef.current, opts.leadSessionId);
   };
 
+  const openProjectSettingsModal = async (proj: ProjectSummary) => {
+    setProjEditName(proj.name);
+    setProjEditRepoUrl(proj.repoUrl ?? '');
+    setProjEditBranch(proj.defaultBranch ?? 'main');
+    setProjEditDeployment(proj.deploymentTarget ?? 'local');
+    setProjEditDriver(proj.defaultDriver ?? 'local_worktree');
+    setProjectSettingsOpen(true);
+    if (clientRef.current && wsState === 'connected') {
+      const [bindings, allWfs] = await Promise.all([
+        clientRef.current
+          .rpc<Array<{ binding: { workflowId: string } }>>('workflow-orchestrator.listProjectWorkflowBindings', {
+            projectId: proj.id,
+          })
+          .catch(() => []),
+        clientRef.current.rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', {}).catch(() => []),
+      ]);
+      setProjBoundWorkflowIds(bindings.map((b) => b.binding.workflowId));
+      setMentionWorkflows(allWfs);
+    }
+  };
+
+  const handleSaveProjectSettings = async () => {
+    if (!clientRef.current || !activeProject) return;
+    setProjSettingsBusy(true);
+    try {
+      const updated = await clientRef.current.rpc<ProjectSummary>('workspace-node.updateProject', {
+        projectId: activeProject.id,
+        name: projEditName.trim() || activeProject.name,
+        repoUrl: projEditRepoUrl.trim() ? projEditRepoUrl.trim() : null,
+        defaultBranch: projEditBranch.trim() || 'main',
+        deploymentTarget: projEditDeployment,
+        defaultDriver: projEditDriver,
+      });
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setProjectSettingsOpen(false);
+      showToast(`已保存项目「${updated.name}」配置`);
+    } catch (err) {
+      showToast(`保存项目配置失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setProjSettingsBusy(false);
+    }
+  };
+
+  const handleConfirmArchiveProject = async () => {
+    if (!clientRef.current || !archiveProjectTarget) return;
+    setArchiveBusy(true);
+    try {
+      let archiveNote = '';
+      if (archiveCreateL5Snapshot) {
+        const res = await clientRef.current
+          .rpc<{ archivePagePath: string; snapshotId: string }>('knowledge-memory.wikiArchiveProject', {
+            projectId: archiveProjectTarget.id,
+            projectName: archiveProjectTarget.name,
+            ...(archiveSummaryNote.trim() ? { summaryNote: archiveSummaryNote.trim() } : {}),
+          })
+          .catch(() => null);
+        if (res) {
+          archiveNote = `（已沉淀 ${res.archivePagePath} · 快照 ${res.snapshotId.slice(-6)}）`;
+        }
+      }
+      await patchProjectOrg(
+        archiveProjectTarget.id,
+        { archivedAtMs: Date.now() },
+        `已归档项目「${archiveProjectTarget.name}」${archiveNote}`,
+      );
+      setArchiveProjectTarget(null);
+      setArchiveSummaryNote('');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
   const handleSendPrompt = async (opts: {
     prompt: string;
     harness: RuntimeKind;
@@ -1517,16 +1623,78 @@ export function App() {
   }) => {
     if (!clientRef.current || wsState !== 'connected') return;
 
-    // B2.6-C: Light @sop-slug trigger right inside the main chat composer (LoopForge parity)
-    const sopMatch = opts.prompt.trim().match(/^@([a-z0-9][a-z0-9-]{1,62})(?:\s+([\s\S]*))?$/);
-    if (sopMatch) {
-      const candidateSlug = sopMatch[1]!;
-      const requirementRest = (sopMatch[2] ?? '').trim();
-      const availWfs = await clientRef.current
-        .rpc<Array<{ id: string; slug: string; name: string }>>('workflow-orchestrator.listWorkflows', {
-          ...(activeProject?.id ? { projectId: activeProject.id, includeGlobal: true } : {}),
-        })
-        .catch(() => []);
+    let effectiveProject: ProjectSummary | undefined = activeProject ?? undefined;
+    let targetSessionId = activeSession?.id ?? '';
+
+    // B2.7-3: Dialog-first New Project — auto-register project, initialize 6-layer LLM Wiki & Project Control Session
+    if (newProjectDraftMode) {
+      try {
+        const cleanRoot = opts.workingDir?.trim() || '.';
+        const derivedName =
+          newProjectName.trim() ||
+          opts.prompt
+            .replace(/^@[a-z0-9-]+\s*/i, '')
+            .trim()
+            .slice(0, 24) ||
+          cleanRoot.split(/[\\/]/).filter(Boolean).pop() ||
+          '新项目';
+        const proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
+          name: derivedName,
+          sourceKind: 'local_dir',
+          rootPath: cleanRoot,
+          defaultDriver: opts.workspaceDriver ?? 'local_worktree',
+          preferredMode: 'workflow',
+          deploymentTarget: newProjectDeployment,
+        });
+        await clientRef.current
+          .rpc('knowledge-memory.wikiEnsureIndex', { projectId: proj.id, projectName: proj.name })
+          .catch(() => {});
+        const ctrl = await clientRef.current
+          .rpc<SessionSummary>('session-runtime.createSession', {
+            title: `${proj.name} · 项目主控`,
+            harness: opts.harness,
+            modelGroup: opts.modelGroup,
+            workingDir: proj.rootPath || '.',
+            permissionMode: opts.permissionMode,
+            projectId: proj.id,
+            sessionKind: 'project_control',
+          })
+          .catch(() => null);
+        setProjects((prev) => [proj, ...prev.filter((x) => x.id !== proj.id)]);
+        setActiveProjectId(proj.id);
+        setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
+        setNewProjectDraftMode(false);
+        setNewProjectName('');
+        effectiveProject = proj;
+        if (ctrl) {
+          setSessions((prev) => [ctrl, ...prev.filter((x) => x.id !== ctrl.id)]);
+          setActiveSessionId(ctrl.id);
+          targetSessionId = ctrl.id;
+          subscribeToSession(clientRef.current, ctrl.id);
+        }
+        showToast(
+          `已创建项目「${proj.name}」(${newProjectDeployment === 'cloud_ready' ? '远端就绪' : '本机'}) 并初始化 6 层 LLM Wiki`,
+        );
+      } catch (err) {
+        showToast(`创建项目失败：${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+
+    // B2.6-C / B2.7-3: Unified @mention trigger — @sop-slug starts bound/available SOP; @teammate-slug invokes teammate directly!
+    let effectivePrompt = opts.prompt;
+    const mentionMatch = opts.prompt.trim().match(/^@([a-z0-9][a-z0-9-]{1,62})(?:\s+([\s\S]*))?$/);
+    if (mentionMatch) {
+      const candidateSlug = mentionMatch[1]!;
+      const requirementRest = (mentionMatch[2] ?? '').trim();
+      const [availWfs, availTms] = await Promise.all([
+        clientRef.current
+          .rpc<Array<{ id: string; slug: string; name: string }>>('workflow-orchestrator.listWorkflows', {
+            ...(effectiveProject?.id ? { projectId: effectiveProject.id, includeGlobal: true } : {}),
+          })
+          .catch(() => []),
+        clientRef.current.rpc<TeammateRecord[]>('identity-team.listTeammates').catch(() => []),
+      ]);
       const matchedWf = availWfs.find((w) => w.slug === candidateSlug);
       if (matchedWf) {
         try {
@@ -1535,13 +1703,13 @@ export function App() {
             {
               slugOrId: matchedWf.slug,
               inputs: { requirement: requirementRest || matchedWf.name },
-              workingDir: opts.workingDir || activeProject?.rootPath || '.',
-              ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+              workingDir: opts.workingDir || effectiveProject?.rootPath || '.',
+              ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
               async: true,
             },
           );
           setWorkflowTargetRunId(started.run.id);
-          if (activeProject?.id) {
+          if (effectiveProject?.id) {
             // Stay right inside the Project Control Session so all node statuses are managed in one unified conversation!
             showToast(`已在项目主控启动 @${matchedWf.slug} (${started.run.id.slice(-8)})，节点状态实时汇总中`);
             setMainView('session');
@@ -1556,18 +1724,45 @@ export function App() {
           return;
         }
       }
+
+      const matchedTm = availTms.find((t) => t.slug === candidateSlug);
+      if (matchedTm) {
+        if (effectiveProject?.id) {
+          await clientRef.current
+            .rpc('identity-team.bindProjectTeammate', {
+              projectId: effectiveProject.id,
+              teammateSlugOrId: matchedTm.slug,
+            })
+            .catch(() => {});
+        }
+        const tmSes = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
+          title: `${effectiveProject ? `${effectiveProject.name} · ` : ''}@${matchedTm.displayName}`,
+          harness: matchedTm.defaultHarness,
+          modelGroup: matchedTm.modelPolicy.primaryRoute || opts.modelGroup,
+          workingDir: opts.workingDir || effectiveProject?.rootPath || '.',
+          permissionMode: matchedTm.permissionMode,
+          teammateSlug: matchedTm.slug,
+          ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
+        });
+        setSessions((prev) => [tmSes, ...prev.filter((x) => x.id !== tmSes.id)]);
+        setActiveSessionId(tmSes.id);
+        targetSessionId = tmSes.id;
+        subscribeToSession(clientRef.current, tmSes.id);
+        effectivePrompt = requirementRest || `请以「${matchedTm.displayName}」身份结合项目知识库分析当前需求并给出建议。`;
+        showToast(`已唤起伙伴 @${matchedTm.slug} (${matchedTm.displayName}) 接入分析`);
+      }
     }
 
-    let targetSessionId = activeSession?.id ?? '';
-    let effectiveDir = opts.workingDir || '.';
+    let effectiveDir = opts.workingDir || effectiveProject?.rootPath || '.';
     let createdWorktreeId: string | undefined;
     let sandboxContainerId: string | undefined;
     let sandboxAgentDir: string | undefined;
-    let effectiveDriver: WorkspaceDriverKind = opts.workspaceDriver ?? activeProject?.defaultDriver ?? 'local_worktree';
+    let effectiveDriver: WorkspaceDriverKind =
+      opts.workspaceDriver ?? effectiveProject?.defaultDriver ?? 'local_worktree';
 
     if (!targetSessionId) {
       const needsPrepare =
-        opts.useWorktree || effectiveDriver === 'docker_sandbox' || activeProject?.sourceKind === 'git_repo';
+        opts.useWorktree || effectiveDriver === 'docker_sandbox' || effectiveProject?.sourceKind === 'git_repo';
       if (needsPrepare) {
         const prepared = await clientRef.current.rpc<{
           workingDir: string;
@@ -1578,7 +1773,7 @@ export function App() {
           containerId?: string;
           containerAgentDir?: string;
         }>('workspace-node.prepareWorkspaceRun', {
-          ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+          ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
           workingDir: effectiveDir,
           driver: effectiveDriver,
           useWorktree: opts.useWorktree,
@@ -1596,14 +1791,14 @@ export function App() {
       }
 
       const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
-        title: opts.prompt.slice(0, 40),
+        title: effectivePrompt.slice(0, 40),
         harness: opts.harness,
         modelGroup: opts.modelGroup,
         ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
         workspaceDriver: effectiveDriver,
         ...(sandboxContainerId ? { sandboxContainerId } : {}),
         ...(sandboxAgentDir ? { sandboxAgentDir } : {}),
-        ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+        ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
         workingDir: effectiveDir,
         ...(createdWorktreeId ? { worktreeId: createdWorktreeId } : {}),
         permissionMode: opts.permissionMode,
@@ -1622,10 +1817,10 @@ export function App() {
       try {
         await startOrcaTeamForSession({
           leadSessionId: targetSessionId,
-          title: opts.prompt.slice(0, 40) || 'Orca 协同小队',
+          title: effectivePrompt.slice(0, 40) || 'Orca 协同小队',
           workingDir: effectiveDir,
-          ...(activeProject?.id ? { projectId: activeProject.id } : {}),
-          isGit: activeProject?.isGit ?? true,
+          ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
+          isGit: effectiveProject?.isGit ?? true,
           permissionMode: opts.permissionMode,
           modelGroup: opts.modelGroup,
           ...(chosenSavedId ? { savedTeamId: chosenSavedId } : {}),
@@ -1642,7 +1837,7 @@ export function App() {
     try {
       await clientRef.current.rpc('session-runtime.sendTurn', {
         sessionId: targetSessionId,
-        prompt: opts.prompt,
+        prompt: effectivePrompt,
         ...(opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
       });
       await refreshMetadata(clientRef.current);
@@ -2278,11 +2473,13 @@ export function App() {
               <button
                 type="button"
                 className="rk-sb-row-act-btn"
-                title="归档项目"
+                title="归档项目（支持自动沉淀 L5 归档快照）"
                 aria-label="归档项目"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void patchProjectOrg(p.id, { archivedAtMs: Date.now() }, `已归档项目「${p.name}」`);
+                  setArchiveProjectTarget(p);
+                  setArchiveSummaryNote('');
+                  setArchiveCreateL5Snapshot(true);
                 }}
               >
                 {archiveBoxSvg}
@@ -2749,8 +2946,15 @@ export function App() {
                   type="button"
                   className="rk-sb-sec-action"
                   onClick={() => {
-                    setWizardStep(1);
-                    setAddingProject(true);
+                    setNewProjectDraftMode(true);
+                    setNewProjectName('');
+                    setMainView('session');
+                    setActiveSessionId('');
+                    unsubRef.current?.();
+                    setEvents([]);
+                    setStreamingText('');
+                    setStreamingThinking('');
+                    setActiveTools([]);
                   }}
                 >
                   + 新建项目
@@ -3383,10 +3587,30 @@ export function App() {
               <button
                 type="button"
                 className="rk-btn-ghost-sm"
+                title="后期配置 GitLab 仓库、本机/云端多租户运行位置与独立 SOP 绑定"
+                onClick={() => void openProjectSettingsModal(activeProject)}
+              >
+                项目设置
+              </button>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
                 title="导出项目可移植包（含伙伴/流程/LLM Wiki/raw 清单），便于后期上云迁移"
                 onClick={() => void handleExportProjectBundle()}
               >
                 导出项目包
+              </button>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                title="完成并归档当前项目（自动生成 L5 结项归档总结与不可变快照）"
+                onClick={() => {
+                  setArchiveProjectTarget(activeProject);
+                  setArchiveSummaryNote('');
+                  setArchiveCreateL5Snapshot(true);
+                }}
+              >
+                归档
               </button>
             </div>
           </div>
@@ -3561,6 +3785,33 @@ export function App() {
                 driverCapabilities={driverCapabilities}
                 {...(activeProject?.name ? { activeProjectName: activeProject.name } : {})}
                 {...(topbarBranch ? { worktreeBranch: topbarBranch } : {})}
+                newProjectMode={newProjectDraftMode}
+                newProjectName={newProjectName}
+                onNewProjectNameChange={setNewProjectName}
+                newProjectDeployment={newProjectDeployment}
+                onNewProjectDeploymentChange={setNewProjectDeployment}
+                onCancelNewProjectMode={() => setNewProjectDraftMode(false)}
+                mentionWorkflows={mentionWorkflows.map((w) => ({
+                  id: w.id,
+                  slug: w.slug,
+                  name: w.name,
+                  ...(w.bindingKind ? { bindingKind: w.bindingKind } : {}),
+                }))}
+                mentionTeammates={mentionTeammates.map((t) => ({
+                  slug: t.slug,
+                  displayName: t.displayName,
+                  kind: t.kind,
+                  roleCategory: t.roleCategory,
+                }))}
+                mentionWikiPages={mentionWikiPages.map((p) => ({ path: p.path, title: p.title }))}
+                onReadWikiExcerpt={async (wikiPath) => {
+                  const pid = activeProject?.id ?? activeSession?.projectId;
+                  if (!clientRef.current || !pid) return null;
+                  const pg = await clientRef.current
+                    .rpc<WikiPageRecord>('knowledge-memory.wikiRead', { projectId: pid, path: wikiPath })
+                    .catch(() => null);
+                  return pg ? `# ${pg.title} (${pg.path}@v${pg.version})\n${pg.content}` : null;
+                }}
                 availableHarnesses={availableHarnesses}
                 modelGroups={routes.map((r) => r.group)}
                 modelCatalog={modelCatalog}
@@ -4026,6 +4277,65 @@ export function App() {
                   </div>
                 ))}
                 {inboxItems.length === 0 && <div className="rk-sb-empty-hint">当前无阻塞待办项。</div>}
+
+                <div className="rk-section-label">SOP 节点完成度与运行回执 ({recentWfRuns.length})</div>
+                {recentWfRuns.length === 0 ? (
+                  <div className="rk-sb-empty-hint">暂无 SOP 运行回执记录。</div>
+                ) : (
+                  recentWfRuns.slice(0, 10).map((r) => {
+                    const totalNodes = r.definitionSnapshot?.nodes?.length ?? 0;
+                    const statusLabel =
+                      r.status === 'succeeded'
+                        ? '已完成'
+                        : r.status === 'running' || r.status === 'queued'
+                          ? '执行中'
+                          : r.status === 'waiting_human'
+                            ? '待人工审批'
+                            : r.status === 'cancelled'
+                              ? '已取消'
+                              : '失败';
+                    return (
+                      <div key={`rec-${r.id}`} className="rk-flat-card" style={{ gap: 5 }}>
+                        <div className="rk-approval-head">
+                          <span className="font-mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                            @{r.workflowSlug}
+                          </span>
+                          <span
+                            className={
+                              r.status === 'succeeded'
+                                ? 'rk-pill-ok'
+                                : r.status === 'failed' || r.status === 'waiting_human' || r.status === 'running'
+                                  ? 'rk-pill-warn'
+                                  : 'rk-pill'
+                            }
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="font-mono tabular-nums" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                          {r.id.slice(-8)} · {totalNodes} 节点 · ${(r.spentMicros / 1_000_000).toFixed(4)}
+                          {r.pendingGateNodeId ? ` · 卡点 ${r.pendingGateNodeId}` : ''}
+                        </div>
+                        {r.error && (
+                          <div style={{ fontSize: 11.5, color: 'var(--status-danger)' }}>{r.error.slice(0, 120)}</div>
+                        )}
+                        <div className="rk-capsules">
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => {
+                              setWorkflowTargetRunId(r.id);
+                              setWorkflowWorkbenchTab('runs');
+                              setMainView('flows');
+                            }}
+                          >
+                            {r.status === 'waiting_human' ? '立即审批 ↗' : '查看节点详情 ↗'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
 
                 <div className="rk-section-label">不可变安全审计日志 ({auditLogs.length})</div>
                 {auditLogs.map((a) => (
@@ -5246,6 +5556,195 @@ export function App() {
                   onClick={() => void handleSaveSessionAsTeammate()}
                 >
                   {saveTmBusy ? '保存中…' : '保存为伙伴'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= LATE-BINDING PROJECT SETTINGS MODAL (B2.7-2) ================= */}
+      {projectSettingsOpen && activeProject && (
+        <div
+          className="rk-cmd-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !projSettingsBusy) setProjectSettingsOpen(false);
+          }}
+        >
+          <div className="rk-cmd-dialog" style={{ maxWidth: 560, padding: 18 }}>
+            <div className="rk-approval-head" style={{ marginBottom: 12 }}>
+              <strong style={{ fontSize: 15 }}>项目设置 · {activeProject.name}</strong>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => setProjectSettingsOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="rk-rp-stack" style={{ gap: 10 }}>
+              <label className="rk-wf-field-label">
+                <span>项目名称</span>
+                <input
+                  className="rk-field"
+                  value={projEditName}
+                  onChange={(e) => setProjEditName(e.target.value)}
+                />
+              </label>
+              <div className="rk-form-row" style={{ gap: 8 }}>
+                <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                  <span>运行形态（本机 ↔ 多租户云端）</span>
+                  <select
+                    className="rk-field"
+                    value={projEditDeployment}
+                    onChange={(e) => setProjEditDeployment(e.target.value as ProjectDeploymentTarget)}
+                  >
+                    <option value="local">本机 Solo 运行 (local)</option>
+                    <option value="cloud_ready">远端 / 云端多租户就绪 (cloud_ready)</option>
+                  </select>
+                </label>
+                <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                  <span>默认执行驱动</span>
+                  <select
+                    className="rk-field"
+                    value={projEditDriver}
+                    onChange={(e) => setProjEditDriver(e.target.value as WorkspaceDriverKind)}
+                  >
+                    <option value="local_worktree">本机 Worktree</option>
+                    <option value="docker_sandbox">Docker 容器沙箱</option>
+                    <option value="cloud_runner">云端执行池 (Stage D)</option>
+                    <option value="ssh">远端 SSH 节点 (Stage D)</option>
+                  </select>
+                </label>
+              </div>
+              <div className="rk-form-row" style={{ gap: 8 }}>
+                <label className="rk-wf-field-label" style={{ flex: 2 }}>
+                  <span>关联 GitLab / GitHub 仓库（支持后期随时补配）</span>
+                  <input
+                    className="rk-field font-mono"
+                    placeholder="https://gitlab.company.com/team/project.git"
+                    value={projEditRepoUrl}
+                    onChange={(e) => setProjEditRepoUrl(e.target.value)}
+                  />
+                </label>
+                <label className="rk-wf-field-label" style={{ flex: 1 }}>
+                  <span>默认分支</span>
+                  <input
+                    className="rk-field font-mono"
+                    value={projEditBranch}
+                    onChange={(e) => setProjEditBranch(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="rk-wf-field-label">
+                <span>关联绑定 SOP 流程（独立 wf_* ID 绑定，可复用多条）</span>
+                <div className="rk-chip-picker">
+                  {mentionWorkflows.length === 0 ? (
+                    <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>暂无可用 SOP 流程</span>
+                  ) : (
+                    mentionWorkflows.map((wf) => {
+                      const isOwned = wf.projectId === activeProject.id;
+                      const isBound = isOwned || projBoundWorkflowIds.includes(wf.id);
+                      return (
+                        <button
+                          key={wf.id}
+                          type="button"
+                          className={`rk-chip-toggle font-mono${isBound ? ' selected' : ''}`}
+                          disabled={isOwned || projSettingsBusy}
+                          title={isOwned ? '项目自有流程' : isBound ? '点击解绑' : '点击按独立 ID 绑定到本项目'}
+                          onClick={async () => {
+                            if (!clientRef.current) return;
+                            if (isBound) {
+                              await clientRef.current.rpc('workflow-orchestrator.unbindWorkflowFromProject', {
+                                projectId: activeProject.id,
+                                workflowIdOrSlug: wf.id,
+                              });
+                              setProjBoundWorkflowIds((prev) => prev.filter((id) => id !== wf.id));
+                            } else {
+                              await clientRef.current.rpc('workflow-orchestrator.bindWorkflowToProject', {
+                                projectId: activeProject.id,
+                                workflowIdOrSlug: wf.id,
+                              });
+                              setProjBoundWorkflowIds((prev) => [...prev, wf.id]);
+                            }
+                          }}
+                        >
+                          @{wf.slug} ({wf.id.slice(-6)})
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+              <div className="rk-approval-head" style={{ marginTop: 6 }}>
+                <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                  项目 ID：<code className="font-mono">{activeProject.id}</code>
+                </span>
+                <button
+                  type="button"
+                  className="rk-btn-solid"
+                  disabled={projSettingsBusy}
+                  onClick={() => void handleSaveProjectSettings()}
+                >
+                  {projSettingsBusy ? '保存中…' : '保存项目设置'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= PROJECT ARCHIVAL WITH L5 SNAPSHOT MODAL (B2.7-5) ================= */}
+      {archiveProjectTarget && (
+        <div
+          className="rk-cmd-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !archiveBusy) setArchiveProjectTarget(null);
+          }}
+        >
+          <div className="rk-cmd-dialog" style={{ maxWidth: 460, padding: 18 }}>
+            <div className="rk-approval-head" style={{ marginBottom: 10 }}>
+              <strong style={{ fontSize: 15 }}>归档项目 · {archiveProjectTarget.name}</strong>
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => setArchiveProjectTarget(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="rk-rp-stack" style={{ gap: 10 }}>
+              <label className="rk-capsules" style={{ fontSize: 12.5, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={archiveCreateL5Snapshot}
+                  onChange={(e) => setArchiveCreateL5Snapshot(e.target.checked)}
+                />
+                <span>自动生成 L5 结项总结（wiki/archive/）并固化不可变快照</span>
+              </label>
+              <textarea
+                className="rk-field"
+                rows={3}
+                placeholder="结项归档说明（可选，将写入 L5 归档总结页供其他项目跨库查阅）…"
+                value={archiveSummaryNote}
+                onChange={(e) => setArchiveSummaryNote(e.target.value)}
+              />
+              <div className="rk-approval-head">
+                <button
+                  type="button"
+                  className="rk-btn-outline"
+                  disabled={archiveBusy}
+                  onClick={() => setArchiveProjectTarget(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="rk-btn-solid"
+                  disabled={archiveBusy}
+                  onClick={() => void handleConfirmArchiveProject()}
+                >
+                  {archiveBusy ? '归档固化中…' : '确认归档'}
                 </button>
               </div>
             </div>

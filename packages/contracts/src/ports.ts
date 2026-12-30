@@ -98,6 +98,8 @@ export interface KnowledgeMemoryPort {
   wikiLint: PortMethod;
   wikiGetPromptIndex: PortMethod;
   wikiExportToDir: PortMethod;
+  wikiReadCrossProject: PortMethod;
+  wikiArchiveProject: PortMethod;
   wikiHistory: PortMethod;
   wikiReadVersion: PortMethod;
   wikiDiff: PortMethod;
@@ -253,6 +255,9 @@ export interface WorkflowOrchestratorPort {
   setDefaultVersion: PortMethod;
   listWorkflowVersions: PortMethod;
   rollbackWorkflowVersion: PortMethod;
+  bindWorkflowToProject: PortMethod;
+  unbindWorkflowFromProject: PortMethod;
+  listProjectWorkflowBindings: PortMethod;
   configureShadowRun: PortMethod;
   startRun: PortMethod;
   startTestRun: PortMethod;

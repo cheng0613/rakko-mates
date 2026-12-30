@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react';
 import {
   Background,
   Controls,
@@ -16,9 +16,11 @@ import {
 import {
   WorkflowDslV1Schema,
   microsToUsd,
+  type ExternalWikiRef,
   type HostedAppSummary,
   type HumanGateDecision,
   type McpToolRosterEntry,
+  type MissingTeammateDraft,
   type ProjectAssetRecord,
   type ProjectTeammateBinding,
   type ScheduleRecord,
@@ -54,6 +56,7 @@ import {
   yamlTextToDsl,
   type WorkflowCanvasNodeData,
 } from './graph-codec.js';
+import { CrossProjectWikiPicker } from './CrossProjectWikiPicker.js';
 import { GateEvidenceCard } from './GateEvidenceCard.js';
 import { LiveStepSessionTelemetry } from './ProjectSopControlCard.js';
 import { MatesView } from './MatesView.js';
@@ -390,6 +393,9 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   const [copilotSessionId, setCopilotSessionId] = useState<string>('');
   const [copilotMessages, setCopilotMessages] = useState<CopilotMessage[]>([]);
   const [copilotInput, setCopilotInput] = useState('');
+  const [copilotImages, setCopilotImages] = useState<
+    Array<{ name: string; mimeType: string; dataBase64: string; previewUrl: string }>
+  >([]);
   const [copilotStreaming, setCopilotStreaming] = useState('');
   const [copilotActiveTools, setCopilotActiveTools] = useState<string[]>([]);
   const [copilotSending, setCopilotSending] = useState(false);
@@ -981,8 +987,10 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     const curNode = dslRef.current.nodes.find((n) => n.id === selectedNodeId);
     if (!curNode) return;
     const cur = (curNode.config.contextConfig as Partial<WorkflowNodeContextConfig> | undefined) ?? {};
+    const nextExternalRefs = patch.externalWikiRefs ?? cur.externalWikiRefs;
     const merged: WorkflowNodeContextConfig = {
       readWikiPaths: patch.readWikiPaths ?? cur.readWikiPaths ?? [],
+      ...(nextExternalRefs && nextExternalRefs.length > 0 ? { externalWikiRefs: nextExternalRefs } : {}),
       upstreamMode: patch.upstreamMode ?? cur.upstreamMode ?? 'full',
       upstreamNodeIds: patch.upstreamNodeIds ?? cur.upstreamNodeIds ?? [],
       injectReworkLessons: patch.injectReworkLessons ?? cur.injectReworkLessons ?? true,
@@ -1372,11 +1380,100 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     }
   };
 
-  /** Send a natural-language instruction to the right-side Flow Copilot Pi session. */
+  const appendCopilotImageFile = useCallback(async (file: File) => {
+    if (!file.type.startsWith('image/')) return;
+    if (file.size > 8 * 1024 * 1024) {
+      setNotice(`图片 ${file.name} 超过 8MB 限制`);
+      return;
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+    const base64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl;
+    setCopilotImages((prev) => [
+      ...prev.slice(0, 3),
+      { name: file.name || `diagram-${Date.now()}.png`, mimeType: file.type, dataBase64: base64, previewUrl: dataUrl },
+    ]);
+  }, []);
+
+  const handleCopilotImageInput = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    for (const f of files) void appendCopilotImageFile(f);
+  };
+
+  const handleCopilotPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) {
+          e.preventDefault();
+          void appendCopilotImageFile(f);
+        }
+      }
+    }
+  };
+
+  const handleCreateMissingTeammate = async (draft: MissingTeammateDraft) => {
+    setBusy(true);
+    try {
+      await invokeRpc<TeammateRecord>('identity-team.upsertTeammate', {
+        slug: draft.slug,
+        displayName: draft.displayName,
+        kind: draft.kind,
+        roleCategory: draft.roleCategory,
+        personaPrompt: draft.personaPrompt || `负责 ${draft.displayName} 相关任务`,
+        permissionMode: draft.permissionMode,
+        boundSkills: draft.boundSkills,
+        ...(projectId ? { bindProjectId: projectId } : {}),
+      });
+      await refreshAll();
+      setNotice(`已新建并绑定伙伴 @${draft.slug} (${draft.displayName})`);
+    } catch (err) {
+      setNotice(`创建伙伴 @${draft.slug} 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReassignMissingTeammate = (oldSlug: string, newSlug: string) => {
+    if (!newSlug || oldSlug === newSlug) return;
+    const nextDsl: WorkflowDslV1 = {
+      ...dslRef.current,
+      nodes: dslRef.current.nodes.map((n) => {
+        const cfg = { ...n.config };
+        let changed = false;
+        if (cfg.teammateSlug === oldSlug) {
+          cfg.teammateSlug = newSlug;
+          changed = true;
+        }
+        if (cfg.approverTeammateSlug === oldSlug) {
+          cfg.approverTeammateSlug = newSlug;
+          changed = true;
+        }
+        if (Array.isArray(cfg.approverTeammateSlugs) && cfg.approverTeammateSlugs.includes(oldSlug)) {
+          cfg.approverTeammateSlugs = cfg.approverTeammateSlugs.map((s) => (s === oldSlug ? newSlug : s));
+          changed = true;
+        }
+        return changed ? { ...n, config: cfg } : n;
+      }),
+    };
+    setDsl(nextDsl);
+    syncCanvasFromDsl(nextDsl, activeRunDetail?.steps);
+    setNotice(`已将节点引用 @${oldSlug} 替换为已有伙伴 @${newSlug}`);
+  };
+
+  /** Send a natural-language (and optional multimodal image) instruction to the right-side Flow Copilot Pi session. */
   const handleSendCopilot = async (overrideText?: string) => {
     const prompt = (overrideText ?? copilotInput).trim();
-    if (!prompt || !connected || copilotSending) return;
+    const attachedImgs = overrideText ? [] : copilotImages;
+    if ((!prompt && attachedImgs.length === 0) || !connected || copilotSending) return;
     setCopilotInput('');
+    if (!overrideText) setCopilotImages([]);
     setCopilotSending(true);
     setCopilotStreaming('');
     setRightPane('copilot');
@@ -1395,6 +1492,21 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         sid = created.id;
         setCopilotSessionId(sid);
       }
+      // Archive uploaded prototype/diagram images into Project L1 raw/ assets automatically
+      const archivedAssetUris: string[] = [];
+      if (projectId && attachedImgs.length > 0) {
+        for (const img of attachedImgs) {
+          const put = await invokeRpc<{ asset?: { uri?: string } }>('knowledge-memory.assetPut', {
+            projectId,
+            name: img.name,
+            kind: 'image',
+            mimeType: img.mimeType,
+            dataBase64: img.dataBase64,
+            tags: ['copilot', 'diagram'],
+          }).catch(() => null);
+          if (put?.asset?.uri) archivedAssetUris.push(put.asset.uri);
+        }
+      }
       const currentDslSummary = JSON.stringify({
         slug: dsl.metadata.slug,
         name: dsl.metadata.name,
@@ -1406,18 +1518,27 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         copilotFocusSelected && selectedNode
           ? `[定向修改焦点节点: ${selectedNode.id} (${selectedNode.label ?? selectedNode.id}) — 尽量保持其他节点不变]\n`
           : '';
-      const wrappedPrompt = `[当前画布 DSL 快照]\n${currentDslSummary}\n${focusLine}\n[用户指令]\n${prompt}`;
+      const assetLine =
+        archivedAssetUris.length > 0
+          ? `[已同步归档至项目 L1 raw/ 资产：${archivedAssetUris.join(', ')}]\n`
+          : '';
+      const effectivePrompt = prompt || '请结合上传的原型/流程图设计对应的可执行 SOP 工作流 DAG。';
+      const wrappedPrompt = `[当前画布 DSL 快照]\n${currentDslSummary}\n${focusLine}${assetLine}\n[用户指令]\n${effectivePrompt}`;
+      const imgSummary = attachedImgs.length > 0 ? ` [附图 ${attachedImgs.map((i) => i.name).join(', ')}]` : '';
       setCopilotMessages((prev) => [
         ...prev,
         {
           id: `local_u_${Date.now()}`,
           role: 'user',
-          text: copilotFocusSelected && selectedNode ? `[节点 ${selectedNode.id}] ${prompt}` : prompt,
+          text: `${copilotFocusSelected && selectedNode ? `[节点 ${selectedNode.id}] ` : ''}${effectivePrompt}${imgSummary}`,
         },
       ]);
       const turn = await invokeRpc<{ text?: string }>('session-runtime.sendTurn', {
         sessionId: sid,
         prompt: wrappedPrompt,
+        ...(attachedImgs.length > 0
+          ? { images: attachedImgs.map((i) => ({ type: 'image' as const, data: i.dataBase64, mimeType: i.mimeType })) }
+          : {}),
       });
       if (turn?.text && !subscribeSession) {
         setCopilotMessages((prev) => [...prev, { id: `local_a_${Date.now()}`, role: 'assistant', text: turn.text! }]);
@@ -1828,9 +1949,12 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                               <div className="rk-flow-row-name">
                                 <span className="rk-flow-row-name-text rk-truncate">{wf.name}</span>
                                 {wf.lastVerifiedRunId && <span className="rk-pill-ok">已验真</span>}
+                                {projectId && wf.bindingKind === 'owned' && <span className="rk-pill">项目专属</span>}
+                                {projectId && wf.bindingKind === 'bound' && <span className="rk-pill-ok">已绑定项目</span>}
                               </div>
                               <div className="rk-flow-row-meta font-mono tabular-nums">
                                 <span className="rk-truncate">{wf.slug}</span>
+                                <span>{wf.id.slice(-8)}</span>
                                 <span>v{wf.version}</span>
                               </div>
                             </button>
@@ -1886,6 +2010,37 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                               >
                                 运行
                               </button>
+                              {projectId && wf.bindingKind !== 'owned' && (
+                                <button
+                                  type="button"
+                                  className="rk-flow-act-btn"
+                                  disabled={busy}
+                                  title={wf.bindingKind === 'bound' ? '解绑此流程与当前项目' : '按独立 ID 关联绑定到当前项目'}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      if (wf.bindingKind === 'bound') {
+                                        await invokeRpc('workflow-orchestrator.unbindWorkflowFromProject', {
+                                          projectId,
+                                          workflowIdOrSlug: wf.id,
+                                        });
+                                        setNotice(`已解绑流程 @${wf.slug}`);
+                                      } else {
+                                        await invokeRpc('workflow-orchestrator.bindWorkflowToProject', {
+                                          projectId,
+                                          workflowIdOrSlug: wf.id,
+                                        });
+                                        setNotice(`已按独立 ID (${wf.id.slice(-8)}) 绑定流程 @${wf.slug} 至当前项目`);
+                                      }
+                                      await refreshAll();
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                >
+                                  {wf.bindingKind === 'bound' ? '解绑' : '绑定'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="rk-flow-act-btn rk-flow-act-icon"
@@ -2759,6 +2914,61 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                                   <span className="rk-pill-warn">新建: {m.proposal.createdTeammateSlugs.join(', ')}</span>
                                 )}
                               </div>
+                              {m.proposal.missingTeammates && m.proposal.missingTeammates.length > 0 && (
+                                <div className="rk-rp-stack" style={{ marginTop: 8, gap: 6 }}>
+                                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--status-warning)' }}>
+                                    检测到 {m.proposal.missingTeammates.length} 个缺失伙伴（外部伙伴库尚未存在）：
+                                  </div>
+                                  {m.proposal.missingTeammates.map((mt) => {
+                                    const nowExists = teammates.some((t) => t.slug === mt.slug);
+                                    return (
+                                      <div key={mt.slug} className="rk-flat-card" style={{ padding: '6px 8px', gap: 5 }}>
+                                        <div className="rk-approval-head">
+                                          <span style={{ fontSize: 11.5, fontWeight: 500 }}>
+                                            @{mt.slug} · {mt.displayName} ({mt.kind === 'human' ? '真人' : 'AI'})
+                                          </span>
+                                          {nowExists ? (
+                                            <span className="rk-pill-ok">已创建</span>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              className="rk-btn-solid"
+                                              style={{ padding: '2px 8px', fontSize: 11 }}
+                                              disabled={busy}
+                                              onClick={() => void handleCreateMissingTeammate(mt)}
+                                            >
+                                              一键创建并绑定
+                                            </button>
+                                          )}
+                                        </div>
+                                        {mt.reason && (
+                                          <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{mt.reason}</div>
+                                        )}
+                                        {!nowExists && teammates.length > 0 && (
+                                          <div className="rk-capsules">
+                                            <span style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>或改用已有：</span>
+                                            <select
+                                              className="rk-field"
+                                              style={{ fontSize: 11, padding: '2px 6px', height: 'auto' }}
+                                              defaultValue=""
+                                              onChange={(e) => {
+                                                if (e.target.value) handleReassignMissingTeammate(mt.slug, e.target.value);
+                                              }}
+                                            >
+                                              <option value="">选择已有伙伴替换…</option>
+                                              {teammates.map((ex) => (
+                                                <option key={ex.id} value={ex.slug}>
+                                                  @{ex.slug} ({ex.displayName})
+                                                </option>
+                                              ))}
+                                            </select>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                               <div className="rk-capsules" style={{ marginTop: 6 }}>
                                 <button
                                   type="button"
@@ -2805,12 +3015,36 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                         <span>仅针对选中节点「{selectedNode.label ?? selectedNode.id}」定向修改</span>
                       </label>
                     )}
+                    {copilotImages.length > 0 && (
+                      <div className="rk-capsules" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        {copilotImages.map((img, idx) => (
+                          <div key={`${img.name}-${idx}`} className="rk-ctx-chip" style={{ gap: 5, padding: '2px 6px' }}>
+                            <img
+                              src={img.previewUrl}
+                              alt={img.name}
+                              style={{ width: 22, height: 22, objectFit: 'cover', borderRadius: 4 }}
+                            />
+                            <span className="font-mono rk-truncate" style={{ maxWidth: 110, fontSize: 11 }}>
+                              {img.name}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`移除附图 ${img.name}`}
+                              onClick={() => setCopilotImages((prev) => prev.filter((_, j) => j !== idx))}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     <textarea
                       className="rk-field"
                       rows={3}
-                      placeholder="描述你要的节点、子流程复用、能力叠加或审批流（Ctrl+Enter 发送）…"
+                      placeholder="描述需求、直接粘贴原型/流程图截图，或要求复用伙伴与子流程（Ctrl+Enter 发送）…"
                       value={copilotInput}
                       onChange={(e) => setCopilotInput(e.target.value)}
+                      onPaste={handleCopilotPaste}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                           e.preventDefault();
@@ -2819,13 +3053,25 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                       }}
                     />
                     <div className="rk-approval-head">
-                      <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                        优先复用伙伴与子流程 · 变更高亮
-                      </span>
+                      <div className="rk-capsules">
+                        <label className="rk-btn-ghost-sm" style={{ cursor: 'pointer' }} title="上传原型图、架构图或流程图截图（同步归档 L1 raw/）">
+                          + 附图
+                          <input
+                            type="file"
+                            accept="image/*"
+                            multiple
+                            style={{ display: 'none' }}
+                            onChange={handleCopilotImageInput}
+                          />
+                        </label>
+                        <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                          支持贴图 · 复用伙伴优先
+                        </span>
+                      </div>
                       <button
                         type="button"
                         className="rk-btn-solid"
-                        disabled={copilotSending || !copilotInput.trim()}
+                        disabled={copilotSending || (!copilotInput.trim() && copilotImages.length === 0)}
                         onClick={() => void handleSendCopilot()}
                       >
                         {copilotSending ? '编排中…' : '发送'}
@@ -3487,6 +3733,14 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                                 placeholder="产出自动写回 Wiki 路径（如 wiki/specs/feature.md）"
                                 value={cc.writeWikiPath ?? ''}
                                 onChange={(e) => updateSelectedNodeContextConfig({ writeWikiPath: e.target.value })}
+                              />
+                              <CrossProjectWikiPicker
+                                currentProjectId={projectId}
+                                value={cc.externalWikiRefs ?? []}
+                                onChange={(refs: ExternalWikiRef[]) =>
+                                  updateSelectedNodeContextConfig({ externalWikiRefs: refs })
+                                }
+                                invokeRpc={invokeRpc}
                               />
                             </>
                           );

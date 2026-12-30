@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ExternalWikiRefSchema } from './knowledge-memory.js';
 
 export const WorkflowVisibilitySchema = z.enum(['personal', 'workspace', 'org']);
 export type WorkflowVisibility = z.infer<typeof WorkflowVisibilitySchema>;
@@ -68,9 +69,10 @@ export const WorkflowContextPolicySchema = z.object({
 });
 export type WorkflowContextPolicy = z.infer<typeof WorkflowContextPolicySchema>;
 
-/** B2.6-C: Node-level Context Engineering policy (Select / Isolate / Write / Compress). */
+/** B2.6-C / B2.7-1: Node-level Context Engineering policy (Select / Isolate / Write / Compress + Cross-Project Mount). */
 export const WorkflowNodeContextConfigSchema = z.object({
   readWikiPaths: z.array(z.string().min(1)).default([]),
+  externalWikiRefs: z.array(ExternalWikiRefSchema).optional(),
   upstreamMode: z.enum(['full', 'summary_and_assets', 'selected_nodes']).default('full'),
   upstreamNodeIds: z.array(z.string().min(1)).default([]),
   injectReworkLessons: z.boolean().default(true),
@@ -137,6 +139,8 @@ export const WorkflowRecordSchema = z.object({
   definition: WorkflowDslV1Schema,
   lastVerifiedRunId: z.string().min(1).optional(),
   lastVerifiedAtMs: z.number().int().optional(),
+  /** B2.7-2: Relation to queried projectId when listed in project scope */
+  bindingKind: z.enum(['owned', 'bound', 'global']).optional(),
   createdBy: z.string().min(1),
   createdAtMs: z.number().int(),
   updatedAtMs: z.number().int(),
@@ -146,6 +150,18 @@ export type WorkflowRecord = z.infer<typeof WorkflowRecordSchema>;
 export const WorkflowNodeContextModeSchema = z.enum(['fresh', 'resume_on_rework', 'share_run_session']);
 export type WorkflowNodeContextMode = z.infer<typeof WorkflowNodeContextModeSchema>;
 
+export const MissingTeammateDraftSchema = z.object({
+  slug: z.string().min(1),
+  displayName: z.string().min(1),
+  kind: z.enum(['ai', 'human']).default('ai'),
+  roleCategory: z.enum(['lead', 'developer', 'reviewer', 'tester', 'cua', 'analyst', 'custom']).default('developer'),
+  personaPrompt: z.string().default(''),
+  permissionMode: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
+  boundSkills: z.array(z.string()).default([]),
+  reason: z.string().optional(),
+});
+export type MissingTeammateDraft = z.infer<typeof MissingTeammateDraftSchema>;
+
 export const WorkflowDraftProposalSchema = z.object({
   proposalId: z.string().min(1),
   projectId: z.string().optional(),
@@ -154,8 +170,24 @@ export const WorkflowDraftProposalSchema = z.object({
   dsl: WorkflowDslV1Schema,
   createdTeammateSlugs: z.array(z.string()).default([]),
   reusedTeammateSlugs: z.array(z.string()).default([]),
+  missingTeammates: z.array(MissingTeammateDraftSchema).default([]),
 });
 export type WorkflowDraftProposal = z.infer<typeof WorkflowDraftProposalSchema>;
+
+/** B2.7-2: Independent project <-> workflow binding preserving each workflow's own wf_* ID. */
+export const ProjectWorkflowBindingSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  workflowId: z.string().min(1),
+  workflowSlug: z.string().min(1),
+  pinnedVersion: z.number().int().positive().optional(),
+  isDefault: z.boolean().default(false),
+  createdBy: z.string().min(1),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type ProjectWorkflowBinding = z.infer<typeof ProjectWorkflowBindingSchema>;
 
 export const WorkflowRunStatusSchema = z.enum([
   'queued',

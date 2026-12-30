@@ -833,9 +833,9 @@ process.stdin.on('data', (chunk) => {
       expect(promptBlock.promptBlock).toContain('wiki/index.md');
       expect(promptBlock.promptBlock).toContain('wiki/api/orders.md');
 
-      // 6. Export mirror to .rakko/wiki writes markdown pages, log.md, and raw/manifest.json
+      // 6. Export mirror to .rakko/wiki writes 6-layer starter pages + api page, log.md, and raw/manifest.json
       const exp = await svc.wikiExportToDir(ctx, { projectId, targetDir: tmpDir });
-      expect(exp.pagesWritten).toBe(2);
+      expect(exp.pagesWritten).toBe(6);
       expect(exp.assetsManifestCount).toBe(1);
       expect(fs.existsSync(path.join(tmpDir, '.rakko', 'wiki', 'index.md'))).toBe(true);
       expect(fs.existsSync(path.join(tmpDir, '.rakko', 'wiki', 'api', 'orders.md'))).toBe(true);
@@ -1006,6 +1006,83 @@ process.stdin.on('data', (chunk) => {
         includeHistory: true,
       });
       expect(escapedSearch.hits).toHaveLength(0);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('B2.7-1: initializes 6-layer Project LLM Wiki skeleton, supports readonly cross-project mount with tenant guard, and archives with L5 snapshot', async () => {
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const svc = createKnowledgeMemoryService({ repository: repo });
+    const ctx = makeCtx({ workspaceId: 'ws_b27' });
+    const otherTenantCtx = makeCtx({ workspaceId: 'ws_other_tenant' });
+
+    try {
+      // 1. Initialize 6-layer skeleton in Project A
+      const idxA = await svc.wikiEnsureIndex(ctx, { projectId: 'prj_a', projectName: 'Alpha 底座' });
+      expect(idxA.path).toBe('wiki/index.md');
+      const pagesA = await svc.wikiList(ctx, { projectId: 'prj_a' });
+      const pathsA = pagesA.map((p) => p.path);
+      expect(pathsA).toEqual(
+        expect.arrayContaining([
+          'wiki/index.md',
+          'wiki/overview.md',
+          'wiki/specs/requirements.md',
+          'wiki/workflows/bindings.md',
+          'wiki/lessons/rework-log.md',
+        ]),
+      );
+
+      await svc.wikiWrite(ctx, {
+        projectId: 'prj_a',
+        path: 'wiki/specs/auth-contract.md',
+        title: '鉴权契约 v1',
+        content: 'JWT expires in 900s; refresh via /oauth/token.',
+      });
+      const snapA = await svc.contextSnapshotCreate(ctx, { projectId: 'prj_a', label: 'v1-freeze' });
+      await svc.wikiWrite(ctx, {
+        projectId: 'prj_a',
+        path: 'wiki/specs/auth-contract.md',
+        title: '鉴权契约 v2',
+        content: 'Switched to mTLS certificates.',
+      });
+
+      // 2. Project B mounts Project A pinned v1 snapshot readonly + SEC-08 tags
+      await svc.wikiEnsureIndex(ctx, { projectId: 'prj_b', projectName: 'Beta 应用' });
+      const block = await svc.resolveNodeContextBlock(ctx, {
+        projectId: 'prj_b',
+        readWikiPaths: [],
+        pinnedWikiPaths: [],
+        externalWikiRefs: [
+          {
+            projectId: 'prj_a',
+            projectName: 'Alpha 底座',
+            paths: ['wiki/specs/auth-contract.md'],
+            snapshotId: snapA.id,
+          },
+        ],
+      });
+      expect(block).toContain('readonly="true"');
+      expect(block).toContain('JWT expires in 900s');
+      expect(block).not.toContain('mTLS');
+
+      // Other workspace/tenant CANNOT read prj_a via cross-project mount
+      const leaked = await svc.wikiReadCrossProject(otherTenantCtx, {
+        refs: [{ projectId: 'prj_a', paths: ['wiki/specs/auth-contract.md'] }],
+      });
+      expect(leaked.pagesLoaded).toBe(0);
+      expect(leaked.promptBlock).toBe('');
+
+      // 3. Archive Project A -> creates L5 archive summary page + immutable snapshot
+      const archived = await svc.wikiArchiveProject(ctx, {
+        projectId: 'prj_a',
+        projectName: 'Alpha 底座',
+        summaryNote: '阶段全部交付完成，封版归档',
+      });
+      expect(archived.archivePagePath).toMatch(/^wiki\/archive\/archive-\d{4}-\d{2}-\d{2}\.md$/);
+      expect(archived.snapshotId).toBeTruthy();
+      const archivePage = await svc.wikiRead(ctx, { projectId: 'prj_a', path: archived.archivePagePath });
+      expect(archivePage.content).toContain('阶段全部交付完成，封版归档');
     } finally {
       repo.close();
     }
