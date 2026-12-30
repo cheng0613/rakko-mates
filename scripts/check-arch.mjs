@@ -8,7 +8,7 @@ import path from 'node:path';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.css']);
-const IGNORE_DIRS = new Set(['node_modules', 'dist', 'build', '.runtime-cache', '.rakko-data', '.git', 'opendesign-projects']);
+const IGNORE_DIRS = new Set(['node_modules', 'dist', 'build', 'stage', 'release', '.runtime-cache', '.rakko-data', '.git', 'opendesign-projects']);
 
 const violations = [];
 

@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.5` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
-> **v2.5 修订说明**：增设 **B2.8（对齐主流 3 层 LLM Wiki 规范 `SCHEMA.md + raw/ + wiki/`、落地标准 `Ingest / Query / Lint` 闭环、自动留存原始上下文并独立「知识库」一级菜单）**。
+> **文档版本**：`v2.6` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
+> **v2.6 修订说明**：完成 **Stage C（`apps/desktop` Electron 薄壳 + DPAPI/Keychain 加密凭据库 + 受管 Node 24/Pi 运行槽 + Local Solo ↔ Cloud Team 双模切换器，`C1-01 ~ C1-03`）**。
 
 ---
 
@@ -119,13 +119,13 @@
 
 ---
 
-## Stage C · 正式原生桌面客户端（`apps/desktop`）
+## Stage C · 正式原生桌面客户端（`apps/desktop`） *(已完成)*
 
-> 目标：将 `solo-daemon + apps/web` 封装为对标 Cindy / Cursor 的原生 Desktop App，同时原生支持切换或并连企业云端控制面。
+> 目标：将 `solo-daemon + apps/web` 封装为对标 Cindy / Cursor 的原生 Desktop App，同时原生支持切换或并连企业云端控制面。详见 [docs/plans/stage-c-desktop-client.md](./plans/stage-c-desktop-client.md) 与 [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md)。
 
-- [ ] **C1-01 · `apps/desktop` 薄桌面壳（Tauri / Electron）**：内置受管 Node + Pi 运行时隔离槽、单实例守护、系统托盘与开机自启、原生系统目录/文件选择器
-- [ ] **C1-02 · 原生系统集成与安全体验**：OS 原生通知（高危权限审批、Human Gate、任务完成点击直达）、DPAPI/Keychain 托管本机凭据（彻底告别浏览器 `?token=`）、全局快捷键（`Cmd/Ctrl+K` / 呼出主窗）、Windows/macOS 签名安装包与自动更新
-- [ ] **C1-03 · Local Solo ↔ Cloud Team 双模切换器**：支持在桌面客户端内无缝切换「本机单机工作区」与「公司云端团队工作区」，并在连入云端时一键将本机注册为 `personal` / `member_shared` 执行节点
+- [x] **C1-01 · `apps/desktop` 薄桌面壳（Electron + 类型化 `DesktopBridge`）**：内置受管 Node 24（`ELECTRON_RUN_AS_NODE` / 独立槽）+ Pi 运行时隔离槽、单实例守护、系统托盘与开机自启、原生系统目录/文件选择器
+- [x] **C1-02 · 原生系统集成与安全体验**：OS 原生通知（高危权限审批、Human Gate 点击直达）、Windows DPAPI / macOS Keychain（`safeStorage`）托管本机与云端凭据（零 `?token=` 与零明文落盘）、全局快捷键（默认 `Alt+Shift+R`）、Windows/macOS 打包配置（`electron-builder.yml` + `stage-bundle.mjs`）与 HTTPS SemVer 更新检查器
+- [x] **C1-03 · Local Solo ↔ Cloud Team 双模切换器**：支持在桌面客户端内无缝切换「本机单机工作区」与「公司云端团队工作区」，并在连入云端时一键配置将本机注册为 `personal` / `member_shared`（强锁访客沙箱隔离）执行节点
 
 ---
 
@@ -149,6 +149,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.6` | `2026-12-30` | 完成 **Stage C（`apps/desktop` Electron 薄桌面壳、`C1-01 ~ C1-03`、DPAPI/Keychain 托管、双模切换器与 ADR-0004）** |
 | `v2.5` | `2026-12-30` | 增设 **B2.8（对齐主流 3 层 LLM Wiki `SCHEMA.md + raw/ + wiki/`、标准 `Ingest/Query/Lint` 闭环与独立「知识库」一级菜单）** |
 | `v2.4` | `2026-12-30` | 增设 **B2.7（项目全链路闭环、6 层 Project LLM Wiki、跨项目只读上下文挂载、一级菜单拆分、多模态编排助手与信息台/归档闭环）** |
 | `v2.3` | `2026-12-29` | 增设 **B2.6（`sub_workflow` 子流程、节点能力叠加、画布内联追踪与审批证据、版本化上下文工程 L0/L1/L2）** |

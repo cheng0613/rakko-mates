@@ -80,6 +80,10 @@ if (subcmd === 'doctor') {
 }
 
 const port = Number(process.env.RAKKO_PORT ?? 3741);
+const sandboxPort = optionalIntEnv('RAKKO_SANDBOX_PORT');
+const envAccessToken = process.env.RAKKO_LOCAL_ACCESS_TOKEN?.trim() || undefined;
+const webDistDir = process.env.RAKKO_WEB_DIST_DIR?.trim() || undefined;
+const silentTokenLog = process.env.RAKKO_SILENT_TOKEN_LOG === '1';
 
 let modelRoutes: Record<SemanticModelGroup, ProviderRouteSpec[]> | undefined;
 if (process.env.RAKKO_LLM_BASE_URL && process.env.RAKKO_LLM_MODEL) {
@@ -113,16 +117,34 @@ if (process.env.RAKKO_LLM_BASE_URL && process.env.RAKKO_LLM_MODEL) {
 const daemon = await createSoloDaemon({
   port,
   dataDir,
+  ...(sandboxPort !== undefined ? { sandboxPort } : {}),
+  ...(envAccessToken ? { localAccessToken: envAccessToken } : {}),
+  ...(webDistDir ? { webDistDir } : {}),
   ...(modelRoutes ? { modelRoutes } : {}),
 });
 
+console.log(
+  `[rakko:solo-daemon:ready] ${JSON.stringify({
+    port: daemon.port,
+    sandboxPort: daemon.sandboxPort,
+    baseUrl: daemon.baseUrl,
+    wsUrl: daemon.wsUrl,
+    sandboxOrigin: daemon.sandboxOrigin,
+  })}`,
+);
 console.log(`[rakko:solo-daemon] Listening on ${daemon.baseUrl}`);
-console.log(`[rakko:solo-daemon] Web App:   ${daemon.baseUrl}/?token=${daemon.localAccessToken}`);
+if (!silentTokenLog) {
+  console.log(`[rakko:solo-daemon] Web App:   ${daemon.baseUrl}/?token=${daemon.localAccessToken}`);
+} else {
+  console.log(`[rakko:solo-daemon] Web App:   ${daemon.baseUrl}/ (token managed by OS vault)`);
+}
 console.log(`[rakko:solo-daemon] AppSandbox:${daemon.sandboxOrigin}`);
 console.log(`[rakko:solo-daemon] Healthz:   ${daemon.baseUrl}/healthz`);
 console.log(`[rakko:solo-daemon] WebSocket: ${daemon.wsUrl}`);
-console.log(`[rakko:solo-daemon] TokenFile: ${path.join(dataDir, 'local_access_token')}`);
-console.log(`[rakko:solo-daemon] Token:     ${daemon.localAccessToken}`);
+if (!silentTokenLog) {
+  console.log(`[rakko:solo-daemon] TokenFile: ${path.join(dataDir, 'local_access_token')}`);
+  console.log(`[rakko:solo-daemon] Token:     ${daemon.localAccessToken}`);
+}
 console.log(
   `[rakko:solo-daemon] LLM Route: ${modelRoutes ? `${process.env.RAKKO_LLM_MODEL} @ ${process.env.RAKKO_LLM_BASE_URL}` : 'not configured (.env.local)'}`,
 );

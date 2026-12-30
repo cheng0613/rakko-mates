@@ -1,6 +1,6 @@
-# `rakko-mates` 架构设计方案（RFC v4.1）
+# `rakko-mates` 架构设计方案（RFC v4.2）
 
-> **文档版本**：`v4.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **最新决策**：[ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)  
+> **文档版本**：`v4.2` · **更新日期**：`2026-12-30` · **状态**：`Active` · **最新决策**：[ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md)  
 > **定位**：开源、**本地 Agent Desktop 与云端团队双模共存**的企业级多 Agent 编排与应用托管平台。以「**Pi 主内核基座 + 本地 Worktree / 云端容器沙箱双模工作区 + LoopForge 风格确定性 SOP 编排 + Orca 动态并行协同 + 应用插件托管市场 + 统一 CUA 能力**」构成「研发 → 打包版本化 → 托管上架 → 分享复用」的完整闭环，吸收 [makecindy/cindy](https://github.com/makecindy/cindy) 与 [Tencent/LoopForge](https://github.com/Tencent/LoopForge) 的生产级工程经验，从零构建零历史包袱、强契约、可验证的纯净架构。
 
 ---
@@ -430,8 +430,8 @@ erDiagram
 全套架构已拆解为 **12 份 L2 技术方案 + 2 份 ADR + 1 份源码级依赖核实报告**，统一实行 **SemVer 文档版本号治理（`vMajor.Minor`）**，共沉淀 **90+ 项自动化契约、安全、UX 与架构守卫验收标准**：
 
 - **工程协作宪法**：[AGENTS.md](../AGENTS.md)（`v1.2`）
-- **工程执行主待办清单**：[TODO.md](./TODO.md)（`v2.1` · Stage A–D 可勾选任务表）
-- **架构决策记录（ADR）**：[ADR-0001 受管 Pi 运行时](./adr/0001-managed-pi-runtime-versioning.md)（`v1.0`）· [ADR-0002 双模工作区、桌面壳与 LoopForge 路线重排](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)（`v1.0`）· [ADR-0003 Stage B 项目资产中枢、Pi Orca 与 LoopForge 重排](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)（`v1.0`）
+- **工程执行主待办清单**：[TODO.md](./TODO.md)（`v2.6` · Stage A–D 可勾选任务表）
+- **架构决策记录（ADR）**：[ADR-0001 受管 Pi 运行时](./adr/0001-managed-pi-runtime-versioning.md)（`v1.0`）· [ADR-0002 双模工作区、桌面壳与 LoopForge 路线重排](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)（`v1.0`）· [ADR-0003 Stage B 项目资产中枢、Pi Orca 与 LoopForge 重排](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)（`v1.0`）· [ADR-0004 Electron 薄桌面壳与 DesktopBridge 隔离](./adr/0004-electron-thin-desktop-shell-and-bridge.md)（`v1.0`）
 - **UI 设计与提交规范**：[DESIGN.md](./design-rules/DESIGN.md)（`v1.1`）· [git-commit-conventions.md](./contributing/git-commit-conventions.md)（`v1.1`）
 - **依赖源码核实报告**：[verification/dependency-audit-2026-12-20.md](./verification/dependency-audit-2026-12-20.md)（`v1.0`）· [verification/docker-sandbox-spike-2026-12-29.md](./verification/docker-sandbox-spike-2026-12-29.md)（`v1.0` · Docker 沙箱跑 Pi 真机验证）
 
@@ -456,6 +456,7 @@ erDiagram
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v4.2` | `2026-12-30` | 落实 ADR-0004：完成 Stage C 原生 Electron 桌面客户端壳（`apps/desktop`）、`DesktopBridge`、DPAPI/Keychain 加密库与 Local Solo ↔ Cloud Team 双模切换器 |
 | `v4.1` | `2026-12-29` | 落实 ADR-0003：Stage B 重排为 B0 项目资产中枢（前置轻量 FTS5 知识库与 `asset://`）→ B1 Cindy 对齐版 Pi Orca → B2 LoopForge SOP 编排 → B3 轻量 CDP + 单品真拆 |
 | `v4.0` | `2026-12-29` | 落实 ADR-0002：确立本地 Desktop × 云端团队双模共存、双模工作区（`local_dir/git_repo` × `local_worktree/docker_sandbox`）、LoopForge 自有编排前置与 Dify 降级、新增 `apps/desktop`、升级 Stage A–D 路线与全套文档版本号索引 |
 | `v3.0` | `2026-12-20` | 全栈垂直可拆解模块化单体（9 服务 + 7 自治 UI 包 + `standalone-shell`）、同网段 `lan_direct` / `member_shared` 共享与 12 份 L2 Spec 基线 |

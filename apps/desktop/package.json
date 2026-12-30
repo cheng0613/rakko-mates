@@ -1,0 +1,22 @@
+{
+  "name": "@rakko/desktop",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "description": "Native Electron desktop shell for rakko-mates (managed Node+Pi, DPAPI/Keychain vault, tray, dual-mode Solo/Cloud switcher)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "tsc -b",
+    "start": "electron ./dist/main.js",
+    "smoke": "electron ./dist/main.js --smoke-test",
+    "stage": "node ./scripts/stage-bundle.mjs"
+  },
+  "dependencies": {
+    "@rakko/contracts": "workspace:*",
+    "@rakko/ui-host-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "^45.8.3"
+  }
+}
