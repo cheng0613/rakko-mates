@@ -155,10 +155,10 @@ export const WorkspaceStorageOverviewSchema = z.object({
 export type WorkspaceStorageOverview = z.infer<typeof WorkspaceStorageOverviewSchema>;
 
 export const UpdateWorkspaceStorageSettingsInputSchema = z.object({
-  defaultProjectsDir: z.string().min(1).nullable().optional(),
-  tasksScratchDir: z.string().min(1).nullable().optional(),
-  teammatesWorkspaceDir: z.string().min(1).nullable().optional(),
-  taskExportDir: z.string().min(1).nullable().optional(),
+  defaultProjectsDir: z.string().trim().min(1).nullable().optional(),
+  tasksScratchDir: z.string().trim().min(1).nullable().optional(),
+  teammatesWorkspaceDir: z.string().trim().min(1).nullable().optional(),
+  taskExportDir: z.string().trim().min(1).nullable().optional(),
   autoArchiveAfterDays: z.number().int().min(0).max(365).optional(),
   worktreeLocationMode: WorktreeLocationModeSchema.optional(),
   autoGitInitNewProjects: z.boolean().optional(),

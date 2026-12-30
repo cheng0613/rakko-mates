@@ -140,6 +140,19 @@ for (const file of walk(path.join(REPO_ROOT, 'packages'))) {
   }
 }
 
+// 3b. Enforce UI semantic token hygiene inside apps/web/src/**/*.{ts,tsx} as well
+for (const file of walk(path.join(REPO_ROOT, 'apps', 'web', 'src'))) {
+  if (!file.endsWith('.ts') && !file.endsWith('.tsx')) continue;
+  const r = rel(file);
+  const content = fs.readFileSync(file, 'utf8');
+  if (/#[0-9a-fA-F]{3,8}\b/.test(content) || /\brgba?\s*\(/.test(content)) {
+    violations.push(`[UI-TOKEN] ${r}: Hardcoded hex/rgb color detected in apps/web; use @rakko/design-system semantic CSS tokens.`);
+  }
+  if (/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|red|blue|green|amber|yellow)-\d{2,3}\b/.test(content)) {
+    violations.push(`[UI-TOKEN] ${r}: Raw Tailwind color scale detected in apps/web; use semantic design-system tokens.`);
+  }
+}
+
 // 4. Root package.json check: never directly depend on @earendil-works/pi-coding-agent or cua-perception
 const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
 for (const dep of Object.keys({ ...rootPkg.dependencies, ...rootPkg.devDependencies })) {

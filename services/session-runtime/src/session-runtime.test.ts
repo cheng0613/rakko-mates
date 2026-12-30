@@ -756,6 +756,66 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       expect(w2.allow).toBe(true);
       expect(w2.materializedWorktree).toBeUndefined();
       expect(materializedCalls).toHaveLength(1);
+
+      // 4. Approval-gated call must NOT materialize before human approval; absolute-path write inside prevDir must NOT false-trigger escape approval
+      const s2 = await svc.createSession(ctx, {
+        title: 'Approval Guarded Lazy Session',
+        harness: 'pi',
+        workingDir: tmpDir,
+        projectId: 'prj_demo',
+        worktreePolicy: 'on_demand',
+      });
+      const sensitive = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s2.id,
+        toolName: 'write_file',
+        toolInput: { path: path.join(tmpDir, '.env.local') },
+      });
+      expect(sensitive.allow).toBe(false);
+      expect(sensitive.approval).toBeDefined();
+      expect(sensitive.materializedWorktree).toBeUndefined();
+      expect(materializedCalls).toHaveLength(1);
+      expect((await svc.getSession(ctx, { sessionId: s2.id })).worktreeId).toBeUndefined();
+
+      // First absolute-path write inside original workingDir succeeds directly & materializes cleanly
+      const absWrite = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s2.id,
+        toolName: 'write_file',
+        toolInput: { path: path.join(tmpDir, 'src', 'index.ts') },
+      });
+      expect(absWrite.allow).toBe(true);
+      expect(absWrite.materializedWorktree?.workingDir).toBe(wtDir);
+      expect(materializedCalls).toHaveLength(2);
+
+      // 5. Non-Git directory no-op prepare must NOT emit fake session.workspace_materialized event
+      const plainSvc = createSessionRuntimeService({
+        repository: new SessionRuntimeRepository(':memory:'),
+        adapters: { pi: new FakeHarnessAdapter({ kind: 'pi' }) },
+        materializeWorkspace: async (_ctx, req) => ({ workingDir: req.workingDir }),
+      });
+      try {
+        const sPlain = await plainSvc.createSession(ctx, {
+          title: 'Non-Git Lazy Session',
+          harness: 'pi',
+          workingDir: tmpDir,
+          worktreePolicy: 'on_demand',
+        });
+        const pWrite = await plainSvc.evaluateAndRecordToolCall(ctx, {
+          sessionId: sPlain.id,
+          toolName: 'write_file',
+          toolInput: { path: 'notes.md' },
+        });
+        expect(pWrite.allow).toBe(true);
+        expect(pWrite.materializedWorktree).toBeUndefined();
+        const plainEvs = await plainSvc.listEvents(ctx, { sessionId: sPlain.id });
+        expect(plainEvs.some((e) => e.topic === 'session.workspace_materialized')).toBe(false);
+      } finally {
+        await plainSvc.close();
+      }
+
+      // 6. Pi bridge extension must gate !verdict.allow BEFORE process.chdir and rewrite bash command + relative paths
+      const extSrc = buildPiBridgeExtensionSource('test-model');
+      expect(extSrc.indexOf('if (!verdict.allow)')).toBeLessThan(extSrc.indexOf('process.chdir(nextDir)'));
+      expect(extSrc).toContain('typeof inp.command === "string"');
     } finally {
       await svc.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

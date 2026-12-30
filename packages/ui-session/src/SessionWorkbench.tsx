@@ -859,9 +859,11 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const [modelGroup, setModelGroup] = useState<string>(activeSession?.modelGroup ?? 'standard');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(activeSession?.reasoningEffort ?? 'high');
   const [workingDir, setWorkingDir] = useState<string>(activeSession?.workingDir ?? defaultWorkingDir);
-  const [draftWorktreePolicy, setDraftWorktreePolicy] = useState<WorktreeCreationPolicy>(
-    worktreePolicyState.globalDefault,
-  );
+  const [draftWorktreePolicyOverride, setDraftWorktreePolicyOverride] = useState<WorktreeCreationPolicy | null>(null);
+  const draftWorktreePolicy: WorktreeCreationPolicy = draftWorktreePolicyOverride ?? worktreePolicyState.globalDefault;
+  useEffect(() => {
+    if (!newProjectMode) setDraftWorktreePolicyOverride(null);
+  }, [newProjectMode]);
   const [workspaceDriver, setWorkspaceDriver] = useState<WorkspaceDriverKind>(
     activeSession?.workspaceDriver ?? defaultDriver,
   );
@@ -2524,7 +2526,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   await onChangeWorktreePolicy?.(patch);
                 }}
                 draftPolicy={draftWorktreePolicy}
-                onDraftPolicyChange={setDraftWorktreePolicy}
+                onDraftPolicyChange={setDraftWorktreePolicyOverride}
               />
             </div>
 

@@ -90,10 +90,10 @@
 .rk-shell[data-desktop='true'] .rk-rp-top :is(button, input, select, textarea, a, [role='button'], .rk-rp-tab) {
   -webkit-app-region: no-drag;
 }
-.rk-shell[data-desktop='true']:not([data-rp-open='true']) .rk-topbar {
+.rk-shell[data-desktop='true']:not([data-desktop-platform='darwin']):not([data-rp-open='true']) .rk-topbar {
   padding-right: calc(var(--size-win-ctrl-w) + 8px);
 }
-.rk-shell[data-desktop='true'][data-rp-open='true'] .rk-rp-top {
+.rk-shell[data-desktop='true']:not([data-desktop-platform='darwin'])[data-rp-open='true'] .rk-rp-top {
   padding-right: calc(var(--size-win-ctrl-w) + 4px);
 }
 .rk-shell[data-desktop='true'] .rk-settings-main {
@@ -831,6 +831,7 @@
   height: 1px;
   background: var(--border-subtle);
   margin: 4px 0;
+  flex-shrink: 0;
 }
 .rk-ctx-item {
   width: 100%;
@@ -1760,12 +1761,6 @@
   font-size: var(--font-size-sm);
   font-weight: 500;
   color: var(--text-secondary);
-}
-.rk-ctx-divider {
-  height: 1px;
-  background: var(--border-subtle);
-  margin: 4px 0;
-  flex-shrink: 0;
 }
 .rk-cindy-wt-pop .rk-ctx-divider {
   margin: 0;

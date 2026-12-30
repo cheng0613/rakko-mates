@@ -1775,11 +1775,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           }
           if (evalRes.approval) {
             const verdict = await sessionRuntime.waitForApprovalDecision(evalRes.approval.id);
+            const materializedWorktree = verdict.allow
+              ? await sessionRuntime.ensureOnDemandWorktreeForApprovedTool(ctx, {
+                  sessionId: tokenRec.sessionId,
+                  toolName: body.toolName,
+                  toolInput: body.input,
+                })
+              : undefined;
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(
               JSON.stringify({
                 ...verdict,
-                ...(evalRes.materializedWorktree ? { materializedWorktree: evalRes.materializedWorktree } : {}),
+                ...(materializedWorktree ? { materializedWorktree } : {}),
               }),
             );
             return;
@@ -3046,6 +3053,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   let autoArchiveTimer: ReturnType<typeof setInterval> | null = null;
   if (opts.dataDir) {
+    void workspaceNode.ensureDefaultStorageDirs(db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)));
     knowledgeMemory.startSchedulerLoop(() => db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)), 15_000);
     const runAutoArchiveSweep = async () => {
       try {
