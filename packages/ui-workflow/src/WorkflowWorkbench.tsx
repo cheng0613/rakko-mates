@@ -14,25 +14,19 @@ import {
   type OnNodesChange,
 } from '@xyflow/react';
 import {
+  WorkflowDslV1Schema,
   microsToUsd,
   type HostedAppSummary,
   type HumanGateDecision,
   type McpToolRosterEntry,
-  type PermissionMode,
   type ProjectAssetRecord,
   type ProjectTeammateBinding,
-  type RuntimeKind,
-  type ScheduleActionKind,
-  type ScheduleConcurrencyPolicy,
   type ScheduleRecord,
   type ScheduleRunRecord,
-  type ScheduleTriggerKind,
   type SkillListResult,
   type SkillSummary,
   type TeamBlueprintRecord,
-  type TeammateKind,
   type TeammateRecord,
-  type TeammateRoleCategory,
   type TeammateWorktreeMode,
   type WikiPageRecord,
   type WorkflowCapabilityOverlay,
@@ -62,8 +56,18 @@ import {
 } from './graph-codec.js';
 import { GateEvidenceCard } from './GateEvidenceCard.js';
 import { LiveStepSessionTelemetry } from './ProjectSopControlCard.js';
+import { MatesView } from './MatesView.js';
+import { SchedulesView } from './SchedulesView.js';
 
 export type WorkflowWorkbenchTab = 'designer' | 'runs' | 'teammates' | 'scheduler';
+export type WorkflowWorkbenchSection = 'flows' | 'mates' | 'schedules';
+
+export interface WorkflowWorkbenchCounts {
+  flows: number;
+  mates: number;
+  enabledSchedules: number;
+  waitingRuns: number;
+}
 
 export interface WorkflowWorkbenchProps {
   connected: boolean;
@@ -71,8 +75,14 @@ export interface WorkflowWorkbenchProps {
   projectId?: string;
   projectName?: string;
   modelGroups: string[];
+  /** Top-level split menu mode aligned with new design: 流程 | 伙伴 | 定时任务 */
+  section?: WorkflowWorkbenchSection;
   activeTabOverride?: WorkflowWorkbenchTab;
   onTabChange?: (tab: WorkflowWorkbenchTab) => void;
+  onRequestSection?: (section: WorkflowWorkbenchSection) => void;
+  onCountsChange?: (counts: WorkflowWorkbenchCounts) => void;
+  /** Incrementing token to jump directly into the Flow Canvas from external controls (e.g. ProjectSopControlCard). */
+  openCanvasNonce?: number;
   initialRunId?: string;
   invokeRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   subscribeWorkflowRun?: (runId: string, onEvent: (ev: StreamEventMessage) => void) => () => void;
@@ -112,6 +122,88 @@ function formatDurationMs(ms?: number): string {
   if (ms === undefined) return '';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatShortTime(ms?: number): string {
+  if (!ms) return '—';
+  const diff = Date.now() - ms;
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 1) return '刚刚';
+  if (mins < 60) return `${mins} 分钟前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} 小时前`;
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function slugifyFlow(input: string): string {
+  const clean = input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean.length >= 2 ? clean.slice(0, 60) : `flow-${Date.now().toString().slice(-4)}`;
+}
+
+function createTemplateFlowDsl(kind: 'starter' | 'blank' | 'review', slug: string, name: string): WorkflowDslV1 {
+  if (kind === 'blank') {
+    return WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug, name, version: 1, visibility: 'workspace' },
+      triggers: [{ type: 'manual' }],
+      limits: { maxCallDepth: 3, maxSteps: 20, maxDurationSec: 1800, maxBudgetUsd: 10 },
+      inputs: { requirement: { type: 'string', description: '任务输入' } },
+      nodes: [
+        {
+          id: 'step_1',
+          type: 'teammate_agent',
+          label: 'AI 执行节点',
+          config: { prompt: '请根据需求处理任务：{{ inputs.requirement }}', contextMode: 'resume_on_rework' },
+          ui: { x: 120, y: 140 },
+        },
+      ],
+      edges: [],
+    });
+  }
+  if (kind === 'review') {
+    return WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug, name, version: 1, visibility: 'workspace' },
+      triggers: [{ type: 'manual' }],
+      limits: { maxCallDepth: 3, maxSteps: 24, maxDurationSec: 1800, maxBudgetUsd: 10 },
+      inputs: { requirement: { type: 'string', description: '巡检目标' } },
+      nodes: [
+        {
+          id: 'check_script',
+          type: 'deterministic',
+          label: '脚本巡检',
+          config: { kind: 'script', command: 'echo "check ok"' },
+          ui: { x: 80, y: 140 },
+        },
+        {
+          id: 'ai_audit',
+          type: 'teammate_agent',
+          label: 'AI 诊断总结',
+          config: { prompt: '结合巡检输出生成风险结论与修复建议：{{ inputs.requirement }}' },
+          ui: { x: 360, y: 140 },
+        },
+        {
+          id: 'human_review',
+          type: 'human_gate',
+          label: '人工审阅放行',
+          config: { mode: 'diff_review', approverRoles: ['owner', 'admin'] },
+          ui: { x: 640, y: 140 },
+        },
+      ],
+      edges: [
+        { from: 'check_script', to: 'ai_audit' },
+        { from: 'ai_audit', to: 'human_review' },
+      ],
+    });
+  }
+  return createStarterLoopForgeDsl(slug, name);
 }
 
 function WorkflowCanvasNode({ data, selected }: NodeProps<RfNode<WorkflowCanvasNodeData>>) {
@@ -195,8 +287,12 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     projectId,
     projectName,
     modelGroups,
+    section,
     activeTabOverride,
     onTabChange,
+    onRequestSection,
+    onCountsChange,
+    openCanvasNonce,
     initialRunId,
     invokeRpc,
     subscribeWorkflowRun,
@@ -211,14 +307,44 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   const availableGroups = modelGroups.length > 0 ? modelGroups : ['standard', 'fast', 'expert'];
 
   const [internalTab, setInternalTab] = useState<WorkflowWorkbenchTab>(activeTabOverride ?? 'designer');
-  const tab = activeTabOverride ?? internalTab;
+  const effectiveSection: WorkflowWorkbenchSection =
+    section ??
+    ((activeTabOverride ?? internalTab) === 'teammates'
+      ? 'mates'
+      : (activeTabOverride ?? internalTab) === 'scheduler'
+        ? 'schedules'
+        : 'flows');
   const setTab = useCallback(
     (next: WorkflowWorkbenchTab) => {
       setInternalTab(next);
       onTabChange?.(next);
+      if (next === 'teammates') {
+        onRequestSection?.('mates');
+      } else if (next === 'scheduler') {
+        onRequestSection?.('schedules');
+      } else {
+        onRequestSection?.('flows');
+        if (next === 'runs') {
+          setFlowStage('list');
+          setFlowSubtab('runs');
+        } else {
+          setFlowStage('canvas');
+        }
+      }
     },
-    [onTabChange],
+    [onTabChange, onRequestSection],
   );
+
+  // Two-level Flows navigation: Level 1 (list / runs) -> Level 2 (full-width canvas)
+  const [flowStage, setFlowStage] = useState<'list' | 'canvas'>('list');
+  const [flowSubtab, setFlowSubtab] = useState<'list' | 'runs'>(activeTabOverride === 'runs' ? 'runs' : 'list');
+  const [flowListSearch, setFlowListSearch] = useState('');
+  const [flowStatusFilter, setFlowStatusFilter] = useState<'all' | 'published' | 'draft'>('all');
+  const [createFlowOpen, setCreateFlowOpen] = useState(false);
+  const [createFlowName, setCreateFlowName] = useState('');
+  const [createFlowSlug, setCreateFlowSlug] = useState('');
+  const [createFlowTpl, setCreateFlowTpl] = useState<'starter' | 'blank' | 'review'>('starter');
+  const [deleteFlowTarget, setDeleteFlowTarget] = useState<WorkflowRecord | null>(null);
 
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -258,8 +384,6 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   const [projectAssets, setProjectAssets] = useState<ProjectAssetRecord[]>([]);
   const [gateEvidence, setGateEvidence] = useState<WorkflowGateEvidence | null>(null);
   const [loadingEvidence, setLoadingEvidence] = useState(false);
-  const [tmSelectedSkills, setTmSelectedSkills] = useState<string[]>([]);
-  const [tmSelectedPlugins, setTmSelectedPlugins] = useState<string[]>([]);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Flow Copilot right-pane chat state (B2.5)
@@ -286,38 +410,10 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   const [teammates, setTeammates] = useState<TeammateRecord[]>([]);
   const [projectTeammates, setProjectTeammates] = useState<ProjectTeammateEntry[]>([]);
   const [blueprints, setBlueprints] = useState<TeamBlueprintRecord[]>([]);
-  const [tmKind, setTmKind] = useState<TeammateKind>('ai');
-  const [tmSlug, setTmSlug] = useState('tech-lead');
-  const [tmName, setTmName] = useState('技术架构伙伴');
-  const [tmRole, setTmRole] = useState<TeammateRoleCategory>('lead');
-  const [tmHarness, setTmHarness] = useState<RuntimeKind>('pi');
-  const [tmRoute, setTmRoute] = useState(availableGroups[0] ?? 'standard');
-  const [tmFallbacks, setTmFallbacks] = useState('fast');
-  const [tmPerm, setTmPerm] = useState<PermissionMode>('workspace-write');
-  const [tmWorktreeMode, setTmWorktreeMode] = useState<TeammateWorktreeMode>('isolated_worktree');
-  const [tmWikiPaths, setTmWikiPaths] = useState('wiki/**');
-  const [tmBoundSkills, setTmBoundSkills] = useState('');
-  const [tmPrompt, setTmPrompt] = useState('你是一名严谨的全栈研发伙伴，输出清晰可验证的技术方案与最小改动代码，并同步更新项目 Wiki。');
-  const [tmHumanTitle, setTmHumanTitle] = useState('架构审批人');
-  const [tmHumanEmail, setTmHumanEmail] = useState('');
-  const [tmHumanChannel, setTmHumanChannel] = useState<'inbox' | 'im' | 'email'>('inbox');
-
-  const [bpSlug, setBpSlug] = useState('core-delivery-squad');
-  const [bpName, setBpName] = useState('核心交付班底');
-  const [bpLeadSlug, setBpLeadSlug] = useState('');
-  const [bpMembersText, setBpMembersText] = useState('developer:1:isolated_worktree, reviewer:1:shared_root');
 
   // Scheduler state (B2-03)
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunRecord[]>([]);
-  const [schName, setSchName] = useState('每日巡检 SOP');
-  const [schTrigger, setSchTrigger] = useState<ScheduleTriggerKind>('cron');
-  const [schCron, setSchCron] = useState('0 9 * * 1-5');
-  const [schIntervalSec, setSchIntervalSec] = useState('300');
-  const [schWebhookSecret, setSchWebhookSecret] = useState('');
-  const [schPolicy, setSchPolicy] = useState<ScheduleConcurrencyPolicy>('skip');
-  const [schAction, setSchAction] = useState<ScheduleActionKind>('run_workflow');
-  const [schTargetSlug, setSchTargetSlug] = useState('feature-delivery-sop');
 
   const syncCanvasFromDsl = useCallback(
     (
@@ -385,7 +481,13 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     setHostedApps(appsRes);
     setWikiPages(wikiRes);
     setProjectAssets(astRes);
-  }, [connected, invokeRpc, projectId, workingDir]);
+    onCountsChange?.({
+      flows: wfs.length,
+      mates: tms.length,
+      enabledSchedules: schs.filter((s) => s.enabled).length,
+      waitingRuns: rns.filter((r) => r.status === 'waiting_human').length,
+    });
+  }, [connected, invokeRpc, onCountsChange, projectId, workingDir]);
 
   // Load version history for active workflow slug
   useEffect(() => {
@@ -435,8 +537,23 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   // Auto-load specific run when jumped from @sop-slug composer trigger or Inbox
   useEffect(() => {
     if (!connected || !initialRunId) return;
+    setFlowStage('list');
+    setFlowSubtab('runs');
     void loadRunDetail(initialRunId);
   }, [connected, initialRunId]);
+
+  // Honor external request to jump straight into Flow Canvas (e.g. ProjectSopControlCard)
+  useEffect(() => {
+    if (!openCanvasNonce) return;
+    setFlowStage('canvas');
+  }, [openCanvasNonce]);
+
+  useEffect(() => {
+    if (activeTabOverride === 'runs') {
+      setFlowStage('list');
+      setFlowSubtab('runs');
+    }
+  }, [activeTabOverride]);
 
   // Auto-scroll copilot chat
   useEffect(() => {
@@ -1373,130 +1490,132 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     }
   };
 
-  const handleSaveTeammate = async () => {
+  const openWorkflowInCanvas = useCallback(
+    (wf: WorkflowRecord) => {
+      setActiveWorkflow(wf);
+      setSubWorkflowStack([]);
+      setSelectedNodeId(null);
+      setSelectedEdgeIndex(null);
+      setLastTestRun(null);
+      setHighlightedNodeIds(new Set());
+      setDsl(wf.definition);
+      syncCanvasFromDsl(wf.definition);
+      setFlowStage('canvas');
+    },
+    [syncCanvasFromDsl],
+  );
+
+  const openCreateFlowModal = () => {
+    setCreateFlowName('');
+    setCreateFlowSlug('');
+    setCreateFlowTpl('starter');
+    setCreateFlowOpen(true);
+  };
+
+  const handleConfirmCreateFlow = async () => {
+    const finalName = createFlowName.trim() || '新建业务流程';
+    const finalSlug = createFlowSlug.trim() ? slugifyFlow(createFlowSlug) : slugifyFlow(finalName);
+    const fresh = createTemplateFlowDsl(createFlowTpl, finalSlug, finalName);
+    setCreateFlowOpen(false);
+    setActiveWorkflow(null);
+    setSubWorkflowStack([]);
+    setSelectedNodeId(null);
+    setSelectedEdgeIndex(null);
+    setLastTestRun(null);
+    setHighlightedNodeIds(new Set());
+    setDsl(fresh);
+    syncCanvasFromDsl(fresh);
+    setFlowStage('canvas');
     setBusy(true);
-    setNotice('');
     try {
-      const saved = await invokeRpc<TeammateRecord>('identity-team.upsertTeammate', {
-        slug: tmSlug.trim(),
-        displayName: tmName.trim(),
-        kind: tmKind,
-        roleCategory: tmKind === 'human' ? 'reviewer' : tmRole,
-        personaPrompt: tmPrompt.trim(),
-        defaultHarness: tmHarness,
-        modelPolicy: {
-          primaryRoute: tmRoute,
-          fallbackRoutes: tmFallbacks
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-        },
-        permissionMode: tmKind === 'human' ? 'read-only' : tmPerm,
-        worktreeMode: tmKind === 'human' ? 'shared_root' : tmWorktreeMode,
-        boundSkills: [
-          ...new Set([
-            ...tmSelectedSkills,
-            ...tmBoundSkills
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean),
-          ]),
-        ],
-        boundPlugins: tmSelectedPlugins,
-        wikiWritePaths: tmWikiPaths
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-        ...(tmKind === 'human'
-          ? {
-              humanProfile: {
-                ...(tmHumanTitle.trim() ? { title: tmHumanTitle.trim() } : {}),
-                ...(tmHumanEmail.trim() ? { email: tmHumanEmail.trim() } : {}),
-                notifyChannel: tmHumanChannel,
-              },
-            }
-          : {}),
-        ...(projectId ? { bindProjectId: projectId } : {}),
+      const saved = await invokeRpc<{ workflow: WorkflowRecord; yaml: string }>('workflow-orchestrator.saveWorkflow', {
+        definition: fresh,
+        ...(projectId ? { projectId } : {}),
+        publish: false,
       });
-      setNotice(
-        `已保存${saved.kind === 'human' ? '真人审批伙伴' : 'AI 功能伙伴'}「${saved.displayName}」v${saved.version}${projectId ? '（已加入本项目）' : ''}`,
-      );
+      setActiveWorkflow(saved.workflow);
+      setDsl(saved.workflow.definition);
+      syncCanvasFromDsl(saved.workflow.definition);
+      setNotice(`已新建草稿流程「${saved.workflow.name}」，可直接拖拽编排`);
       await refreshAll();
     } catch (err) {
-      setNotice(`保存伙伴失败：${err instanceof Error ? err.message : String(err)}`);
+      setNotice(`已进入新流程画布（暂未落库：${err instanceof Error ? err.message : String(err)}）`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleBindToProject = async (slug: string) => {
-    if (!projectId) return;
-    await invokeRpc('identity-team.bindProjectTeammate', { projectId, teammateSlugOrId: slug });
-    setNotice(`已将伙伴 @${slug} 引入当前项目`);
-    await refreshAll();
-  };
-
-  const handleUnbindFromProject = async (slug: string) => {
-    if (!projectId) return;
-    await invokeRpc('identity-team.unbindProjectTeammate', { projectId, teammateSlugOrId: slug });
-    setNotice(`已将伙伴 @${slug} 移出当前项目（仍保留在工作区伙伴池）`);
-    await refreshAll();
-  };
-
-  const handleSaveBlueprint = async () => {
+  const handleDuplicateWorkflow = async (wf: WorkflowRecord) => {
+    const copySlug = slugifyFlow(`${wf.slug}-copy-${Date.now().toString().slice(-3)}`);
+    const copyName = `${wf.name}（副本）`;
+    const copyDsl: WorkflowDslV1 = {
+      ...wf.definition,
+      metadata: { ...wf.definition.metadata, slug: copySlug, name: copyName, version: 1 },
+    };
     setBusy(true);
-    setNotice('');
     try {
-      const members = bpMembersText
-        .split(',')
-        .map((chunk) => chunk.trim())
-        .filter(Boolean)
-        .map((chunk) => {
-          const [slugPart, countRaw, wtRaw] = chunk.split(':').map((s) => s.trim());
-          return {
-            teammateSlug: slugPart || 'developer',
-            count: Math.max(1, Number(countRaw || '1') || 1),
-            worktreeMode: wtRaw === 'shared_root' ? 'shared_root' : 'isolated_worktree',
-          };
-        });
-      const saved = await invokeRpc<TeamBlueprintRecord>('identity-team.upsertTeamBlueprint', {
-        slug: bpSlug.trim(),
-        name: bpName.trim(),
-        ...(bpLeadSlug.trim() ? { leadTeammateSlug: bpLeadSlug.trim() } : {}),
-        members,
+      const saved = await invokeRpc<{ workflow: WorkflowRecord; yaml: string }>('workflow-orchestrator.saveWorkflow', {
+        definition: copyDsl,
+        ...(projectId ? { projectId } : {}),
+        publish: false,
       });
-      setNotice(`已保存班底蓝图「${saved.name}」v${saved.version}`);
+      setNotice(`已复制流程「${saved.workflow.name}」`);
       await refreshAll();
     } catch (err) {
-      setNotice(`保存班底失败：${err instanceof Error ? err.message : String(err)}`);
+      setNotice(`复制流程失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleSaveSchedule = async () => {
+  const handleDeleteWorkflowConfirm = async () => {
+    if (!deleteFlowTarget) return;
     setBusy(true);
-    setNotice('');
     try {
-      const saved = await invokeRpc<ScheduleRecord>('knowledge-memory.scheduleUpsert', {
-        name: schName.trim(),
-        triggerKind: schTrigger,
-        ...(schTrigger === 'cron' ? { cronExpr: schCron.trim() } : {}),
-        ...(schTrigger === 'interval' ? { intervalSec: Math.max(60, Number(schIntervalSec) || 60) } : {}),
-        ...(schTrigger === 'webhook' && schWebhookSecret.trim() ? { webhookSecret: schWebhookSecret.trim() } : {}),
-        concurrencyPolicy: schPolicy,
-        actionKind: schAction,
-        actionConfig: {
-          workflowSlug: schTargetSlug.trim(),
+      await invokeRpc('workflow-orchestrator.deleteWorkflow', { slugOrId: deleteFlowTarget.slug });
+      if (activeWorkflow?.slug === deleteFlowTarget.slug) {
+        setActiveWorkflow(null);
+      }
+      setNotice(`已删除流程「${deleteFlowTarget.name}」`);
+      setDeleteFlowTarget(null);
+      await refreshAll();
+    } catch (err) {
+      setNotice(`删除流程失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunWorkflowFromList = async (wf: WorkflowRecord) => {
+    openWorkflowInCanvas(wf);
+    setBusy(true);
+    setTestRunning(true);
+    setNotice(`正在启动流程「${wf.name}」…`);
+    try {
+      const detail = await invokeRpc<{ run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] }>(
+        'workflow-orchestrator.startRun',
+        {
+          slugOrId: wf.id,
+          inputs: { requirement: runInputText },
           workingDir: workingDir || '.',
           ...(projectId ? { projectId } : {}),
+          async: Boolean(subscribeWorkflowRun),
         },
-      });
-      setNotice(`已保存调度任务「${saved.name}」（${saved.id}）`);
-      setSchWebhookSecret('');
+      );
+      setActiveRunDetail(detail);
+      const firstNonGate = detail.run.definitionSnapshot.nodes.find((n) => n.type !== 'human_gate');
+      if (firstNonGate) setRejectTargetId((prev) => prev || firstNonGate.id);
+      if (detail.run.status !== 'running') setTestRunning(false);
+      syncCanvasFromDsl(wf.definition, detail.steps);
+      setRightPane('run');
+      if (detail.run.status === 'waiting_human') {
+        void loadGateEvidence(detail.run.id, detail.run.pendingGateNodeId);
+      }
+      setNotice(`已启动流程「${wf.name}」运行 ${detail.run.id.slice(-8)}`);
       await refreshAll();
     } catch (err) {
-      setNotice(`保存调度失败：${err instanceof Error ? err.message : String(err)}`);
+      setTestRunning(false);
+      setNotice(`启动流程失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -1504,11 +1623,56 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
 
   if (!connected) {
     return (
-      <div className="rk-wf-shell">
+      <div className="rk-flow-view">
         <div className="rk-sb-empty-hint" style={{ padding: 24 }}>
-          请先连接本机 Solo Daemon 后使用 SOP 可视化编排、AI 伙伴与定时调度工作台。
+          请先连接本机 Solo Daemon 后使用流程、伙伴与定时任务工作台。
         </div>
       </div>
+    );
+  }
+
+  // Dedicated top-level views: 伙伴 (mates) & 定时任务 (schedules)
+  if (effectiveSection === 'mates') {
+    return (
+      <MatesView
+        teammates={teammates}
+        blueprints={blueprints}
+        boundTeammateSlugs={boundTeammateSlugSet}
+        {...(projectId ? { projectId } : {})}
+        {...(projectName ? { projectName } : {})}
+        availableGroups={availableGroups}
+        installedSkills={installedSkills}
+        hostedApps={hostedApps}
+        busy={busy}
+        notice={notice}
+        invokeRpc={invokeRpc}
+        onRefresh={refreshAll}
+        onNotice={setNotice}
+        {...(onStartChatWithTeammate ? { onStartChatWithTeammate } : {})}
+        {...(onLaunchBlueprintInOrca ? { onLaunchBlueprintInOrca } : {})}
+        onAddTeammateToCanvas={(tm) => {
+          void handleAddTeammateNode(tm);
+          onRequestSection?.('flows');
+          setFlowStage('canvas');
+        }}
+      />
+    );
+  }
+
+  if (effectiveSection === 'schedules') {
+    return (
+      <SchedulesView
+        schedules={schedules}
+        scheduleRuns={scheduleRuns}
+        workflows={workflows}
+        workingDir={workingDir}
+        {...(projectId ? { projectId } : {})}
+        busy={busy}
+        notice={notice}
+        invokeRpc={invokeRpc}
+        onRefresh={refreshAll}
+        onNotice={setNotice}
+      />
     );
   }
 
@@ -1526,256 +1690,719 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         .resolvedApprovers)
     : [];
 
+  const waitingRunCount = runs.filter((r) => r.status === 'waiting_human').length;
+  const latestRunBySlug = new Map<string, WorkflowRunRecord>();
+  for (const r of runs) {
+    const prev = latestRunBySlug.get(r.workflowSlug);
+    if (!prev || r.startedAtMs > prev.startedAtMs) latestRunBySlug.set(r.workflowSlug, r);
+  }
+  const listVisibleWorkflows = workflows.filter((wf) => {
+    if (flowStatusFilter === 'published' && wf.status !== 'published') return false;
+    if (flowStatusFilter === 'draft' && wf.status !== 'draft') return false;
+    const q = flowListSearch.trim().toLowerCase();
+    if (!q) return true;
+    return wf.name.toLowerCase().includes(q) || wf.slug.toLowerCase().includes(q);
+  });
+
   return (
     <div className="rk-wf-shell">
-      {/* Top Sub-Navigation */}
-      <div className="rk-wf-topbar">
-        <div className="rk-capsules">
-          <button
-            type="button"
-            className={tab === 'designer' ? 'rk-btn-solid' : 'rk-btn-outline'}
-            onClick={() => setTab('designer')}
-          >
-            编排画布 ({workflows.length})
-          </button>
-          <button
-            type="button"
-            className={tab === 'runs' ? 'rk-btn-solid' : 'rk-btn-outline'}
-            onClick={() => setTab('runs')}
-          >
-            运行与审批 ({runs.length})
-          </button>
-          <button
-            type="button"
-            className={tab === 'teammates' ? 'rk-btn-solid' : 'rk-btn-outline'}
-            onClick={() => setTab('teammates')}
-          >
-            伙伴与班底 ({teammates.length})
-          </button>
-          <button
-            type="button"
-            className={tab === 'scheduler' ? 'rk-btn-solid' : 'rk-btn-outline'}
-            onClick={() => setTab('scheduler')}
-          >
-            定时触发 ({schedules.length})
-          </button>
-          {projectId && (
-            <span className="rk-pill font-mono" title={`项目绑定：${projectId}`}>
-              项目: {projectName || projectId.slice(-6)}
-            </span>
-          )}
-        </div>
-        {notice && <span className="rk-wf-notice rk-truncate">{notice}</span>}
-      </div>
-
-      {/* ================= TAB 1: VISUAL REACT FLOW DESIGNER + RIGHT FLOW COPILOT / INSPECTOR / LIVE RUN ================= */}
-      {tab === 'designer' && (
-        <div className="rk-wf-designer">
-          {/* Left Rail: Search + Saved SOPs (Open or Embed as Sub-Workflow) + Reuse-First Teammates + Nodes */}
-          <aside className="rk-wf-left-rail">
-            <input
-              className="rk-field"
-              placeholder="搜索 SOP 或伙伴…"
-              value={leftSearch}
-              onChange={(e) => setLeftSearch(e.target.value)}
-            />
-
-            <div className="rk-approval-head">
-              <strong style={{ fontSize: 12.5 }}>SOP 流程 ({filteredWorkflows.length})</strong>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => {
-                  const fresh = createStarterLoopForgeDsl(`sop-${Date.now().toString().slice(-4)}`, '新项目 SOP');
-                  setActiveWorkflow(null);
-                  setSubWorkflowStack([]);
-                  setSelectedNodeId(null);
-                  setSelectedEdgeIndex(null);
-                  setLastTestRun(null);
-                  setHighlightedNodeIds(new Set());
-                  setDsl(fresh);
-                  syncCanvasFromDsl(fresh);
-                }}
-              >
-                + 新建
-              </button>
-            </div>
-            <div className="rk-wf-list">
-              {filteredWorkflows.map((wf) => (
-                <div key={wf.id} className="rk-subwf-row">
+      {/* ================= FLOWS LEVEL 1: 流程列表 CRUD + 运行记录 ================= */}
+      {flowStage === 'list' && (
+        <div className="rk-flow-view">
+          <div className="rk-flow-list-page">
+            <div className="rk-flow-list-inner">
+              <div className="rk-flow-page-head">
+                <div>
+                  <h1 className="rk-flow-page-title">流程</h1>
+                  <p className="rk-flow-page-sub">
+                    以确定性步骤、AI 伙伴节点与人工审核关卡编排可复用的 SOP 流水线；点击新增或编辑进入全宽画布
+                  </p>
+                </div>
+                <div className="rk-flow-subtabs" role="tablist">
                   <button
                     type="button"
-                    className={`rk-wf-list-item${activeWorkflow?.id === wf.id ? ' active' : ''}`}
-                    onClick={() => {
-                      setActiveWorkflow(wf);
-                      setSubWorkflowStack([]);
-                      setSelectedNodeId(null);
-                      setSelectedEdgeIndex(null);
-                      setLastTestRun(null);
-                      setHighlightedNodeIds(new Set());
-                      setDsl(wf.definition);
-                      syncCanvasFromDsl(wf.definition);
-                    }}
+                    className={`rk-flow-subtab${flowSubtab === 'list' ? ' active' : ''}`}
+                    onClick={() => setFlowSubtab('list')}
                   >
-                    <div className="rk-approval-head">
-                      <span className="rk-truncate" style={{ fontWeight: 500, fontSize: 12.5 }}>
-                        {wf.name}
-                      </span>
-                      {wf.lastVerifiedRunId && <span className="rk-pill-ok">已验真</span>}
-                    </div>
-                    <div className="rk-orca-worker-meta font-mono">
-                      <span className="rk-truncate">{wf.slug}</span>
-                      <span>v{wf.version}</span>
-                    </div>
+                    <span>流程列表</span>
+                    <span className="tabular-nums">{workflows.length}</span>
                   </button>
-                  {wf.slug !== dsl.metadata.slug && (
+                  <button
+                    type="button"
+                    className={`rk-flow-subtab${flowSubtab === 'runs' ? ' active' : ''}`}
+                    onClick={() => setFlowSubtab('runs')}
+                  >
+                    <span>运行记录</span>
+                    {waitingRunCount > 0 ? (
+                      <span className="rk-pill-warn tabular-nums">{waitingRunCount} 待审</span>
+                    ) : (
+                      <span className="tabular-nums">{runs.length}</span>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {notice && <div className="rk-notice">{notice}</div>}
+
+              {flowSubtab === 'list' && (
+                <>
+                  <div className="rk-flow-toolbar">
+                    <div className="rk-flow-toolbar-left">
+                      <div className="rk-flow-search-box">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                          <circle cx="11" cy="11" r="7" />
+                          <path d="m20 20-3.5-3.5" />
+                        </svg>
+                        <input
+                          placeholder="搜索流程名称或 slug…"
+                          value={flowListSearch}
+                          onChange={(e) => setFlowListSearch(e.target.value)}
+                        />
+                      </div>
+                      <div className="rk-flow-filter-pills">
+                        {(
+                          [
+                            ['all', '全部'],
+                            ['published', '已发布'],
+                            ['draft', '草稿'],
+                          ] as const
+                        ).map(([k, label]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            className={`rk-flow-filter-pill${flowStatusFilter === k ? ' active' : ''}`}
+                            onClick={() => setFlowStatusFilter(k)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      className="rk-btn-ghost-sm"
-                      title={`作为可复用子流程节点嵌入当前画布 (${wf.slug} v${wf.version})`}
-                      onClick={() => handleAddSubWorkflowNode(wf)}
+                      className="rk-btn-solid"
+                      style={{ height: 34, padding: '0 14px' }}
+                      disabled={busy}
+                      onClick={openCreateFlowModal}
                     >
-                      +子流
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                        <path d="M12 5v14M5 12h14" />
+                      </svg>
+                      <span>新建流程</span>
                     </button>
-                  )}
+                  </div>
+
+                  <div className="rk-flow-table-card">
+                    <div className="rk-flow-table-head">
+                      <span>流程名称 / Slug</span>
+                      <span>状态</span>
+                      <span className="rk-col-hide-sm">节点数</span>
+                      <span className="rk-col-hide-sm">最近运行</span>
+                      <span className="rk-col-hide-sm">更新时间</span>
+                      <span style={{ textAlign: 'right' }}>操作</span>
+                    </div>
+
+                    {listVisibleWorkflows.length === 0 ? (
+                      <div className="rk-flow-empty">
+                        <div>
+                          {workflows.length === 0
+                            ? '还没有编排流程，点击右上角「新建流程」进入可视化画布创建第一条流水线。'
+                            : '没有匹配的流程。'}
+                        </div>
+                        {workflows.length === 0 && (
+                          <button type="button" className="rk-btn-solid" onClick={openCreateFlowModal}>
+                            + 新建流程
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      listVisibleWorkflows.map((wf) => {
+                        const lastRun = latestRunBySlug.get(wf.slug);
+                        return (
+                          <div key={wf.id} className="rk-flow-row">
+                            <button
+                              type="button"
+                              className="rk-flow-row-main"
+                              onClick={() => openWorkflowInCanvas(wf)}
+                            >
+                              <div className="rk-flow-row-name">
+                                <span className="rk-flow-row-name-text rk-truncate">{wf.name}</span>
+                                {wf.lastVerifiedRunId && <span className="rk-pill-ok">已验真</span>}
+                              </div>
+                              <div className="rk-flow-row-meta font-mono tabular-nums">
+                                <span className="rk-truncate">{wf.slug}</span>
+                                <span>v{wf.version}</span>
+                              </div>
+                            </button>
+                            <div>
+                              <span className={wf.status === 'published' ? 'rk-pill-ok' : 'rk-pill'}>
+                                {wf.status === 'published' ? '已发布' : wf.status === 'draft' ? '草稿' : wf.status}
+                              </span>
+                            </div>
+                            <div className="rk-col-hide-sm tabular-nums" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                              {wf.definition.nodes.length} 节点
+                            </div>
+                            <div className="rk-col-hide-sm">
+                              {lastRun ? (
+                                <button
+                                  type="button"
+                                  className="rk-btn-ghost-sm"
+                                  style={{ padding: '0 4px' }}
+                                  onClick={() => {
+                                    setFlowSubtab('runs');
+                                    void loadRunDetail(lastRun.id);
+                                  }}
+                                >
+                                  <span
+                                    className={
+                                      lastRun.status === 'failed' || lastRun.status === 'waiting_human'
+                                        ? 'rk-pill-warn'
+                                        : 'rk-pill-ok'
+                                    }
+                                  >
+                                    {STEP_STATUS_LABELS[lastRun.status] ?? lastRun.status}
+                                  </span>
+                                </button>
+                              ) : (
+                                <span className="rk-section-label">未运行</span>
+                              )}
+                            </div>
+                            <div className="rk-col-hide-sm tabular-nums" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                              {formatShortTime(wf.updatedAtMs)}
+                            </div>
+                            <div className="rk-flow-row-actions">
+                              <button
+                                type="button"
+                                className="rk-flow-act-btn"
+                                onClick={() => openWorkflowInCanvas(wf)}
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="rk-flow-act-btn"
+                                disabled={busy}
+                                onClick={() => void handleRunWorkflowFromList(wf)}
+                              >
+                                运行
+                              </button>
+                              <button
+                                type="button"
+                                className="rk-flow-act-btn rk-flow-act-icon"
+                                title="复制流程"
+                                aria-label={`复制流程 ${wf.name}`}
+                                disabled={busy}
+                                onClick={() => void handleDuplicateWorkflow(wf)}
+                              >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                </svg>
+                              </button>
+                              <button
+                                type="button"
+                                className="rk-flow-act-btn rk-flow-act-icon danger"
+                                title="删除流程"
+                                aria-label={`删除流程 ${wf.name}`}
+                                disabled={busy}
+                                onClick={() => setDeleteFlowTarget(wf)}
+                              >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                                  <polyline points="3 6 5 6 21 6" />
+                                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                                </svg>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+
+              {flowSubtab === 'runs' && (
+                <div className="rk-wf-runs-layout" style={{ border: '1px solid var(--border-default)', borderRadius: 13, background: 'var(--surface-elevated)', minHeight: 480 }}>
+                  <aside className="rk-wf-left-rail">
+                    <div className="rk-approval-head">
+                      <strong style={{ fontSize: 13 }}>运行记录 ({runs.length})</strong>
+                      <button type="button" className="rk-btn-ghost-sm" onClick={() => void refreshAll()}>
+                        刷新
+                      </button>
+                    </div>
+                    <div className="rk-wf-list">
+                      {runs.map((r) => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          className={`rk-wf-list-item${activeRunDetail?.run.id === r.id ? ' active' : ''}`}
+                          onClick={() => void loadRunDetail(r.id)}
+                        >
+                          <div className="rk-approval-head">
+                            <span className="rk-truncate" style={{ fontWeight: 500, fontSize: 12.5 }}>
+                              {r.isTestRun ? '[试跑] ' : ''}
+                              {r.workflowSlug} v{r.workflowVersion}
+                            </span>
+                            <span className={r.status === 'failed' || r.status === 'waiting_human' ? 'rk-pill-warn' : 'rk-pill-ok'}>
+                              {STEP_STATUS_LABELS[r.status] ?? r.status}
+                            </span>
+                          </div>
+                          <div className="rk-orca-worker-meta font-mono tabular-nums">
+                            <span>{r.id.slice(-8)}</span>
+                            <span>${microsToUsd(r.spentMicros).toFixed(4)}</span>
+                            {r.parentRunId && <span>Replay</span>}
+                          </div>
+                        </button>
+                      ))}
+                      {runs.length === 0 && <div className="rk-sb-empty-hint">暂无运行记录，请从流程列表或画布启动运行。</div>}
+                    </div>
+                  </aside>
+
+                  <div className="rk-wf-run-detail">
+                    {activeRunDetail ? (
+                      <>
+                        <div className="rk-flat-card">
+                          <div className="rk-approval-head">
+                            <div>
+                              <strong>
+                                {activeRunDetail.run.isTestRun ? '[草稿试跑] ' : ''}
+                                {activeRunDetail.run.workflowSlug} v{activeRunDetail.run.workflowVersion}
+                              </strong>
+                              <span className="rk-pill font-mono" style={{ marginLeft: 8 }}>
+                                {activeRunDetail.run.id}
+                              </span>
+                            </div>
+                            <div className="rk-capsules">
+                              <button
+                                type="button"
+                                className="rk-btn-outline"
+                                onClick={() => {
+                                  const match = workflows.find((w) => w.slug === activeRunDetail.run.workflowSlug);
+                                  if (match) openWorkflowInCanvas(match);
+                                  else {
+                                    setDsl(activeRunDetail.run.definitionSnapshot);
+                                    syncCanvasFromDsl(activeRunDetail.run.definitionSnapshot, activeRunDetail.steps);
+                                    setFlowStage('canvas');
+                                  }
+                                }}
+                              >
+                                在画布中查看
+                              </button>
+                              {onBorrowWorkspace && (
+                                <button
+                                  type="button"
+                                  className="rk-btn-outline"
+                                  onClick={() => onBorrowWorkspace(activeRunDetail.run.workingDir, activeRunDetail.run.id)}
+                                >
+                                  借用工作区微调
+                                </button>
+                              )}
+                              {(activeRunDetail.run.status === 'failed' || activeRunDetail.run.status === 'cancelled') && (
+                                <button
+                                  type="button"
+                                  className="rk-btn-solid"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      const next = await invokeRpc<{ run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] }>(
+                                        'workflow-orchestrator.resumeRun',
+                                        { runId: activeRunDetail.run.id, recoverCancelledSiblings: true },
+                                      );
+                                      setActiveRunDetail(next);
+                                      await refreshAll();
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                >
+                                  断点续跑
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="rk-orca-worker-meta font-mono tabular-nums">
+                            <span>状态: {activeRunDetail.run.status}</span>
+                            <span>花费: ${microsToUsd(activeRunDetail.run.spentMicros).toFixed(4)}</span>
+                            <span>工作区: {activeRunDetail.run.workingDir}</span>
+                            {activeRunDetail.run.parentRunId && <span>父运行: {activeRunDetail.run.parentRunId}</span>}
+                          </div>
+                          {activeRunDetail.run.error && <div className="rk-orca-error-banner">{activeRunDetail.run.error}</div>}
+                          {activeRunDetail.run.previewUrls.length > 0 && (
+                            <div className="rk-capsules">
+                              <span className="rk-section-label">Preview 产物直通沙箱：</span>
+                              {activeRunDetail.run.previewUrls.map((url) => (
+                                <button
+                                  key={url}
+                                  type="button"
+                                  className="rk-btn-outline font-mono"
+                                  onClick={() => (onOpenPreviewUrl ? onOpenPreviewUrl(url) : window.open(url, '_blank', 'noopener'))}
+                                >
+                                  打开预览 ↗
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {activeRunDetail.run.status === 'waiting_human' && (
+                          <GateEvidenceCard
+                            run={activeRunDetail.run}
+                            resolvedApprovers={resolvedApprovers}
+                            evidence={gateEvidence}
+                            loadingEvidence={loadingEvidence}
+                            gateComment={gateComment}
+                            onGateCommentChange={setGateComment}
+                            rejectTargetId={rejectTargetId}
+                            onRejectTargetChange={setRejectTargetId}
+                            busy={busy}
+                            onDecision={(d) => void handleGateAction(d)}
+                            onRefreshEvidence={() => void loadGateEvidence(activeRunDetail.run.id, activeRunDetail.run.pendingGateNodeId)}
+                            {...(onOpenPreviewUrl ? { onOpenPreviewUrl } : {})}
+                            onDrillChildRun={(cid) => void loadRunDetail(cid)}
+                          />
+                        )}
+
+                        <div className="rk-section-label">节点检查点时间线 ({activeRunDetail.steps.length})</div>
+                        <div className="rk-rp-stack">
+                          {activeRunDetail.steps.map((s) => (
+                            <div key={s.id} className="rk-flat-card">
+                              <div className="rk-approval-head">
+                                <div className="rk-capsules">
+                                  <strong>{s.nodeId}</strong>
+                                  <span className="rk-pill">{NODE_TYPE_LABELS[s.nodeType]}</span>
+                                  <span className={s.status === 'failed' || s.status === 'waiting_human' ? 'rk-pill-warn' : 'rk-pill-ok'}>
+                                    {STEP_STATUS_LABELS[s.status] ?? s.status}
+                                  </span>
+                                  <span className="font-mono tabular-nums" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                    attempt {s.attempt} · ${microsToUsd(s.costMicros).toFixed(4)}
+                                    {s.sessionId ? ` · ${s.sessionId.slice(-6)}` : ''}
+                                    {s.reusedFromStepId ? ' (复用 Checkpoint $0)' : ''}
+                                  </span>
+                                </div>
+                                <div className="rk-capsules">
+                                  {s.sessionId && s.status !== 'running' && onOpenSession && (
+                                    <button
+                                      type="button"
+                                      className="rk-btn-ghost-sm"
+                                      onClick={() => onOpenSession(s.sessionId!)}
+                                    >
+                                      查看会话 ↗
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="rk-btn-ghost-sm"
+                                    disabled={busy}
+                                    onClick={() => void handleReplayNode(s.nodeId)}
+                                  >
+                                    从此重跑 ($0 复用上游)
+                                  </button>
+                                </div>
+                              </div>
+                              {s.sessionId && s.status === 'running' && (
+                                <LiveStepSessionTelemetry
+                                  sessionId={s.sessionId}
+                                  running
+                                  startedAtMs={s.startedAtMs}
+                                  {...(subscribeSession ? { subscribeSession } : {})}
+                                  {...(onOpenSession ? { onOpenSession } : {})}
+                                />
+                              )}
+                              {s.error && <div className="rk-orca-error-banner">{s.error}</div>}
+                              {s.output !== undefined && (
+                                <pre className="rk-diff-pre font-mono" style={{ maxHeight: 140 }}>
+                                  {typeof s.output === 'string' ? s.output : JSON.stringify(s.output, null, 2)}
+                                </pre>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="rk-sb-empty-hint" style={{ padding: 24 }}>
+                        从左侧选择一条运行记录查看各节点检查点、Preview 预览与打回/Replay 控制。
+                      </div>
+                    )}
+                  </div>
                 </div>
-              ))}
-              {filteredWorkflows.length === 0 && (
-                <div className="rk-sb-empty-hint">暂无匹配 SOP，可在右侧「编排助手」描述你的流程。</div>
               )}
             </div>
+          </div>
 
-            {/* Reuse-First Teammate Pool (no truncation!) */}
-            <div className="rk-approval-head" style={{ marginTop: 6 }}>
-              <span className="rk-section-label" style={{ margin: 0 }}>
-                伙伴池 ({filteredTeammates.length})
+          {/* Create Flow Modal */}
+          {createFlowOpen && (
+            <div className="rk-modal-backdrop" onClick={() => setCreateFlowOpen(false)}>
+              <div className="rk-flow-dialog" onClick={(e) => e.stopPropagation()}>
+                <div className="rk-flow-dialog-title">新建流程</div>
+                <div className="rk-form-2col">
+                  <div>
+                    <label className="rk-field-label" htmlFor="rk-cf-name">流程名称</label>
+                    <input
+                      id="rk-cf-name"
+                      autoFocus
+                      className="rk-field"
+                      placeholder="例如：全栈需求交付流水线"
+                      value={createFlowName}
+                      onChange={(e) => setCreateFlowName(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="rk-field-label" htmlFor="rk-cf-slug">唯一标识 (Slug)</label>
+                    <input
+                      id="rk-cf-slug"
+                      className="rk-field font-mono"
+                      placeholder="留空自动生成"
+                      value={createFlowSlug}
+                      onChange={(e) => setCreateFlowSlug(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <span className="rk-field-label">选择起步模板</span>
+                  <div className="rk-flow-tpl-grid">
+                    {(
+                      [
+                        ['starter', '标准研发流水线', '需求分析 → Orca 实现 → 脚本卡关 → 人工审阅'],
+                        ['review', '巡检审阅流', '脚本采集 → AI 诊断总结 → 人工放行'],
+                        ['blank', '空白流程画布', '从单个 AI 节点起步自由编排'],
+                      ] as const
+                    ).map(([tplKey, title, desc]) => (
+                      <button
+                        key={tplKey}
+                        type="button"
+                        className={`rk-flow-tpl-card${createFlowTpl === tplKey ? ' active' : ''}`}
+                        onClick={() => setCreateFlowTpl(tplKey)}
+                      >
+                        <strong style={{ fontSize: 13 }}>{title}</strong>
+                        <span className="rk-section-label">{desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="rk-flow-dialog-foot">
+                  <button type="button" className="rk-btn" onClick={() => setCreateFlowOpen(false)}>
+                    取消
+                  </button>
+                  <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleConfirmCreateFlow()}>
+                    创建并进入画布
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Delete Flow Confirmation Modal */}
+          {deleteFlowTarget && (
+            <div className="rk-modal-backdrop" onClick={() => setDeleteFlowTarget(null)}>
+              <div className="rk-flow-dialog" style={{ width: 400 }} onClick={(e) => e.stopPropagation()}>
+                <div className="rk-flow-dialog-title">确认删除流程</div>
+                <p className="rk-section-label">
+                  确定要删除流程「{deleteFlowTarget.name}」（<span className="font-mono">{deleteFlowTarget.slug}</span>）吗？已保存的版本定义将被移除且不可恢复。
+                </p>
+                <div className="rk-flow-dialog-foot">
+                  <button type="button" className="rk-btn" onClick={() => setDeleteFlowTarget(null)}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="rk-btn-danger"
+                    disabled={busy}
+                    onClick={() => void handleDeleteWorkflowConfirm()}
+                  >
+                    确认删除
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================= FLOWS LEVEL 2: FULL-WIDTH REACT FLOW CANVAS ================= */}
+      {flowStage === 'canvas' && (
+        <>
+          <div className="rk-flow-canvas-bar">
+            <div className="rk-flow-canvas-bar-left">
+              <button
+                type="button"
+                className="rk-flow-back-btn"
+                onClick={() => {
+                  setFlowStage('list');
+                  setFlowSubtab('list');
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="M19 12H5m6-6-6 6 6 6" />
+                </svg>
+                <span>流程列表</span>
+              </button>
+              <input
+                className="rk-flow-name-inline"
+                value={dsl.metadata.name ?? ''}
+                aria-label="流程名称"
+                onChange={(e) => {
+                  const next = { ...dsl, metadata: { ...dsl.metadata, name: e.target.value } };
+                  setDsl(next);
+                  setYamlText(dslToYamlText(next));
+                }}
+                placeholder="流程名称"
+              />
+              <span className="font-mono rk-truncate" style={{ fontSize: 12, color: 'var(--text-secondary)', maxWidth: 160 }}>
+                {dsl.metadata.slug}
               </span>
-              <button type="button" className="rk-btn-ghost-sm" onClick={() => setTab('teammates')}>
-                + 新建
+              <span className={activeWorkflow?.status === 'published' ? 'rk-pill-ok' : 'rk-pill'}>
+                {activeWorkflow?.status === 'published' ? '已发布' : '草稿'} · v{activeWorkflow?.version ?? dsl.metadata.version}
+              </span>
+              <button
+                type="button"
+                className={showSettingsDrawer ? 'rk-btn-solid' : 'rk-btn-outline'}
+                title="配置入参、版本历史与项目上下文工程策略"
+                onClick={() => setShowSettingsDrawer((v) => !v)}
+              >
+                参数·上下文 ▾
+              </button>
+              {dslUndoStack.length > 0 && (
+                <button type="button" className="rk-btn-ghost-sm" onClick={handleUndoDsl}>
+                  撤销 ({dslUndoStack.length})
+                </button>
+              )}
+              {notice && <span className="rk-wf-notice rk-truncate">{notice}</span>}
+            </div>
+
+            <div className="rk-wf-toolbar-group">
+              <button type="button" className="rk-btn-ghost-sm" title="按拓扑层次自动整理画布节点" onClick={handleAutoLayout}>
+                整理布局
+              </button>
+              <button type="button" className="rk-btn-ghost-sm" onClick={() => setShowYamlPane((v) => !v)}>
+                {showYamlPane ? '隐藏 YAML' : 'YAML'}
+              </button>
+              {testRunning && activeRunDetail ? (
+                <button type="button" className="rk-btn-danger" disabled={busy} onClick={() => void handleCancelActiveRun()}>
+                  ■ 停止
+                </button>
+              ) : (
+                <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleTestRunDraft()}>
+                  ▶ 试跑
+                </button>
+              )}
+              <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleSaveWorkflow(false)}>
+                保存草稿
+              </button>
+              <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleSaveWorkflow(true)}>
+                {lastTestRun?.run.status === 'succeeded' ? '✓ 验真发布' : '发布'}
+              </button>
+              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleRunWorkflow()}>
+                运行
               </button>
             </div>
-            <div className="rk-wf-palette">
-              {filteredTeammates.length === 0 ? (
-                <div className="rk-sb-empty-hint">暂无匹配伙伴，可在右侧让编排助手按需创建。</div>
-              ) : (
-                filteredTeammates.map((tm) => (
+          </div>
+
+          <div className="rk-wf-designer">
+            {/* Left Palette: Reusable Sub-Flows + Teammate Pool + Standard Nodes */}
+            <aside className="rk-wf-left-rail">
+              <input
+                className="rk-field"
+                placeholder="搜索节点或伙伴…"
+                value={leftSearch}
+                onChange={(e) => setLeftSearch(e.target.value)}
+              />
+
+              <div className="rk-section-label">基础控制与卡关节点</div>
+              <div className="rk-wf-palette">
+                {PALETTE_ITEMS.map((item) => (
                   <button
-                    key={tm.id}
+                    key={item.label}
                     type="button"
                     className="rk-btn-outline"
-                    style={{ justifyContent: 'space-between', fontSize: 12 }}
-                    title={tm.kind === 'human' ? `点击添加为真人审批节点 (@${tm.slug})` : `点击添加为 AI 伙伴节点 (@${tm.slug})`}
-                    onClick={() => void handleAddTeammateNode(tm)}
+                    style={{ justifyContent: 'flex-start', fontSize: 12.5 }}
+                    onClick={() => handleAddNode(item)}
                   >
-                    <span className="rk-truncate">
-                      {tm.kind === 'human' ? '👤 ' : '🤖 '}
-                      {tm.displayName}
-                    </span>
-                    <span className="font-mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-                      {boundTeammateSlugSet.has(tm.slug) ? '本项目' : tm.kind === 'human' ? '审批' : tm.roleCategory}
-                    </span>
+                    {item.label}
                   </button>
-                ))
-              )}
-            </div>
-
-            <div className="rk-section-label" style={{ marginTop: 6 }}>
-              基础控制与卡关节点
-            </div>
-            <div className="rk-wf-palette">
-              {PALETTE_ITEMS.map((item) => (
-                <button
-                  key={item.label}
-                  type="button"
-                  className="rk-btn-outline"
-                  style={{ justifyContent: 'flex-start', fontSize: 12 }}
-                  onClick={() => handleAddNode(item)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </aside>
-
-          {/* Center React Flow Interactive Canvas + Optional Split YAML Editor */}
-          <div className="rk-wf-canvas-col">
-            {/* Sub-Workflow Drill-Down Breadcrumb (B2.6-A) */}
-            {subWorkflowStack.length > 0 && (
-              <div className="rk-wf-breadcrumb">
-                <div className="rk-capsules">
-                  {subWorkflowStack.map((frame, i) => (
-                    <span key={i}>
-                      <strong>{frame.dsl.metadata.name ?? frame.dsl.metadata.slug}</strong>
-                      <span style={{ margin: '0 6px' }}>›</span>
-                    </span>
-                  ))}
-                  <span className="rk-pill font-mono">
-                    子流程：{dsl.metadata.name ?? dsl.metadata.slug} (v{dsl.metadata.version})
-                  </span>
-                </div>
-                <button type="button" className="rk-btn-outline" onClick={handleReturnFromSubWorkflow}>
-                  ← 返回上层流程
-                </button>
-              </div>
-            )}
-
-            {/* Streamlined Enterprise Toolbar */}
-            <div className="rk-wf-toolbar">
-              <div className="rk-wf-toolbar-group">
-                <input
-                  className="rk-field"
-                  style={{ width: 175 }}
-                  value={dsl.metadata.name ?? ''}
-                  onChange={(e) => {
-                    const next = { ...dsl, metadata: { ...dsl.metadata, name: e.target.value } };
-                    setDsl(next);
-                    setYamlText(dslToYamlText(next));
-                  }}
-                  placeholder="SOP 流程名称"
-                />
-                <button
-                  type="button"
-                  className={showSettingsDrawer ? 'rk-btn-solid' : 'rk-btn-outline'}
-                  title="配置入参、版本历史与项目上下文工程策略"
-                  onClick={() => setShowSettingsDrawer((v) => !v)}
-                >
-                  参数·上下文·v{activeWorkflow?.version ?? dsl.metadata.version}
-                  {activeWorkflow?.lastVerifiedRunId ? ' ✓' : ''} ▾
-                </button>
-                {dslUndoStack.length > 0 && (
-                  <button type="button" className="rk-btn-ghost-sm" onClick={handleUndoDsl}>
-                    撤销 ({dslUndoStack.length})
-                  </button>
-                )}
+                ))}
               </div>
 
-              <div className="rk-wf-toolbar-group">
-                <button type="button" className="rk-btn-ghost-sm" title="按拓扑层次自动整理画布节点" onClick={handleAutoLayout}>
-                  整理布局
+              <div className="rk-approval-head" style={{ marginTop: 6 }}>
+                <span className="rk-section-label">伙伴池 ({filteredTeammates.length})</span>
+                <button type="button" className="rk-btn-ghost-sm" onClick={() => onRequestSection?.('mates')}>
+                  管理
                 </button>
-                <button type="button" className="rk-btn-ghost-sm" onClick={() => setShowYamlPane((v) => !v)}>
-                  {showYamlPane ? '隐藏 YAML' : 'YAML'}
-                </button>
-                {testRunning && activeRunDetail ? (
-                  <button type="button" className="rk-btn-danger" disabled={busy} onClick={() => void handleCancelActiveRun()}>
-                    ■ 停止运行
-                  </button>
+              </div>
+              <div className="rk-wf-palette">
+                {filteredTeammates.length === 0 ? (
+                  <div className="rk-sb-empty-hint">暂无伙伴，可在「伙伴」菜单新建。</div>
                 ) : (
-                  <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleTestRunDraft()}>
-                    ▶ 试跑测试
-                  </button>
+                  filteredTeammates.map((tm) => (
+                    <button
+                      key={tm.id}
+                      type="button"
+                      className="rk-btn-outline"
+                      style={{ justifyContent: 'space-between', fontSize: 12.5 }}
+                      title={tm.kind === 'human' ? `点击添加为真人审批节点 (@${tm.slug})` : `点击添加为 AI 伙伴节点 (@${tm.slug})`}
+                      onClick={() => void handleAddTeammateNode(tm)}
+                    >
+                      <span className="rk-truncate">
+                        {tm.kind === 'human' ? '👤 ' : '🤖 '}
+                        {tm.displayName}
+                      </span>
+                      <span className="font-mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {boundTeammateSlugSet.has(tm.slug) ? '本项目' : tm.kind === 'human' ? '审批' : tm.roleCategory}
+                      </span>
+                    </button>
+                  ))
                 )}
-                <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleSaveWorkflow(false)}>
-                  存草稿
-                </button>
-                <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleSaveWorkflow(true)}>
-                  {lastTestRun?.run.status === 'succeeded' ? '✓ 验真发布' : '保存并发布'}
-                </button>
-                <button type="button" className="rk-btn-ghost-sm" disabled={busy} onClick={() => void handleRunWorkflow()}>
-                  正式运行
-                </button>
               </div>
-            </div>
+
+              {filteredWorkflows.some((wf) => wf.slug !== dsl.metadata.slug) && (
+                <>
+                  <div className="rk-section-label" style={{ marginTop: 6 }}>
+                    嵌入可复用子流程
+                  </div>
+                  <div className="rk-wf-palette">
+                    {filteredWorkflows
+                      .filter((wf) => wf.slug !== dsl.metadata.slug)
+                      .map((wf) => (
+                        <button
+                          key={wf.id}
+                          type="button"
+                          className="rk-btn-outline"
+                          style={{ justifyContent: 'space-between', fontSize: 12 }}
+                          title={`作为子流程节点嵌入 (${wf.slug} v${wf.version})`}
+                          onClick={() => handleAddSubWorkflowNode(wf)}
+                        >
+                          <span className="rk-truncate">+ {wf.name}</span>
+                          <span className="font-mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                            v{wf.version}
+                          </span>
+                        </button>
+                      ))}
+                  </div>
+                </>
+              )}
+            </aside>
+
+            {/* Center React Flow Interactive Canvas + Optional Split YAML Editor */}
+            <div className="rk-wf-canvas-col">
+              {/* Sub-Workflow Drill-Down Breadcrumb (B2.6-A) */}
+              {subWorkflowStack.length > 0 && (
+                <div className="rk-wf-breadcrumb">
+                  <div className="rk-capsules">
+                    {subWorkflowStack.map((frame, i) => (
+                      <span key={i}>
+                        <strong>{frame.dsl.metadata.name ?? frame.dsl.metadata.slug}</strong>
+                        <span style={{ margin: '0 6px' }}>›</span>
+                      </span>
+                    ))}
+                    <span className="rk-pill font-mono">
+                      子流程：{dsl.metadata.name ?? dsl.metadata.slug} (v{dsl.metadata.version})
+                    </span>
+                  </div>
+                  <button type="button" className="rk-btn-outline" onClick={handleReturnFromSubWorkflow}>
+                    ← 返回上层流程
+                  </button>
+                </div>
+              )}
 
             {/* Collapsible SOP Settings: Slug / Structured Inputs / Context Policy / Version History (B2.6-A/C) */}
             {showSettingsDrawer && (
@@ -3032,14 +3659,9 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                       <button
                         type="button"
                         className="rk-btn-ghost-sm"
-                        onClick={() => {
-                          setTmKind('human');
-                          setTmSlug(`approver-${Date.now().toString().slice(-3)}`);
-                          setTmName('新真人审批伙伴');
-                          setTab('teammates');
-                        }}
+                        onClick={() => setTab('teammates')}
                       >
-                        + 新建真人审批伙伴
+                        + 前往伙伴页管理真人审批成员
                       </button>
                     </>
                   )}
@@ -3052,694 +3674,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
             </aside>
           )}
         </div>
-      )}
-
-      {/* ================= TAB 2: LIVE RUNS, HUMAN GATE REJECT-TO-NODE & REPLAY ================= */}
-      {tab === 'runs' && (
-        <div className="rk-wf-runs-layout">
-          <aside className="rk-wf-left-rail">
-            <div className="rk-approval-head">
-              <strong style={{ fontSize: 12.5 }}>运行记录 ({runs.length})</strong>
-              <button type="button" className="rk-btn-ghost-sm" onClick={() => void refreshAll()}>
-                刷新
-              </button>
-            </div>
-            <div className="rk-wf-list">
-              {runs.map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  className={`rk-wf-list-item${activeRunDetail?.run.id === r.id ? ' active' : ''}`}
-                  onClick={() => void loadRunDetail(r.id)}
-                >
-                  <div className="rk-approval-head">
-                    <span className="rk-truncate" style={{ fontWeight: 500, fontSize: 12.5 }}>
-                      {r.isTestRun ? '[试跑] ' : ''}
-                      {r.workflowSlug} v{r.workflowVersion}
-                    </span>
-                    <span className={r.status === 'failed' || r.status === 'waiting_human' ? 'rk-pill-warn' : 'rk-pill-ok'}>
-                      {STEP_STATUS_LABELS[r.status] ?? r.status}
-                    </span>
-                  </div>
-                  <div className="rk-orca-worker-meta font-mono tabular-nums">
-                    <span>{r.id.slice(-8)}</span>
-                    <span>${microsToUsd(r.spentMicros).toFixed(4)}</span>
-                    {r.parentRunId && <span>Replay</span>}
-                  </div>
-                </button>
-              ))}
-              {runs.length === 0 && <div className="rk-sb-empty-hint">暂无运行记录，请先在画布中「试跑测试」或正式运行。</div>}
-            </div>
-          </aside>
-
-          <div className="rk-wf-run-detail">
-            {activeRunDetail ? (
-              <>
-                <div className="rk-flat-card">
-                  <div className="rk-approval-head">
-                    <div>
-                      <strong>
-                        {activeRunDetail.run.isTestRun ? '[草稿试跑] ' : ''}
-                        {activeRunDetail.run.workflowSlug} v{activeRunDetail.run.workflowVersion}
-                      </strong>
-                      <span className="rk-pill font-mono" style={{ marginLeft: 8 }}>
-                        {activeRunDetail.run.id}
-                      </span>
-                    </div>
-                    <div className="rk-capsules">
-                      {onBorrowWorkspace && (
-                        <button
-                          type="button"
-                          className="rk-btn-outline"
-                          onClick={() => onBorrowWorkspace(activeRunDetail.run.workingDir, activeRunDetail.run.id)}
-                        >
-                          借用工作区微调
-                        </button>
-                      )}
-                      {(activeRunDetail.run.status === 'failed' || activeRunDetail.run.status === 'cancelled') && (
-                        <button
-                          type="button"
-                          className="rk-btn-solid"
-                          disabled={busy}
-                          onClick={async () => {
-                            setBusy(true);
-                            try {
-                              const next = await invokeRpc<{ run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] }>(
-                                'workflow-orchestrator.resumeRun',
-                                { runId: activeRunDetail.run.id, recoverCancelledSiblings: true },
-                              );
-                              setActiveRunDetail(next);
-                              await refreshAll();
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                        >
-                          断点续跑
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="rk-orca-worker-meta font-mono tabular-nums">
-                    <span>状态: {activeRunDetail.run.status}</span>
-                    <span>花费: ${microsToUsd(activeRunDetail.run.spentMicros).toFixed(4)}</span>
-                    <span>工作区: {activeRunDetail.run.workingDir}</span>
-                    {activeRunDetail.run.parentRunId && <span>父运行: {activeRunDetail.run.parentRunId}</span>}
-                  </div>
-                  {activeRunDetail.run.error && <div className="rk-orca-error-banner">{activeRunDetail.run.error}</div>}
-                  {activeRunDetail.run.previewUrls.length > 0 && (
-                    <div className="rk-capsules">
-                      <span className="rk-section-label" style={{ margin: 0 }}>
-                        Preview 产物直通沙箱：
-                      </span>
-                      {activeRunDetail.run.previewUrls.map((url) => (
-                        <button
-                          key={url}
-                          type="button"
-                          className="rk-btn-outline font-mono"
-                          onClick={() => (onOpenPreviewUrl ? onOpenPreviewUrl(url) : window.open(url, '_blank', 'noopener'))}
-                        >
-                          打开预览 ↗
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Same-Screen Human Gate Review Evidence + Approve / Reject-to-Node Card */}
-                {activeRunDetail.run.status === 'waiting_human' && (
-                  <GateEvidenceCard
-                    run={activeRunDetail.run}
-                    resolvedApprovers={resolvedApprovers}
-                    evidence={gateEvidence}
-                    loadingEvidence={loadingEvidence}
-                    gateComment={gateComment}
-                    onGateCommentChange={setGateComment}
-                    rejectTargetId={rejectTargetId}
-                    onRejectTargetChange={setRejectTargetId}
-                    busy={busy}
-                    onDecision={(d) => void handleGateAction(d)}
-                    onRefreshEvidence={() => void loadGateEvidence(activeRunDetail.run.id, activeRunDetail.run.pendingGateNodeId)}
-                    {...(onOpenPreviewUrl ? { onOpenPreviewUrl } : {})}
-                    onDrillChildRun={(cid) => void loadRunDetail(cid)}
-                  />
-                )}
-
-                {/* Step Checkpoints + $0 Replay-from-Node */}
-                <div className="rk-section-label">节点检查点时间线 ({activeRunDetail.steps.length})</div>
-                <div className="rk-rp-stack">
-                  {activeRunDetail.steps.map((s) => (
-                    <div key={s.id} className="rk-flat-card">
-                      <div className="rk-approval-head">
-                        <div className="rk-capsules">
-                          <strong>{s.nodeId}</strong>
-                          <span className="rk-pill">{NODE_TYPE_LABELS[s.nodeType]}</span>
-                          <span className={s.status === 'failed' || s.status === 'waiting_human' ? 'rk-pill-warn' : 'rk-pill-ok'}>
-                            {STEP_STATUS_LABELS[s.status] ?? s.status}
-                          </span>
-                          <span className="font-mono tabular-nums" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                            attempt {s.attempt} · ${microsToUsd(s.costMicros).toFixed(4)}
-                            {s.sessionId ? ` · ${s.sessionId.slice(-6)}` : ''}
-                            {s.reusedFromStepId ? ' (复用 Checkpoint $0)' : ''}
-                          </span>
-                        </div>
-                        <div className="rk-capsules">
-                          {s.sessionId && s.status !== 'running' && onOpenSession && (
-                            <button
-                              type="button"
-                              className="rk-btn-ghost-sm"
-                              onClick={() => onOpenSession(s.sessionId!)}
-                            >
-                              查看会话 ↗
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="rk-btn-ghost-sm"
-                            disabled={busy}
-                            onClick={() => void handleReplayNode(s.nodeId)}
-                          >
-                            从此重跑 ($0 复用上游)
-                          </button>
-                        </div>
-                      </div>
-                      {s.sessionId && s.status === 'running' && (
-                        <LiveStepSessionTelemetry
-                          sessionId={s.sessionId}
-                          running
-                          startedAtMs={s.startedAtMs}
-                          {...(subscribeSession ? { subscribeSession } : {})}
-                          {...(onOpenSession ? { onOpenSession } : {})}
-                        />
-                      )}
-                      {s.error && <div className="rk-orca-error-banner">{s.error}</div>}
-                      {s.output !== undefined && (
-                        <pre className="rk-diff-pre font-mono" style={{ maxHeight: 140 }}>
-                          {typeof s.output === 'string' ? s.output : JSON.stringify(s.output, null, 2)}
-                        </pre>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <div className="rk-sb-empty-hint" style={{ padding: 24 }}>
-                从左侧选择一条运行记录查看各节点检查点、Preview 预览与打回/Replay 控制。
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ================= TAB 3: UNIFIED AI & HUMAN TEAMMATES + PROJECT BINDINGS + BLUEPRINTS ================= */}
-      {tab === 'teammates' && (
-        <div className="rk-wf-two-col">
-          <div className="rk-rp-stack">
-            <div className="rk-flat-card">
-              <div className="rk-approval-head">
-                <strong style={{ fontSize: 13 }}>创建 / 更新伙伴（AI 功能伙伴 · 真人审批伙伴）</strong>
-                <div className="rk-capsules">
-                  <button
-                    type="button"
-                    className={tmKind === 'ai' ? 'rk-btn-solid' : 'rk-btn-outline'}
-                    onClick={() => setTmKind('ai')}
-                  >
-                    🤖 AI 伙伴
-                  </button>
-                  <button
-                    type="button"
-                    className={tmKind === 'human' ? 'rk-btn-solid' : 'rk-btn-outline'}
-                    onClick={() => setTmKind('human')}
-                  >
-                    👤 真人伙伴
-                  </button>
-                </div>
-              </div>
-              <div className="rk-form-row">
-                <input
-                  className="rk-field font-mono"
-                  placeholder={tmKind === 'human' ? 'slug (如 zhang-approver)' : 'slug (如 backend-dev)'}
-                  value={tmSlug}
-                  onChange={(e) => setTmSlug(e.target.value)}
-                />
-                <input
-                  className="rk-field"
-                  placeholder={tmKind === 'human' ? '姓名 / 审批称呼' : '伙伴名称'}
-                  value={tmName}
-                  onChange={(e) => setTmName(e.target.value)}
-                />
-              </div>
-
-              {tmKind === 'ai' ? (
-                <>
-                  <div className="rk-form-row">
-                    <select className="rk-field" value={tmRole} onChange={(e) => setTmRole(e.target.value as TeammateRoleCategory)}>
-                      <option value="lead">lead（架构统筹）</option>
-                      <option value="developer">developer（开发）</option>
-                      <option value="reviewer">reviewer（审查）</option>
-                      <option value="tester">tester（测试）</option>
-                      <option value="analyst">analyst（分析）</option>
-                      <option value="cua">cua（视觉验收）</option>
-                      <option value="custom">custom（自定义）</option>
-                    </select>
-                    <select className="rk-field" value={tmHarness} onChange={(e) => setTmHarness(e.target.value as RuntimeKind)}>
-                      <option value="pi">Pi（默认）</option>
-                      <option value="claude-code">Claude Code</option>
-                      <option value="codex">Codex</option>
-                      <option value="opencode">OpenCode</option>
-                    </select>
-                    <select
-                      className="rk-field"
-                      value={tmWorktreeMode}
-                      onChange={(e) => setTmWorktreeMode(e.target.value as TeammateWorktreeMode)}
-                    >
-                      <option value="isolated_worktree">独立 Worktree</option>
-                      <option value="shared_root">共享项目目录</option>
-                    </select>
-                  </div>
-                  <div className="rk-form-row">
-                    <select className="rk-field" value={tmRoute} onChange={(e) => setTmRoute(e.target.value)}>
-                      {availableGroups.map((g) => (
-                        <option key={g} value={g}>
-                          主路由：{g}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="降级链 (如 fast)"
-                      value={tmFallbacks}
-                      onChange={(e) => setTmFallbacks(e.target.value)}
-                    />
-                    <select className="rk-field" value={tmPerm} onChange={(e) => setTmPerm(e.target.value as PermissionMode)}>
-                      <option value="workspace-write">workspace-write</option>
-                      <option value="read-only">read-only</option>
-                      <option value="full-access">full-access</option>
-                    </select>
-                  </div>
-                  <div className="rk-form-row">
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="Wiki 可写路径 (如 wiki/**, wiki/api/**)"
-                      value={tmWikiPaths}
-                      onChange={(e) => setTmWikiPaths(e.target.value)}
-                    />
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="补充自定义 Skill slug（可选）"
-                      value={tmBoundSkills}
-                      onChange={(e) => setTmBoundSkills(e.target.value)}
-                    />
-                  </div>
-                  {installedSkills.length > 0 && (
-                    <div className="rk-wf-field-label">
-                      <span>可视化勾选默认 Skills ({tmSelectedSkills.length})</span>
-                      <div className="rk-chip-picker">
-                        {installedSkills.map((sk) => {
-                          const on = tmSelectedSkills.includes(sk.slug);
-                          return (
-                            <button
-                              key={sk.slug}
-                              type="button"
-                              className={`rk-chip-toggle${on ? ' selected' : ''}`}
-                              onClick={() =>
-                                setTmSelectedSkills((prev) =>
-                                  on ? prev.filter((s) => s !== sk.slug) : [...prev, sk.slug],
-                                )
-                              }
-                            >
-                              {sk.slug}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                  {hostedApps.length > 0 && (
-                    <div className="rk-wf-field-label">
-                      <span>可视化勾选默认 Plugins / 托管应用 ({tmSelectedPlugins.length})</span>
-                      <div className="rk-chip-picker">
-                        {hostedApps.map((app) => {
-                          const on = tmSelectedPlugins.includes(app.slug);
-                          return (
-                            <button
-                              key={app.id}
-                              type="button"
-                              className={`rk-chip-toggle${on ? ' selected' : ''}`}
-                              onClick={() =>
-                                setTmSelectedPlugins((prev) =>
-                                  on ? prev.filter((s) => s !== app.slug) : [...prev, app.slug],
-                                )
-                              }
-                            >
-                              {app.name}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                  <textarea
-                    className="rk-field"
-                    rows={3}
-                    placeholder="伙伴人设、职责范围与输出要求 Prompt…"
-                    value={tmPrompt}
-                    onChange={(e) => setTmPrompt(e.target.value)}
-                  />
-                </>
-              ) : (
-                <>
-                  <div className="rk-form-row">
-                    <input
-                      className="rk-field"
-                      placeholder="岗位/审批职责（如 架构师 / 产品经理）"
-                      value={tmHumanTitle}
-                      onChange={(e) => setTmHumanTitle(e.target.value)}
-                    />
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="成员邮箱或账号（上云后自动绑定）"
-                      value={tmHumanEmail}
-                      onChange={(e) => setTmHumanEmail(e.target.value)}
-                    />
-                    <select
-                      className="rk-field"
-                      value={tmHumanChannel}
-                      onChange={(e) => setTmHumanChannel(e.target.value as 'inbox' | 'im' | 'email')}
-                    >
-                      <option value="inbox">Web/桌面收件箱</option>
-                      <option value="im">企业 IM（Stage D）</option>
-                      <option value="email">邮件提醒</option>
-                    </select>
-                  </div>
-                  <textarea
-                    className="rk-field"
-                    rows={2}
-                    placeholder="该真人审批节点的关注清单或验收标准…"
-                    value={tmPrompt}
-                    onChange={(e) => setTmPrompt(e.target.value)}
-                  />
-                </>
-              )}
-              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleSaveTeammate()}>
-                {projectId ? '保存并绑定到当前项目' : '保存到工作区伙伴池'}
-              </button>
-            </div>
-
-            {projectId && (
-              <>
-                <div className="rk-section-label">本项目参与伙伴 ({projectTeammates.length})</div>
-                {projectTeammates.length === 0 ? (
-                  <div className="rk-sb-empty-hint">当前项目尚未绑定伙伴，可从下方「工作区伙伴池」一键引入或新建。</div>
-                ) : (
-                  projectTeammates.map(({ teammate: t }) => (
-                    <div key={`proj-${t.id}`} className="rk-flat-card">
-                      <div className="rk-approval-head">
-                        <div>
-                          <strong>
-                            {t.kind === 'human' ? '👤 ' : '🤖 '}
-                            {t.displayName}
-                          </strong>{' '}
-                          <span className="rk-pill font-mono">@{t.slug}</span>
-                          <span className="rk-pill-ok" style={{ marginLeft: 4 }}>
-                            {t.kind === 'human' ? '真人审批' : 'AI 伙伴'}
-                          </span>
-                        </div>
-                        <div className="rk-capsules">
-                          <button
-                            type="button"
-                            className="rk-btn-outline"
-                            onClick={() => {
-                              void handleAddTeammateNode(t);
-                              setTab('designer');
-                            }}
-                          >
-                            + 加入画布
-                          </button>
-                          <button
-                            type="button"
-                            className="rk-btn-ghost-sm"
-                            onClick={() => void handleUnbindFromProject(t.slug)}
-                          >
-                            移出项目
-                          </button>
-                        </div>
-                      </div>
-                      <div className="rk-orca-worker-meta font-mono">
-                        <span>{t.kind === 'human' ? (t.humanProfile?.title ?? '审批人') : `${t.defaultHarness}/${t.modelPolicy.primaryRoute}`}</span>
-                        {t.kind === 'ai' && <span>Wiki写: {t.wikiWritePaths.join(', ')}</span>}
-                        {t.kind === 'human' && t.humanProfile?.email && <span>{t.humanProfile.email}</span>}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </>
-            )}
-
-            <div className="rk-section-label">工作区全部伙伴池 ({teammates.length})</div>
-            {teammates.map((t) => (
-              <div key={t.id} className="rk-flat-card">
-                <div className="rk-approval-head">
-                  <div>
-                    <strong>
-                      {t.kind === 'human' ? '👤 ' : '🤖 '}
-                      {t.displayName}
-                    </strong>{' '}
-                    <span className="rk-pill font-mono">@{t.slug} v{t.version}</span>
-                  </div>
-                  <div className="rk-capsules">
-                    {projectId && !boundTeammateSlugSet.has(t.slug) && (
-                      <button type="button" className="rk-btn-solid" onClick={() => void handleBindToProject(t.slug)}>
-                        + 引入本项目
-                      </button>
-                    )}
-                    {t.kind !== 'human' && onStartChatWithTeammate && (
-                      <button type="button" className="rk-btn-outline" onClick={() => onStartChatWithTeammate(t)}>
-                        1v1 对话
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="rk-btn-ghost-sm"
-                      onClick={async () => {
-                        await invokeRpc('identity-team.deleteTeammate', { slugOrId: t.slug });
-                        await refreshAll();
-                      }}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-                <div className="rk-orca-worker-meta font-mono">
-                  <span>{t.kind === 'human' ? 'human' : t.roleCategory}</span>
-                  {t.kind !== 'human' ? (
-                    <>
-                      <span>{t.defaultHarness}/{t.modelPolicy.primaryRoute}</span>
-                      <span>Wiki: {t.wikiWritePaths.join(', ')}</span>
-                    </>
-                  ) : (
-                    <span>{t.humanProfile?.email || '本地代审 · 上云自动路由'}</span>
-                  )}
-                </div>
-                {t.personaPrompt && <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t.personaPrompt}</div>}
-              </div>
-            ))}
-          </div>
-
-          <div className="rk-rp-stack">
-            <div className="rk-flat-card">
-              <strong style={{ fontSize: 13 }}>创建 / 更新 Orca 班底蓝图（TeamBlueprint）</strong>
-              <div className="rk-form-row">
-                <input className="rk-field font-mono" placeholder="slug" value={bpSlug} onChange={(e) => setBpSlug(e.target.value)} />
-                <input className="rk-field" placeholder="班底名称" value={bpName} onChange={(e) => setBpName(e.target.value)} />
-              </div>
-              <input
-                className="rk-field font-mono"
-                placeholder="Lead 伙伴 slug（可选）"
-                value={bpLeadSlug}
-                onChange={(e) => setBpLeadSlug(e.target.value)}
-              />
-              <input
-                className="rk-field font-mono"
-                placeholder="成员配置：slug:数量:worktreeMode（逗号分隔）"
-                value={bpMembersText}
-                onChange={(e) => setBpMembersText(e.target.value)}
-              />
-              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleSaveBlueprint()}>
-                保存班底蓝图
-              </button>
-            </div>
-
-            <div className="rk-section-label">可复用班底蓝图 ({blueprints.length})</div>
-            {blueprints.map((bp) => (
-              <div key={bp.id} className="rk-flat-card">
-                <div className="rk-approval-head">
-                  <div>
-                    <strong>{bp.name}</strong>{' '}
-                    <span className="rk-pill font-mono">{bp.slug} v{bp.version}</span>
-                  </div>
-                  <div className="rk-capsules">
-                    {onLaunchBlueprintInOrca && (
-                      <button type="button" className="rk-btn-solid" onClick={() => onLaunchBlueprintInOrca(bp)}>
-                        一键拉起 Orca
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="rk-btn-ghost-sm"
-                      onClick={async () => {
-                        await invokeRpc('identity-team.deleteTeamBlueprint', { slugOrId: bp.slug });
-                        await refreshAll();
-                      }}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-                <div className="rk-orca-worker-meta font-mono">
-                  {bp.members.map((m, idx) => (
-                    <span key={idx} className="rk-pill">
-                      {m.teammateSlug} ×{m.count} ({m.worktreeMode ?? 'isolated_worktree'})
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ================= TAB 4: SCHEDULER & WEBHOOK TRIGGERS (B2-03) ================= */}
-      {tab === 'scheduler' && (
-        <div className="rk-wf-two-col">
-          <div className="rk-rp-stack">
-            <div className="rk-flat-card">
-              <strong style={{ fontSize: 13 }}>新建定时调度 / Webhook 触发器</strong>
-              <input className="rk-field" placeholder="调度名称" value={schName} onChange={(e) => setSchName(e.target.value)} />
-              <div className="rk-form-row">
-                <select className="rk-field" value={schTrigger} onChange={(e) => setSchTrigger(e.target.value as ScheduleTriggerKind)}>
-                  <option value="cron">Cron 定时</option>
-                  <option value="interval">固定间隔（秒）</option>
-                  <option value="webhook">Webhook（HMAC-SHA256）</option>
-                  <option value="domain_event">领域事件触发</option>
-                </select>
-                <select
-                  className="rk-field"
-                  value={schPolicy}
-                  onChange={(e) => setSchPolicy(e.target.value as ScheduleConcurrencyPolicy)}
-                >
-                  <option value="skip">防重入：skip（跳过）</option>
-                  <option value="queue">防重入：queue（排队）</option>
-                  <option value="replace">防重入：replace（替换旧跑）</option>
-                </select>
-              </div>
-              {schTrigger === 'cron' && (
-                <input className="rk-field font-mono" placeholder="Cron 表达式（如 0 9 * * 1-5）" value={schCron} onChange={(e) => setSchCron(e.target.value)} />
-              )}
-              {schTrigger === 'interval' && (
-                <input className="rk-field font-mono" placeholder="间隔秒数（≥60）" value={schIntervalSec} onChange={(e) => setSchIntervalSec(e.target.value)} />
-              )}
-              {schTrigger === 'webhook' && (
-                <input
-                  className="rk-field font-mono"
-                  type="password"
-                  placeholder="Webhook HMAC Secret（加密存储）"
-                  value={schWebhookSecret}
-                  onChange={(e) => setSchWebhookSecret(e.target.value)}
-                />
-              )}
-              <div className="rk-form-row">
-                <select className="rk-field" value={schAction} onChange={(e) => setSchAction(e.target.value as ScheduleActionKind)}>
-                  <option value="run_workflow">触发 SOP Workflow</option>
-                  <option value="run_agent_turn">触发 Agent 对话巡检</option>
-                  <option value="run_orca_blueprint">触发 Orca 班底</option>
-                </select>
-                <input
-                  className="rk-field font-mono"
-                  placeholder="目标 workflowSlug"
-                  value={schTargetSlug}
-                  onChange={(e) => setSchTargetSlug(e.target.value)}
-                />
-              </div>
-              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleSaveSchedule()}>
-                保存调度规则
-              </button>
-            </div>
-
-            <div className="rk-section-label">已配置调度 ({schedules.length})</div>
-            {schedules.map((s) => (
-              <div key={s.id} className="rk-flat-card">
-                <div className="rk-approval-head">
-                  <div>
-                    <strong>{s.name}</strong>{' '}
-                    <span className={s.enabled ? 'rk-pill-ok' : 'rk-pill'}>{s.enabled ? '启用中' : '已停用'}</span>
-                  </div>
-                  <div className="rk-capsules">
-                    <button
-                      type="button"
-                      className="rk-btn-outline"
-                      onClick={async () => {
-                        const res = await invokeRpc<{ fired: boolean; skippedReason?: string }>('knowledge-memory.scheduleTriggerManual', {
-                          scheduleId: s.id,
-                        });
-                        setNotice(res.fired ? `已手动触发调度「${s.name}」` : `触发被跳过：${res.skippedReason ?? 'duplicate'}`);
-                        await refreshAll();
-                      }}
-                    >
-                      立即试跑
-                    </button>
-                    <button
-                      type="button"
-                      className="rk-btn-ghost-sm"
-                      onClick={async () => {
-                        await invokeRpc('knowledge-memory.scheduleToggle', { scheduleId: s.id, enabled: !s.enabled });
-                        await refreshAll();
-                      }}
-                    >
-                      {s.enabled ? '停用' : '启用'}
-                    </button>
-                    <button
-                      type="button"
-                      className="rk-btn-ghost-sm"
-                      onClick={async () => {
-                        await invokeRpc('knowledge-memory.scheduleDelete', { scheduleId: s.id });
-                        await refreshAll();
-                      }}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-                <div className="rk-orca-worker-meta font-mono">
-                  <span>{s.triggerKind}{s.cronExpr ? `: ${s.cronExpr}` : s.intervalSec ? `: ${s.intervalSec}s` : ''}</span>
-                  <span>policy: {s.concurrencyPolicy}</span>
-                  <span>action: {s.actionKind}</span>
-                </div>
-                {s.triggerKind === 'webhook' && (
-                  <div className="font-mono" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                    Endpoint: POST /hooks/schedule/{s.id} (X-Rakko-Signature: sha256=...)
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-
-          <div className="rk-rp-stack">
-            <div className="rk-section-label">最近调度触发日志 ({scheduleRuns.length})</div>
-            {scheduleRuns.map((sr) => (
-              <div key={sr.id} className="rk-flat-card">
-                <div className="rk-approval-head">
-                  <span className="font-mono" style={{ fontSize: 12 }}>{sr.fireKey}</span>
-                  <span className={sr.status === 'failed' ? 'rk-pill-warn' : 'rk-pill-ok'}>{sr.status}</span>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  {sr.error || sr.resultSummary || sr.triggerSource}
-                </div>
-              </div>
-            ))}
-            {scheduleRuns.length === 0 && <div className="rk-sb-empty-hint">暂无触发记录，可点击左侧「立即试跑」验证。</div>}
-          </div>
-        </div>
+        </>
       )}
     </div>
   );

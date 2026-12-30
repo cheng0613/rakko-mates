@@ -23,9 +23,9 @@ import {
 } from './index.js';
 
 describe('@rakko/contracts', () => {
-  it('generates valid monotonic prefixed ULIDs for all 43 entities', () => {
+  it('generates valid monotonic prefixed ULIDs for all 44 entities', () => {
     const prefixes = Object.values(ID_PREFIXES);
-    expect(prefixes).toHaveLength(43);
+    expect(prefixes).toHaveLength(44);
 
     const fixedTime = 1_760_000_000_000;
     const id1 = createPrefixedId(ID_PREFIXES.session, fixedTime);
@@ -37,8 +37,8 @@ describe('@rakko/contracts', () => {
     expect(prefixedIdSchema(ID_PREFIXES.orcaTeam).safeParse(id1).success).toBe(false);
   });
 
-  it('defines all 21 standard error codes with HTTP metadata and serialization', () => {
-    expect(RAKKO_ERROR_CODES).toHaveLength(21);
+  it('defines all 23 standard error codes with HTTP metadata and serialization', () => {
+    expect(RAKKO_ERROR_CODES).toHaveLength(23);
     for (const code of RAKKO_ERROR_CODES) {
       expect(RAKKO_ERROR_META[code].httpStatus).toBeGreaterThanOrEqual(400);
     }

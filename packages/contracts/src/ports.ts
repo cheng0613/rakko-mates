@@ -57,6 +57,7 @@ export interface ModelGatewayPort {
   listProviderConfigs: PortMethod;
   deleteProviderConfig: PortMethod;
   testProviderConnection: PortMethod;
+  fetchProviderModels: PortMethod;
   createProviderShare: PortMethod;
   revokeProviderShare: PortMethod;
   listReceivedShares: PortMethod;
