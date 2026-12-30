@@ -16,10 +16,10 @@ import {
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('@rakko/design-system', () => {
-  it('defines matching Light/Dark values for all 49 color tokens, 48 size tokens, and 6 motion tokens', () => {
-    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(49);
-    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(48);
-    expect(DESIGN_SYSTEM_MOTION_TOKENS).toHaveLength(6);
+  it('defines matching Light/Dark values for all 51 color tokens, 49 size tokens, and 7 motion tokens', () => {
+    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(51);
+    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(49);
+    expect(DESIGN_SYSTEM_MOTION_TOKENS).toHaveLength(7);
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(LIGHT_TOKENS[token]).toBeTruthy();
       expect(DARK_TOKENS[token]).toBeTruthy();
@@ -44,6 +44,9 @@ describe('@rakko/design-system', () => {
     expect(css).toContain('--tooltip-bg: #383A42;');
     expect(css).toContain('--radius-tooltip: 12px;');
     expect(css).toContain('--motion-transition-tooltip:');
+    expect(css).toContain('--motion-transition-scrubber:');
+    expect(css).toContain('--scrubber-idle:');
+    expect(css).toContain('--size-win-ctrl-w: 132px;');
   });
 
   it('keeps static tokens.css strictly in sync with TS token definitions', () => {

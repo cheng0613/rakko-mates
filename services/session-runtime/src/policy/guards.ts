@@ -8,6 +8,34 @@ export type PermissionVerdict =
   | { decision: 'require_approval'; reason: string; riskLevel: 'high' | 'critical' };
 
 const READ_ONLY_TOOLS = new Set(['read', 'read_file', 'grep', 'glob', 'find', 'ls', 'list_files', 'search']);
+const ALWAYS_READ_ONLY_TOOL_RE =
+  /^(?:read|read_file|grep|glob|find|ls|list_files|search|memory_search|memory_read|wiki_list|wiki_read|wiki_search|ask_user_question_async|rakko_kb_|rakko_asset_list|rakko_asset_get|rakko_context_)/i;
+const EXPLICIT_MUTATING_TOOL_RE =
+  /^(?:write|write_file|edit|edit_file|apply_patch|patch|delete|delete_file|remove|rename|move|mkdir|create_file|multi_edit|replace_file_content|notebook_edit)/i;
+const SHELL_TOOL_RE = /^(?:bash|shell|run_command|exec|terminal|sh|pwsh|powershell)$/i;
+const READ_ONLY_SHELL_CMD_RE =
+  /^\s*(?:pwd|ls|dir|git\s+(?:status|log|diff|branch|show|rev-parse|remote|tag|worktree\s+list)\b|cat|type|head|tail|wc|rg|grep|findstr|which|where|node\s+-v|pnpm\s+-v|npm\s+-v|python\s+--version)\b/i;
+const SHELL_MUTATION_OPERATOR_RE = /(?:>>?|\|\s*tee\b|&&|\|\||;|`|\$\(|\b(?:rm|del|mv|cp|mkdir|rmdir|touch|chmod|chown|sed\s+-i|Set-Content|Out-File|Add-Content|Remove-Item|Move-Item|Copy-Item|New-Item)\b)/i;
+
+/** Determines whether a tool call may modify files/repo state and should trigger on-demand worktree materialization. */
+export function isWorkspaceMutatingToolCall(toolName: string, input: unknown): boolean {
+  const name = toolName.trim();
+  if (!name) return false;
+  if (ALWAYS_READ_ONLY_TOOL_RE.test(name)) return false;
+  if (EXPLICIT_MUTATING_TOOL_RE.test(name)) return true;
+  if (SHELL_TOOL_RE.test(name)) {
+    const cmdText =
+      input && typeof input === 'object' && typeof (input as { command?: unknown }).command === 'string'
+        ? (input as { command: string }).command.trim()
+        : '';
+    if (!cmdText) return true;
+    if (READ_ONLY_SHELL_CMD_RE.test(cmdText) && !SHELL_MUTATION_OPERATOR_RE.test(cmdText)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
 const SENSITIVE_PATH_RE =
   /(?:^|[\\/\s"'`])(?:\.ssh|\.aws|\.kube|\.gnupg|\.env(?:\.[^\\/\s"'`]+)?|master\.key(?:\.dpapi)?|local_access_token|solo\.sqlite|\/etc\/(?:passwd|shadow|sudoers)|id_rsa|id_ed25519)(?:$|[\\/\s"'`])/i;
 const EXTERNAL_WRITE_CMD_RE =

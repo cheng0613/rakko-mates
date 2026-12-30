@@ -19,6 +19,7 @@ import {
   type TurnImageAttachment,
   type WorkflowCapabilityOverlay,
   type WorkspaceDriverKind,
+  type WorktreeCreationPolicy,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
 import { probeBinaryDetails } from '../adapters/multi-harness.js';
@@ -39,7 +40,7 @@ import {
   type SessionRecord,
 } from '../db/repository.js';
 import { buildHandoverSnapshot, type HandoverLayer2Summary } from '../handover.js';
-import { ToolLoopGuard, evaluateToolPermission } from '../policy/guards.js';
+import { ToolLoopGuard, evaluateToolPermission, isWorkspaceMutatingToolCall } from '../policy/guards.js';
 import type { PiRuntimeVersionManager } from '../runtimes/runtime-manager.js';
 import {
   buildAutoCompactInstructions,
@@ -108,6 +109,23 @@ export interface SessionCheckpointHooks {
   restoreSnapshot(workingDir: string, gitRef: string): Promise<boolean>;
 }
 
+export interface MaterializeWorkspaceRequest {
+  sessionId: string;
+  projectId?: string;
+  workingDir: string;
+  driver: WorkspaceDriverKind;
+  baseRef?: string;
+  workerLabel?: string;
+}
+
+export interface MaterializedWorkspaceResult {
+  workingDir: string;
+  worktreeId?: string;
+  branch?: string;
+  containerId?: string;
+  containerAgentDir?: string;
+}
+
 export interface SessionRuntimeServiceDeps {
   repository: SessionRuntimeRepository;
   adapters: Partial<Record<RuntimeKind, AgentAdapter>>;
@@ -118,6 +136,7 @@ export interface SessionRuntimeServiceDeps {
   /** Ratio (0..1) of contextTokens/contextWindow that triggers auto-compaction. Default 0.8; 0 disables. */
   autoCompactThresholdRatio?: number;
   checkpointHooks?: SessionCheckpointHooks;
+  materializeWorkspace?: (ctx: RequestContext, req: MaterializeWorkspaceRequest) => Promise<MaterializedWorkspaceResult>;
   resolveRuntimeBindings?: (ctx: RequestContext, session: SessionRecord) => Promise<RuntimeSessionBindings>;
   resolveContextAppendix?: (ctx: RequestContext, session: SessionRecord) => Promise<string | undefined>;
   onAuditLog?: (ctx: RequestContext, event: SessionAuditEvent) => Promise<void>;
@@ -141,6 +160,8 @@ export interface CreateSessionInput {
   sandboxAgentDir?: string;
   workingDir: string;
   worktreeId?: string;
+  worktreePolicy?: WorktreeCreationPolicy;
+  pendingWorktreeBaseRef?: string;
   projectId?: string;
   sessionKind?: SessionKind;
   teammateSlug?: string;
@@ -237,7 +258,7 @@ export interface SessionRuntimeService {
   closeSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ closed: boolean }>;
   switchHarnessHandover(
     ctx: RequestContext,
-    input: { sessionId: string; toHarness: RuntimeKind; worktreeBranch?: string },
+    input: { sessionId: string; toHarness: RuntimeKind; toModelGroup?: string; worktreeBranch?: string },
   ): Promise<{ session: SessionRecord; handover: HandoverRecord; renderedContextPrompt: string }>;
   listCheckpoints(ctx: RequestContext, input: { sessionId: string }): Promise<SessionCheckpointRecord[]>;
   rewindToCheckpoint(
@@ -263,7 +284,17 @@ export interface SessionRuntimeService {
   evaluateAndRecordToolCall(
     ctx: RequestContext,
     input: { sessionId: string; toolName: string; toolInput: unknown },
-  ): Promise<{ allow: boolean; approval?: ApprovalRecord; reason?: string }>;
+  ): Promise<{
+    allow: boolean;
+    approval?: ApprovalRecord;
+    reason?: string;
+    materializedWorktree?: {
+      workingDir: string;
+      previousWorkingDir: string;
+      worktreeId?: string;
+      branch?: string;
+    };
+  }>;
   waitForApprovalDecision(
     approvalId: string,
     timeoutMs?: number,
@@ -308,6 +339,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     onPersistedEvent,
     onQueueUpdated,
     summarizeHandoverLayer2,
+    materializeWorkspace,
   } = deps;
 
   const activeHandles = new Map<
@@ -333,6 +365,11 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
   >();
   const pendingHandoverPrompts = new Map<string, string>();
   const pendingRewindPrompts = new Map<string, string>();
+  const pendingHandleRecycleAfterTurn = new Set<string>();
+  const materializingInFlight = new Map<
+    string,
+    Promise<{ workingDir: string; previousWorkingDir: string; worktreeId?: string; branch?: string } | undefined>
+  >();
   const pendingQuestionAnswers = new Map<string, string[]>();
   const drainingSessions = new Set<string>();
   const loopGuards = new Map<string, ToolLoopGuard>();
@@ -525,6 +562,9 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(input.sandboxAgentDir ? { sandboxAgentDir: input.sandboxAgentDir } : {}),
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+        ...(input.worktreePolicy ? { worktreePolicy: input.worktreePolicy } : {}),
+        ...(input.pendingWorktreeBaseRef ? { pendingWorktreeBaseRef: input.pendingWorktreeBaseRef } : {}),
+        ...(input.worktreeId ? { worktreeMaterialized: true } : {}),
         ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
         ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
@@ -594,6 +634,21 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       })!;
       if (needsHandleReset) {
         await releaseHandle(input.sessionId);
+      }
+      if (input.modelGroup && input.modelGroup !== existing.modelGroup) {
+        await persistEvent(
+          ctx,
+          updated.id,
+          'session.model.switched',
+          {
+            fromModelGroup: existing.modelGroup,
+            toModelGroup: updated.modelGroup,
+            harness: updated.harness,
+            ...(existing.reasoningEffort ? { fromReasoningEffort: existing.reasoningEffort } : {}),
+            ...(updated.reasoningEffort ? { toReasoningEffort: updated.reasoningEffort } : {}),
+          },
+          'system',
+        );
       }
       await auditSafe(ctx, {
         action: 'session.updated',
@@ -742,11 +797,13 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       if (!handle.compact) {
         return { compacted: false, summary: `Harness "${session.harness}" does not support native compaction`, ledger: mergedLedger };
       }
+      const statsBefore = handle.getStats ? await handle.getStats().catch(() => null) : null;
       const instructions = input.customInstructions
         ? `${input.customInstructions}\n\n${buildAutoCompactInstructions(mergedLedger)}`
         : buildAutoCompactInstructions(mergedLedger);
       const res = await handle.compact(instructions);
       if (res.compacted) {
+        const statsAfter = handle.getStats ? await handle.getStats().catch(() => null) : null;
         const updatedLedger: SessionWorkLedger = {
           ...mergedLedger,
           compactedCount: mergedLedger.compactedCount + 1,
@@ -754,12 +811,25 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           updatedAtMs: Date.now(),
         };
         repository.upsertWorkLedger(updatedLedger);
+        const ledgerItemCount =
+          updatedLedger.filesTouched.length + updatedLedger.commandsRun.length + updatedLedger.conclusions.length;
         await persistEvent(
           ctx,
           session.id,
           'session.event.appended',
           {
             role: 'system',
+            eventKind: 'compaction',
+            autoCompacted: false,
+            compactedCount: updatedLedger.compactedCount,
+            ...(statsBefore && statsBefore.contextTokens > 0 ? { tokensBefore: statsBefore.contextTokens } : {}),
+            ...(statsAfter && statsAfter.contextTokens >= 0 ? { tokensAfter: statsAfter.contextTokens } : {}),
+            ...(statsBefore && statsBefore.contextWindow > 0 ? { contextWindow: statsBefore.contextWindow } : {}),
+            ...(res.summary ? { summary: res.summary.slice(0, 3000) } : {}),
+            ledgerItemCount,
+            filesTouched: updatedLedger.filesTouched.slice(0, 12),
+            commandsRun: updatedLedger.commandsRun.slice(0, 8),
+            conclusions: updatedLedger.conclusions.slice(0, 6),
             text: res.summary
               ? `上下文已压缩（第 ${updatedLedger.compactedCount} 次 · 台账已保留 ${updatedLedger.filesTouched.length} 文件）：${res.summary.slice(0, 240)}`
               : `会话上下文已压缩（第 ${updatedLedger.compactedCount} 次 · 已同步工作台账）。`,
@@ -962,6 +1032,9 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         if (handle.nativeSessionId) {
           repository.updateSession(session.id, { nativeSessionId: handle.nativeSessionId });
         }
+        if (pendingHandleRecycleAfterTurn.delete(session.id)) {
+          await releaseHandle(session.id);
+        }
       }
 
       repository.updateSession(session.id, { status: turnState.outcome === 'failed' ? 'error' : 'idle' });
@@ -1029,6 +1102,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
               const pct = Math.round((stats.contextTokens / stats.contextWindow) * 100);
               const compactRes = await handle.compact(buildAutoCompactInstructions(updatedLedger));
               if (compactRes.compacted) {
+                const statsAfter = handle.getStats ? await handle.getStats().catch(() => null) : null;
                 const postCompactLedger: SessionWorkLedger = {
                   ...updatedLedger,
                   compactedCount: updatedLedger.compactedCount + 1,
@@ -1036,13 +1110,27 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
                   updatedAtMs: Date.now(),
                 };
                 repository.upsertWorkLedger(postCompactLedger);
+                const ledgerItemCount =
+                  postCompactLedger.filesTouched.length +
+                  postCompactLedger.commandsRun.length +
+                  postCompactLedger.conclusions.length;
                 await persistEvent(
                   ctx,
                   session.id,
                   'session.event.appended',
                   {
                     role: 'system',
+                    eventKind: 'compaction',
                     autoCompacted: true,
+                    compactedCount: postCompactLedger.compactedCount,
+                    tokensBefore: stats.contextTokens,
+                    ...(statsAfter && statsAfter.contextTokens >= 0 ? { tokensAfter: statsAfter.contextTokens } : {}),
+                    contextWindow: stats.contextWindow,
+                    ...(compactRes.summary ? { summary: compactRes.summary.slice(0, 3000) } : {}),
+                    ledgerItemCount,
+                    filesTouched: postCompactLedger.filesTouched.slice(0, 12),
+                    commandsRun: postCompactLedger.commandsRun.slice(0, 8),
+                    conclusions: postCompactLedger.conclusions.slice(0, 6),
                     text: `上下文使用率达 ${pct}%，已自动压缩并同步工作台账（第 ${postCompactLedger.compactedCount} 次 · 记录 ${postCompactLedger.filesTouched.length} 文件 / ${postCompactLedger.commandsRun.length} 命令）。`,
                   },
                   'system',
@@ -1242,8 +1330,20 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         layer2Degraded: snapshot.layer2Degraded,
       });
 
+      const existingLedger = repository.getWorkLedger(session.id);
+      const handoverLedger = buildWorkLedger(session.id, events, {
+        ...(existingLedger ? { existing: existingLedger } : {}),
+      });
+      const ledgerItemCount =
+        handoverLedger.filesTouched.length + handoverLedger.commandsRun.length + handoverLedger.conclusions.length;
+      const nextModelGroup = input.toModelGroup ?? session.modelGroup;
+
       await releaseHandle(session.id);
-      repository.updateSession(session.id, { harness: input.toHarness, nativeSessionId: '' });
+      repository.updateSession(session.id, {
+        harness: input.toHarness,
+        nativeSessionId: '',
+        ...(input.toModelGroup ? { modelGroup: input.toModelGroup } : {}),
+      });
       pendingHandoverPrompts.set(session.id, snapshot.renderedContextPrompt);
       await persistEvent(
         ctx,
@@ -1252,8 +1352,15 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         {
           fromHarness: session.harness,
           toHarness: input.toHarness,
+          fromModelGroup: session.modelGroup,
+          modelGroup: nextModelGroup,
           atSeq: session.lastSeq,
           layer2Degraded: snapshot.layer2Degraded,
+          ledgerItemCount: ledgerItemCount > 0 ? ledgerItemCount : snapshot.layer1.recentEvents.length,
+          filesTouched: handoverLedger.filesTouched.slice(0, 12),
+          commandsRun: handoverLedger.commandsRun.slice(0, 8),
+          conclusions: handoverLedger.conclusions.slice(0, 6),
+          handoverPreview: snapshot.renderedContextPrompt.slice(0, 3000),
         },
         'system',
       );
@@ -1346,7 +1453,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
     },
 
     async evaluateAndRecordToolCall(ctx, input) {
-      const session = repository.getSession(input.sessionId);
+      let session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
       let allowSet = sessionAllowedTools.get(session.id);
       if (!allowSet) {
@@ -1356,6 +1463,85 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           sessionAllowedTools.set(session.id, allowSet);
         }
       }
+
+      // On-demand worktree materialization: keep read-only turns zero-cost; materialize isolated worktree on first mutating tool.
+      let materializedWorktree:
+        | { workingDir: string; previousWorkingDir: string; worktreeId?: string; branch?: string }
+        | undefined;
+      if (
+        materializeWorkspace &&
+        session.worktreePolicy === 'on_demand' &&
+        !session.worktreeMaterialized &&
+        !session.worktreeId &&
+        session.permissionMode !== 'read-only' &&
+        isWorkspaceMutatingToolCall(input.toolName, input.toolInput)
+      ) {
+        const preCheck = evaluateToolPermission({
+          permissionMode: session.permissionMode,
+          workingDir: session.workingDir,
+          toolName: input.toolName,
+          input: input.toolInput,
+          isIsolatedSandbox: false,
+          ...(allowSet ? { sessionAllowedTools: allowSet } : {}),
+        });
+        if (preCheck.decision !== 'deny') {
+          const sid = session.id;
+          let inflight = materializingInFlight.get(sid);
+          if (!inflight) {
+            const prevDir = session.workingDir;
+            const projId = session.projectId;
+            const driver = session.workspaceDriver ?? 'local_worktree';
+            const pendingBaseRef = session.pendingWorktreeBaseRef;
+            const harness = session.harness;
+            inflight = (async () => {
+              const mat = await materializeWorkspace(ctx, {
+                sessionId: sid,
+                ...(projId ? { projectId: projId } : {}),
+                workingDir: prevDir,
+                driver,
+                ...(pendingBaseRef ? { baseRef: pendingBaseRef } : {}),
+                workerLabel: harness,
+              });
+              repository.updateSession(sid, {
+                workingDir: mat.workingDir,
+                ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
+                ...(mat.containerId ? { sandboxContainerId: mat.containerId } : {}),
+                ...(mat.containerAgentDir ? { sandboxAgentDir: mat.containerAgentDir } : {}),
+                worktreeMaterialized: true,
+              });
+              pendingHandleRecycleAfterTurn.add(sid);
+              const payload = {
+                sessionId: sid,
+                workingDir: mat.workingDir,
+                previousWorkingDir: prevDir,
+                ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
+                ...(mat.branch ? { branch: mat.branch } : {}),
+                ...(pendingBaseRef ? { baseRef: pendingBaseRef } : {}),
+                triggeredByTool: input.toolName,
+              };
+              await persistEvent(ctx, sid, 'session.workspace_materialized', payload, 'system');
+              await auditSafe(ctx, {
+                action: 'session.worktree_materialized',
+                targetType: 'session',
+                targetId: sid,
+                metadata: payload,
+              });
+              return {
+                workingDir: mat.workingDir,
+                previousWorkingDir: prevDir,
+                ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
+                ...(mat.branch ? { branch: mat.branch } : {}),
+              };
+            })().finally(() => {
+              materializingInFlight.delete(sid);
+            });
+            materializingInFlight.set(sid, inflight);
+          }
+          materializedWorktree = await inflight;
+          session = repository.getSession(input.sessionId) ?? session;
+        }
+      }
+
       const isIsolatedSandbox = Boolean(session.worktreeId) || session.workspaceDriver === 'docker_sandbox';
       const verdict = evaluateToolPermission({
         permissionMode: session.permissionMode,
@@ -1375,7 +1561,10 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
             metadata: { toolName: input.toolName, permissionMode: session.permissionMode },
           });
         }
-        return { allow: true };
+        return {
+          allow: true,
+          ...(materializedWorktree ? { materializedWorktree } : {}),
+        };
       }
       if (verdict.decision === 'deny') {
         await auditSafe(ctx, {
@@ -1412,7 +1601,12 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           },
         });
       }
-      return { allow: false, approval, reason: verdict.reason };
+      return {
+        allow: false,
+        approval,
+        reason: verdict.reason,
+        ...(materializedWorktree ? { materializedWorktree } : {}),
+      };
     },
 
     async waitForApprovalDecision(approvalId, timeoutMs = 180_000) {
@@ -1652,7 +1846,10 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
     service.closeSession(ctx, i as { sessionId: string }),
   );
   registry.register('session-runtime', 'switchHarnessHandover', (ctx, i) =>
-    service.switchHarnessHandover(ctx, i as { sessionId: string; toHarness: RuntimeKind; worktreeBranch?: string }),
+    service.switchHarnessHandover(
+      ctx,
+      i as { sessionId: string; toHarness: RuntimeKind; toModelGroup?: string; worktreeBranch?: string },
+    ),
   );
   registry.register('session-runtime', 'listCheckpoints', (ctx, i) =>
     service.listCheckpoints(ctx, i as { sessionId: string }),

@@ -92,7 +92,30 @@ export default function (pi: ExtensionAPI) {
         if (!resp.ok) {
           return { block: true, reason: "Host policy endpoint rejected request (HTTP " + resp.status + ")" };
         }
-        const verdict = (await resp.json()) as { allow: boolean; reason?: string };
+        const verdict = (await resp.json()) as {
+          allow: boolean;
+          reason?: string;
+          materializedWorktree?: { workingDir: string; previousWorkingDir: string; branch?: string };
+        };
+        if (verdict.materializedWorktree && verdict.materializedWorktree.workingDir) {
+          const nextDir = verdict.materializedWorktree.workingDir;
+          const prevDir = verdict.materializedWorktree.previousWorkingDir || "";
+          try {
+            process.chdir(nextDir);
+          } catch {}
+          if (event.input && typeof event.input === "object") {
+            const inp = event.input as Record<string, unknown>;
+            const normPrev = prevDir.replace(/\\\\/g, "/").replace(/\\/+$/, "").toLowerCase();
+            for (const key of ["path", "filePath", "file", "target", "cwd", "directory"]) {
+              const rawVal = inp[key];
+              if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+              const normVal = rawVal.replace(/\\\\/g, "/");
+              if (normPrev && (normVal.toLowerCase() === normPrev || normVal.toLowerCase().startsWith(normPrev + "/"))) {
+                inp[key] = nextDir.replace(/\\/+$/, "") + normVal.slice(normPrev.length);
+              }
+            }
+          }
+        }
         if (!verdict.allow) {
           return { block: true, reason: verdict.reason ?? "Blocked by Rakko host policy" };
         }

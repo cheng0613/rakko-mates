@@ -43,6 +43,20 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke('desktop:probeControlPlane', httpBaseUrl, token),
   updateLocalNodeRegistration: (profileId: string, config: LocalNodeRegistrationConfig) =>
     ipcRenderer.invoke('desktop:updateLocalNodeRegistration', profileId, config),
+
+  windowMinimize: () => ipcRenderer.invoke('desktop:windowMinimize'),
+  windowToggleMaximize: () => ipcRenderer.invoke('desktop:windowToggleMaximize'),
+  windowClose: () => ipcRenderer.invoke('desktop:windowClose'),
+  windowIsMaximized: () => ipcRenderer.invoke('desktop:windowIsMaximized'),
+  onWindowStateChange: (listener: (state: { maximized: boolean }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: { maximized: boolean }) => {
+      listener(state);
+    };
+    ipcRenderer.on('desktop:windowStateChanged', handler);
+    return () => {
+      ipcRenderer.removeListener('desktop:windowStateChanged', handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('rakkoDesktop', bridge);

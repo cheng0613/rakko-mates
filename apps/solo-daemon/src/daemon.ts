@@ -580,6 +580,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     runtimeManager: piRuntimeManager,
     managedPiInstalled: Boolean(resolvedPi),
     ...(resolvedPi ? { managedPiVersion: resolvedPi.version } : {}),
+    materializeWorkspace: async (ctx, req) => {
+      const prepared = await workspaceNode.prepareWorkspaceRun(ctx, {
+        ...(req.projectId ? { projectId: req.projectId } : {}),
+        workingDir: req.workingDir,
+        driver: req.driver,
+        useWorktree: true,
+        ...(req.baseRef ? { baseRef: req.baseRef } : {}),
+        ...(req.workerLabel ? { workerLabel: req.workerLabel } : {}),
+      });
+      return {
+        workingDir: prepared.workingDir,
+        ...(prepared.worktreeId ? { worktreeId: prepared.worktreeId } : {}),
+        ...(prepared.branch ? { branch: prepared.branch } : {}),
+        ...(prepared.containerId ? { containerId: prepared.containerId } : {}),
+        ...(prepared.containerAgentDir ? { containerAgentDir: prepared.containerAgentDir } : {}),
+      };
+    },
     resolveRuntimeBindings: async (ctx, session) => {
       const { sessionToken } = await modelGateway.issueSessionToken(ctx, {
         sessionId: session.id,
@@ -1748,13 +1765,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           });
           if (evalRes.allow) {
             res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ allow: true }));
+            res.end(
+              JSON.stringify({
+                allow: true,
+                ...(evalRes.materializedWorktree ? { materializedWorktree: evalRes.materializedWorktree } : {}),
+              }),
+            );
             return;
           }
           if (evalRes.approval) {
             const verdict = await sessionRuntime.waitForApprovalDecision(evalRes.approval.id);
             res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify(verdict));
+            res.end(
+              JSON.stringify({
+                ...verdict,
+                ...(evalRes.materializedWorktree ? { materializedWorktree: evalRes.materializedWorktree } : {}),
+              }),
+            );
             return;
           }
           res.writeHead(200, { 'content-type': 'application/json' });

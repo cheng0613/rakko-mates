@@ -436,6 +436,25 @@ function registerIpcHandlers(): void {
       return profileStore.updateLocalNodeRegistration(profileId, config);
     },
   );
+
+  ipcMain.handle('desktop:windowMinimize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+  });
+  ipcMain.handle('desktop:windowToggleMaximize', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+      return false;
+    }
+    mainWindow.maximize();
+    return true;
+  });
+  ipcMain.handle('desktop:windowClose', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  });
+  ipcMain.handle('desktop:windowIsMaximized', () =>
+    Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()),
+  );
 }
 
 async function createMainWindow(startUrl: string): Promise<BrowserWindow> {
@@ -447,8 +466,10 @@ async function createMainWindow(startUrl: string): Promise<BrowserWindow> {
     minHeight: 640,
     title: 'Rakko Mates',
     icon,
+    frame: process.platform === 'darwin',
+    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
     show: !IS_SMOKE_TEST,
-    backgroundColor: '#f8f6f2',
+    backgroundColor: '#FAFAFA',
     webPreferences: {
       preload: path.join(import.meta.dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -459,6 +480,14 @@ async function createMainWindow(startUrl: string): Promise<BrowserWindow> {
   });
 
   win.setMenuBarVisibility(false);
+
+  const emitWindowState = () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('desktop:windowStateChanged', { maximized: win.isMaximized() });
+    }
+  };
+  win.on('maximize', emitWindowState);
+  win.on('unmaximize', emitWindowState);
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {

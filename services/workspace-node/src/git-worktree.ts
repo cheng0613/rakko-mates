@@ -3,7 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RakkoError } from '@rakko/contracts';
+import {
+  RakkoError,
+  type GitBranchEntry,
+  type GitExistingWorktreeEntry,
+  type GitWorkspaceInspection,
+  type GitWorkspaceSyncStatus,
+} from '@rakko/contracts';
 
 export const DEFAULT_MAX_DIFF_BYTES = 512 * 1024;
 
@@ -402,6 +408,226 @@ export function probeGitRepo(dir: string): { isGit: boolean; defaultBranch?: str
     return { isGit: true, repoRoot, ...(branch ? { defaultBranch: branch } : {}) };
   } catch {
     return { isGit: false };
+  }
+}
+
+function countGitDirtyEntries(dir: string): number {
+  try {
+    const out = runGit(dir, ['status', '--porcelain']);
+    if (!out.trim()) return 0;
+    return out.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** Inspects a repository's linked worktrees, remote/local branches, dirty counts, and remote sync state. */
+export function inspectGitWorkspace(
+  dir: string,
+  managedWorktrees?: ReadonlyArray<{ id: string; path: string }>,
+): GitWorkspaceInspection {
+  const checkedAtMs = Date.now();
+  const empty: GitWorkspaceInspection = {
+    isGit: false,
+    hasRemote: false,
+    syncStatus: 'no_remote',
+    aheadCount: 0,
+    behindCount: 0,
+    existingWorktrees: [],
+    remoteBranches: [],
+    localBranches: [],
+    checkedAtMs,
+  };
+  if (!dir?.trim() || !fs.existsSync(dir)) return empty;
+
+  let probe: { isGit: boolean; defaultBranch?: string; repoRoot?: string };
+  try {
+    probe = probeGitRepo(dir);
+  } catch {
+    return empty;
+  }
+  if (!probe.isGit || !probe.repoRoot) return empty;
+  const repoRoot = probe.repoRoot;
+  const currentBranch = probe.defaultBranch && probe.defaultBranch !== 'HEAD' ? probe.defaultBranch : 'main';
+
+  const managedByPath = new Map<string, string>();
+  for (const wt of managedWorktrees ?? []) {
+    managedByPath.set(normalizePosixPath(wt.path).toLowerCase(), wt.id);
+  }
+
+  // 1. Parse `git worktree list --porcelain` for linked worktrees + dirty count
+  const existingWorktrees: GitExistingWorktreeEntry[] = [];
+  try {
+    const wtOut = runGit(repoRoot, ['worktree', 'list', '--porcelain']);
+    const blocks = wtOut.replace(/\r\n/g, '\n').trim().split(/\n\n+/);
+    for (const block of blocks) {
+      let wtPath = '';
+      let headSha = '';
+      let branch = '';
+      let detached = false;
+      for (const rawLine of block.split('\n')) {
+        const line = rawLine.trim();
+        if (line.startsWith('worktree ')) wtPath = normalizePosixPath(line.slice(9).trim());
+        else if (line.startsWith('HEAD ')) headSha = line.slice(5).trim().slice(0, 8);
+        else if (line.startsWith('branch ')) branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+        else if (line === 'detached') detached = true;
+      }
+      if (!wtPath) continue;
+      const isMain = wtPath.toLowerCase() === repoRoot.toLowerCase();
+      if (isMain) continue;
+      if (!fs.existsSync(wtPath)) continue;
+      const relRaw = path.relative(repoRoot, wtPath).replaceAll('\\', '/');
+      const relPath = relRaw && !relRaw.startsWith('..') ? relRaw : wtPath;
+      const worktreeId = managedByPath.get(wtPath.toLowerCase());
+      existingWorktrees.push({
+        path: wtPath,
+        relPath,
+        branch: branch || (detached ? `detached@${headSha}` : 'HEAD'),
+        ...(headSha ? { commitSha: headSha } : {}),
+        dirtyCount: countGitDirtyEntries(wtPath),
+        isMain: false,
+        ...(worktreeId ? { worktreeId } : {}),
+      });
+    }
+  } catch {
+    // Non-fatal if git worktree list unavailable
+  }
+
+  // 2. Determine origin default remote ref & list remote branches
+  let defaultRemoteRef: string | undefined;
+  try {
+    const sym = runGit(repoRoot, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).trim();
+    if (sym && sym.startsWith('origin/')) defaultRemoteRef = sym;
+  } catch {
+    // origin/HEAD not set
+  }
+
+  const remoteBranches: GitBranchEntry[] = [];
+  try {
+    const remOut = runGit(repoRoot, [
+      'for-each-ref',
+      '--sort=-committerdate',
+      '--format=%(refname:short)\t%(objectname:short)',
+      'refs/remotes/origin',
+    ]);
+    for (const line of remOut.split(/\r?\n/)) {
+      const [name, sha] = line.split('\t');
+      if (!name || name === 'origin' || name === 'origin/HEAD') continue;
+      remoteBranches.push({
+        name,
+        isRemote: true,
+        isCurrent: false,
+        isRecommended: false,
+        ...(sha ? { commitSha: sha } : {}),
+      });
+    }
+  } catch {
+    // No remote refs
+  }
+
+  if (!defaultRemoteRef && remoteBranches.length > 0) {
+    defaultRemoteRef =
+      remoteBranches.find((b) => b.name === `origin/${currentBranch}`)?.name ??
+      remoteBranches.find((b) => b.name === 'origin/main')?.name ??
+      remoteBranches.find((b) => b.name === 'origin/master')?.name ??
+      remoteBranches[0]?.name;
+  }
+  if (defaultRemoteRef) {
+    for (const rb of remoteBranches) {
+      if (rb.name === defaultRemoteRef) rb.isRecommended = true;
+    }
+    remoteBranches.sort((a, b) => Number(b.isRecommended) - Number(a.isRecommended));
+  }
+
+  // 3. List local branches
+  const localBranches: GitBranchEntry[] = [];
+  try {
+    const locOut = runGit(repoRoot, [
+      'for-each-ref',
+      '--sort=-committerdate',
+      '--format=%(refname:short)\t%(objectname:short)\t%(HEAD)',
+      'refs/heads',
+    ]);
+    for (const line of locOut.split(/\r?\n/)) {
+      const [name, sha, headFlag] = line.split('\t');
+      if (!name) continue;
+      localBranches.push({
+        name,
+        isRemote: false,
+        isCurrent: headFlag?.trim() === '*' || name === currentBranch,
+        isRecommended: false,
+        ...(sha ? { commitSha: sha } : {}),
+      });
+    }
+  } catch {
+    // No local branches yet (unborn HEAD)
+  }
+
+  // 4. Remote sync status (compare HEAD vs defaultRemoteRef)
+  const hasRemote = remoteBranches.length > 0;
+  let aheadCount = 0;
+  let behindCount = 0;
+  let syncStatus: GitWorkspaceSyncStatus = hasRemote ? 'unknown' : 'no_remote';
+  if (hasRemote && defaultRemoteRef) {
+    try {
+      const counts = runGit(repoRoot, ['rev-list', '--left-right', '--count', `HEAD...${defaultRemoteRef}`]).trim();
+      const parts = counts.split(/\s+/).map((n) => Number.parseInt(n, 10));
+      aheadCount = Number.isFinite(parts[0]) ? Math.max(0, parts[0]!) : 0;
+      behindCount = Number.isFinite(parts[1]) ? Math.max(0, parts[1]!) : 0;
+      if (aheadCount === 0 && behindCount === 0) syncStatus = 'up_to_date';
+      else if (aheadCount === 0 && behindCount > 0) syncStatus = 'behind';
+      else if (aheadCount > 0 && behindCount === 0) syncStatus = 'ahead';
+      else syncStatus = 'diverged';
+    } catch {
+      syncStatus = 'unknown';
+    }
+  }
+
+  return {
+    isGit: true,
+    repoRoot,
+    currentBranch,
+    ...(defaultRemoteRef ? { defaultRemoteRef } : {}),
+    hasRemote,
+    syncStatus,
+    aheadCount,
+    behindCount,
+    existingWorktrees,
+    remoteBranches: remoteBranches.slice(0, 40),
+    localBranches: localBranches.slice(0, 60),
+    checkedAtMs,
+  };
+}
+
+/** Runs `git fetch --prune origin` cleanly and returns fresh inspection metadata. */
+export function fetchGitRemote(
+  dir: string,
+  managedWorktrees?: ReadonlyArray<{ id: string; path: string }>,
+): { ok: boolean; error?: string; inspection: GitWorkspaceInspection } {
+  let probe: { isGit: boolean; defaultBranch?: string; repoRoot?: string } = { isGit: false };
+  try {
+    if (dir && fs.existsSync(dir)) probe = probeGitRepo(dir);
+  } catch {
+    probe = { isGit: false };
+  }
+  if (!probe.isGit || !probe.repoRoot) {
+    return { ok: false, error: '当前目录不是有效的 Git 仓库', inspection: inspectGitWorkspace(dir, managedWorktrees) };
+  }
+  try {
+    execFileSync('git', ['fetch', '--prune', 'origin'], {
+      cwd: probe.repoRoot,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, inspection: inspectGitWorkspace(probe.repoRoot, managedWorktrees) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message.slice(0, 220) : String(err),
+      inspection: inspectGitWorkspace(probe.repoRoot, managedWorktrees),
+    };
   }
 }
 

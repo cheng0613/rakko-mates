@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type MouseEvent } from 'react';
 import {
   microsToUsd,
+  type GitWorkspaceInspection,
   type PermissionMode,
   type ProjectSourceKind,
   type QueuedTurnRecord,
@@ -12,9 +13,12 @@ import {
   type SidebarTagColor,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
+  type WorktreeCreationPolicy,
+  type WorktreePolicyState,
 } from '@rakko/contracts';
 import type { HostShellBridge, StreamEventMessage } from '@rakko/ui-host-sdk';
 import { MarkdownView } from './MarkdownView.js';
+import { NewTaskContextBar, type ContextProjectItem } from './NewTaskContextBar.js';
 import { TurnScrubber, type ScrubberTurnItem } from './TurnScrubber.js';
 
 export interface SessionSummary {
@@ -113,6 +117,23 @@ export interface SessionWorkbenchProps {
   defaultRepoUrl?: string;
   driverCapabilities?: WorkspaceDriverCapability[];
   activeProjectName?: string;
+  activeProjectId?: string | null;
+  availableProjects?: ContextProjectItem[];
+  onSelectProject?: (projectId: string | null) => void;
+  onOpenNewProject?: () => void;
+  gitInspection?: GitWorkspaceInspection | null;
+  gitInspectLoading?: boolean;
+  gitFetching?: boolean;
+  onFetchGitRemote?: () => Promise<void>;
+  worktreePolicyState?: WorktreePolicyState;
+  selectedBaseRef?: string;
+  onSelectBaseRef?: (ref: string) => void;
+  onChangeWorktreePolicy?: (patch: {
+    globalDefault?: WorktreeCreationPolicy;
+    projectOverride?: WorktreeCreationPolicy | null;
+    defaultBaseRef?: string | null;
+  }) => Promise<void>;
+  onDraftWorkingDirChange?: (dir: string) => void;
   worktreeBranch?: string;
   /** B2.7-3: Dialog-first New Project mode + bottom-right local/remote selector + unified @mention roster */
   newProjectMode?: boolean;
@@ -152,6 +173,8 @@ export interface SessionWorkbenchProps {
     reasoningEffort?: ReasoningEffort;
     workingDir: string;
     useWorktree: boolean;
+    worktreePolicy?: WorktreeCreationPolicy;
+    baseRef?: string;
     workspaceDriver?: WorkspaceDriverKind;
     permissionMode: PermissionMode;
     attachments: PromptAttachment[];
@@ -173,7 +196,7 @@ export interface SessionWorkbenchProps {
   onCompactSession?: () => Promise<void>;
   onSteerTurn?: (message: string) => Promise<void>;
   onInterruptTurn?: () => Promise<void>;
-  onSwitchHarness: (toHarness: RuntimeKind) => Promise<void>;
+  onSwitchHarness: (toHarness: RuntimeKind, toModelGroup?: string) => Promise<void>;
   onResolveApproval: (
     approvalId: string,
     decision: 'approved' | 'denied',
@@ -208,6 +231,40 @@ interface ToolStepItem {
   status: 'running' | 'ok' | 'error';
 }
 
+export type TimelineDividerMeta =
+  | {
+      type: 'model_switch';
+      fromModelGroup: string;
+      toModelGroup: string;
+      harness?: string;
+    }
+  | {
+      type: 'handover';
+      fromHarness: string;
+      toHarness: string;
+      modelGroup?: string;
+      atSeq?: number;
+      layer2Degraded?: boolean;
+      ledgerItemCount: number;
+      filesTouched: string[];
+      commandsRun: string[];
+      conclusions: string[];
+      previewText?: string;
+    }
+  | {
+      type: 'compaction';
+      autoCompacted: boolean;
+      tokensBefore?: number;
+      tokensAfter?: number;
+      compactedCount?: number;
+      summary?: string;
+      ledgerItemCount: number;
+      filesTouched: string[];
+      commandsRun: string[];
+      conclusions: string[];
+      fallbackText: string;
+    };
+
 interface RenderedTurn {
   id: string;
   turnId?: string;
@@ -220,6 +277,7 @@ interface RenderedTurn {
   createdAtMs?: number;
   attachments?: Array<{ name: string; mimeType: string }>;
   tools: ToolStepItem[];
+  timeline?: TimelineDividerMeta;
 }
 
 const EFFORT_STEPS: ReadonlyArray<{ key: ReasoningEffort; label: string; rec: string; pct: number }> = [
@@ -316,6 +374,49 @@ export function formatCompactTokens(tokens: number): string {
   return `${safe} tok`;
 }
 
+/** Compact token number without unit suffix, matching Cindy's `518.9k → 70.5k tokens` pill. */
+export function formatTokenCountShort(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2)}M`;
+  if (safe >= 1000) return `${(safe / 1000).toFixed(1)}k`;
+  return `${safe}`;
+}
+
+const PROVIDER_PRETTY_NAMES: Record<string, string> = {
+  google: 'Google Gemini',
+  gemini: 'Google Gemini',
+  'google-gemini': 'Google Gemini',
+  anthropic: 'Anthropic',
+  claude: 'Anthropic',
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  openrouter: 'OpenRouter',
+  ollama: 'Ollama',
+};
+
+/** Resolves a modelGroup or modelId into Cindy's `Provider · model-id` display label. */
+export function formatModelSwitchLabel(
+  modelGroup: string,
+  catalog: readonly ModelCatalogEntry[],
+): string {
+  const trimmed = modelGroup.trim();
+  if (!trimmed) return 'default';
+  const entry =
+    catalog.find((m) => m.modelGroup === trimmed) ?? catalog.find((m) => m.modelId === trimmed);
+  if (!entry) return trimmed;
+  const provKey = entry.providerId.trim().toLowerCase();
+  const provLabel =
+    PROVIDER_PRETTY_NAMES[provKey] ??
+    (entry.providerId && entry.providerId !== 'primary-provider' ? entry.providerId : '');
+  return provLabel ? `${provLabel} · ${entry.modelId}` : entry.modelId;
+}
+
+function toStringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : [];
+}
+
+const LEGACY_COMPACTION_PREFIX = /^(上下文使用率达|上下文已压缩|会话上下文已压缩)/;
+
 export function formatTpsCompact(tps: number): string {
   const safe = Math.max(0, tps);
   return safe >= 10 ? `${Math.round(safe)} tok/s` : `${safe.toFixed(1)} tok/s`;
@@ -402,7 +503,7 @@ const PERMISSION_LABELS: Record<PermissionMode, string> = {
   'full-access': '完全访问',
 };
 
-function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn[] {
+export function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn[] {
   const turns: RenderedTurn[] = [];
   let pendingTools: ToolStepItem[] = [];
 
@@ -438,11 +539,62 @@ function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn[] {
       continue;
     }
 
-    if (ev.topic === 'session.handover.completed') {
+    if (ev.topic === 'session.model.switched') {
+      const fromModelGroup = String(d.fromModelGroup ?? '');
+      const toModelGroup = String(d.toModelGroup ?? '');
       turns.push({
         id: `ev_${ev.seq ?? i}`,
         kind: 'system',
-        text: `已切换执行引擎：${String(d.fromHarness ?? '')} → ${String(d.toHarness ?? '')}`,
+        text: `${fromModelGroup} → ${toModelGroup}`,
+        tools: [],
+        timeline: {
+          type: 'model_switch',
+          fromModelGroup,
+          toModelGroup,
+          ...(typeof d.harness === 'string' ? { harness: d.harness } : {}),
+        },
+      });
+      continue;
+    }
+
+    if (ev.topic === 'session.handover.completed') {
+      const fromHarness = String(d.fromHarness ?? '');
+      const toHarness = String(d.toHarness ?? '');
+      const filesTouched = toStringList(d.filesTouched);
+      const commandsRun = toStringList(d.commandsRun);
+      const conclusions = toStringList(d.conclusions);
+      const rawCount = typeof d.ledgerItemCount === 'number' ? d.ledgerItemCount : 0;
+      const derivedCount = filesTouched.length + commandsRun.length + conclusions.length;
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text: `已从 ${fromHarness} 切换到 ${toHarness}`,
+        tools: [],
+        timeline: {
+          type: 'handover',
+          fromHarness,
+          toHarness,
+          ...(typeof d.modelGroup === 'string' && d.modelGroup ? { modelGroup: d.modelGroup } : {}),
+          ...(typeof d.atSeq === 'number' ? { atSeq: d.atSeq } : {}),
+          ...(typeof d.layer2Degraded === 'boolean' ? { layer2Degraded: d.layer2Degraded } : {}),
+          ledgerItemCount: rawCount > 0 ? rawCount : derivedCount,
+          filesTouched,
+          commandsRun,
+          conclusions,
+          ...(typeof d.handoverPreview === 'string' && d.handoverPreview ? { previewText: d.handoverPreview } : {}),
+        },
+      });
+      continue;
+    }
+
+    if (ev.topic === 'session.workspace_materialized') {
+      const branchLabel = typeof d.branch === 'string' && d.branch ? d.branch : String(d.workingDir ?? '');
+      const rawTool = typeof d.triggeredByTool === 'string' ? d.triggeredByTool : typeof d.triggerTool === 'string' ? d.triggerTool : '';
+      const triggerTool = rawTool ? `（由 ${rawTool} 触发）` : '';
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text: `已按需创建独立副本 worktree：${branchLabel}${triggerTool}`,
         tools: [],
       });
       continue;
@@ -517,10 +669,50 @@ function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn[] {
       continue;
     }
 
+    const rawSystemText = typeof d.error === 'string' ? '' : String(d.text ?? '');
+    const isCompactionEvent =
+      ev.topic === 'session.compacted' ||
+      d.eventKind === 'compaction' ||
+      d.autoCompacted === true ||
+      LEGACY_COMPACTION_PREFIX.test(rawSystemText);
+
+    if (isCompactionEvent && typeof d.error !== 'string') {
+      const filesTouched = toStringList(d.filesTouched);
+      const commandsRun = toStringList(d.commandsRun);
+      const conclusions = toStringList(d.conclusions);
+      const rawCount = typeof d.ledgerItemCount === 'number' ? d.ledgerItemCount : 0;
+      const derivedCount = filesTouched.length + commandsRun.length + conclusions.length;
+      const autoCompacted =
+        d.autoCompacted === true || rawSystemText.startsWith('上下文使用率达');
+      turns.push({
+        id: `ev_${ev.seq ?? i}`,
+        kind: 'system',
+        text: rawSystemText,
+        tools: pendingTools,
+        timeline: {
+          type: 'compaction',
+          autoCompacted,
+          ...(typeof d.tokensBefore === 'number' && d.tokensBefore > 0 ? { tokensBefore: d.tokensBefore } : {}),
+          ...(typeof d.tokensAfter === 'number' && d.tokensAfter >= 0 ? { tokensAfter: d.tokensAfter } : {}),
+          ...(typeof d.compactedCount === 'number' && d.compactedCount > 0
+            ? { compactedCount: d.compactedCount }
+            : {}),
+          ...(typeof d.summary === 'string' && d.summary.trim() ? { summary: d.summary.trim() } : {}),
+          ledgerItemCount: rawCount > 0 ? rawCount : derivedCount,
+          filesTouched,
+          commandsRun,
+          conclusions,
+          fallbackText: rawSystemText,
+        },
+      });
+      pendingTools = [];
+      continue;
+    }
+
     turns.push({
       id: `ev_${ev.seq ?? i}`,
       kind: 'system',
-      text: typeof d.error === 'string' ? '' : String(d.text ?? ''),
+      text: rawSystemText,
       ...(typeof d.error === 'string' ? { error: d.error } : {}),
       tools: pendingTools,
     });
@@ -565,7 +757,7 @@ export function buildScrubberItems(turns: readonly RenderedTurn[], fallbackHarne
   return items;
 }
 
-type OpenPopover = 'plus' | 'perm' | 'collab' | 'model' | 'effort' | 'ws' | 'ledger' | 'new-node' | 'new-mode' | null;
+type OpenPopover = 'plus' | 'perm' | 'collab' | 'model' | 'effort' | 'ws' | 'ledger' | null;
 
 interface LiveRunTelemetry {
   startedAtMs: number;
@@ -588,12 +780,27 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     connected,
     activeSession,
     defaultWorkingDir = '',
-    defaultIsGit = false,
     defaultSourceKind = 'local_dir',
     defaultDriver = 'local_worktree',
-    defaultRepoUrl,
-    driverCapabilities = [],
     activeProjectName,
+    activeProjectId = null,
+    availableProjects = [],
+    onSelectProject,
+    onOpenNewProject,
+    gitInspection = null,
+    gitInspectLoading = false,
+    gitFetching = false,
+    onFetchGitRemote,
+    worktreePolicyState = {
+      globalDefault: 'on_demand',
+      projectOverride: null,
+      effectivePolicy: 'on_demand',
+      defaultBaseRef: null,
+    },
+    selectedBaseRef = '',
+    onSelectBaseRef,
+    onChangeWorktreePolicy,
+    onDraftWorkingDirChange,
     worktreeBranch,
     newProjectMode = false,
     newProjectName = '',
@@ -652,7 +859,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const [modelGroup, setModelGroup] = useState<string>(activeSession?.modelGroup ?? 'standard');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(activeSession?.reasoningEffort ?? 'high');
   const [workingDir, setWorkingDir] = useState<string>(activeSession?.workingDir ?? defaultWorkingDir);
-  const [useWorktree, setUseWorktree] = useState(false);
+  const [draftWorktreePolicy, setDraftWorktreePolicy] = useState<WorktreeCreationPolicy>(
+    worktreePolicyState.globalDefault,
+  );
   const [workspaceDriver, setWorkspaceDriver] = useState<WorkspaceDriverKind>(
     activeSession?.workspaceDriver ?? defaultDriver,
   );
@@ -689,8 +898,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   // Cindy Live Working Trace + Telemetry Card + New-Task Mode State
   const [traceCollapsed, setTraceCollapsed] = useState(false);
   const [expandedThinkingIds, setExpandedThinkingIds] = useState<Record<string, boolean>>({});
+  const [expandedTimelineIds, setExpandedTimelineIds] = useState<Record<string, boolean>>({});
+  const [expandedTimelineDetailIds, setExpandedTimelineDetailIds] = useState<Record<string, boolean>>({});
   const [telemetryPinned, setTelemetryPinned] = useState(false);
-  const [newTaskMode, setNewTaskMode] = useState<'chat' | 'orca' | 'goal'>('chat');
   const [telemetry, setTelemetry] = useState<LiveRunTelemetry | null>(null);
   const streamMetricsRef = useRef<{
     startedAtMs: number;
@@ -717,6 +927,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     setTelemetry(null);
     setTelemetryPinned(false);
     setTraceCollapsed(false);
+    setExpandedTimelineIds({});
+    setExpandedTimelineDetailIds({});
   }, [activeSession?.id]);
 
   // Live elapsed timer & rolling tok/s telemetry while streaming (never resets mid-turn on stats refresh)
@@ -1259,13 +1471,24 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     }
     const toSend = [...attachments];
     setAttachments([]);
+    const resolvedPolicy: WorktreeCreationPolicy = activeProjectId
+      ? worktreePolicyState.effectivePolicy
+      : newProjectMode
+        ? draftWorktreePolicy
+        : defaultSourceKind === 'git_repo'
+          ? 'eager'
+          : 'direct';
+    const resolvedBaseRef =
+      selectedBaseRef || gitInspection?.defaultRemoteRef || gitInspection?.currentBranch || undefined;
     await onSendPrompt({
       prompt: text,
       harness: effectiveHarness,
       modelGroup: effectiveModelGroup,
       reasoningEffort: effectiveEffort,
       workingDir: effectiveWorkingDir.trim(),
-      useWorktree: !activeSession && (useWorktree || defaultSourceKind === 'git_repo'),
+      useWorktree: !activeSession && resolvedPolicy !== 'direct',
+      worktreePolicy: resolvedPolicy,
+      ...(resolvedBaseRef ? { baseRef: resolvedBaseRef } : {}),
       workspaceDriver: activeSession?.workspaceDriver ?? workspaceDriver,
       permissionMode: effectivePermission,
       attachments: toSend,
@@ -1278,9 +1501,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     setOpenPop(null);
     if (activeSession && connected) {
       if (nextHarness !== activeSession.harness) {
-        await onSwitchHarness(nextHarness);
-      }
-      if (onUpdateSession && nextGroup !== activeSession.modelGroup) {
+        await onSwitchHarness(nextHarness, nextGroup !== activeSession.modelGroup ? nextGroup : undefined);
+      } else if (onUpdateSession && nextGroup !== activeSession.modelGroup) {
         await onUpdateSession({ modelGroup: nextGroup });
       }
     }
@@ -1403,18 +1625,6 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     () => buildSparklineSvgPaths(telemetry?.samples ?? [0, 0]),
     [telemetry?.samples],
   );
-
-  const dockerCap = driverCapabilities.find((c) => c.kind === 'docker_sandbox');
-  const dockerReady = dockerCap ? dockerCap.available : false;
-  const newNodePillLabel =
-    newProjectDeployment === 'cloud_ready'
-      ? '远端 · 云端就绪'
-      : workspaceDriver === 'docker_sandbox'
-        ? '本机 · Docker 沙箱'
-        : useWorktree || defaultSourceKind === 'git_repo'
-          ? '本机 · Worktree'
-          : '本机';
-  const newModePillLabel = newTaskMode === 'orca' ? '协同' : newTaskMode === 'goal' ? '目标' : '对话';
 
   const atQueryLower = (atQuery ?? '').toLowerCase();
   const filteredAtWorkflows =
@@ -2257,7 +2467,10 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       style={{ flex: 1, minWidth: 0 }}
                       placeholder="留空自动在默认项目根目录创建独立文件夹并初始化 Git"
                       value={workingDir === '.' ? '' : workingDir}
-                      onChange={(e) => setWorkingDir(e.target.value)}
+                      onChange={(e) => {
+                        setWorkingDir(e.target.value);
+                        onDraftWorkingDirChange?.(e.target.value);
+                      }}
                     />
                     {onPickWorkingDir && (
                       <button
@@ -2265,7 +2478,10 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                         className="rk-btn-outline"
                         onClick={() => {
                           void onPickWorkingDir(workingDir).then((picked) => {
-                            if (picked) setWorkingDir(picked);
+                            if (picked) {
+                              setWorkingDir(picked);
+                              onDraftWorkingDirChange?.(picked);
+                            }
                           });
                         }}
                       >
@@ -2290,179 +2506,26 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 </span>
               </div>
 
-              <div className="rk-new-context-pills">
-                {/* Node & Workspace Mode Pill ("本机 ⌄") */}
-                <div className={`rk-new-pill-wrap${openPop === 'new-node' ? ' open' : ''}`}>
-                  <button
-                    type="button"
-                    className="rk-new-ctx-pill"
-                    title="选择执行节点、工作目录与隔离模式"
-                    onClick={() => setOpenPop((p) => (p === 'new-node' ? null : 'new-node'))}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                      <rect x="2" y="3" width="20" height="14" rx="2" />
-                      <line x1="8" y1="21" x2="16" y2="21" />
-                      <line x1="12" y1="17" x2="12" y2="21" />
-                    </svg>
-                    <span>{newNodePillLabel}</span>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
-                  </button>
-                  {openPop === 'new-node' && (
-                    <div className="rk-new-pill-menu" role="menu">
-                      <div className="rk-pop-group-label">工作目录 / 仓库</div>
-                      <div style={{ padding: '2px 6px 6px', display: 'flex', gap: 6 }}>
-                        <input
-                          className="rk-field font-mono"
-                          style={{ flex: 1, minWidth: 0 }}
-                          aria-label="工作目录"
-                          placeholder="留空自动分配隔离目录"
-                          value={
-                            defaultSourceKind === 'git_repo' && defaultRepoUrl
-                              ? defaultRepoUrl
-                              : workingDir === '.'
-                                ? ''
-                                : workingDir
-                          }
-                          readOnly={defaultSourceKind === 'git_repo'}
-                          onChange={(e) => setWorkingDir(e.target.value)}
-                        />
-                        {onPickWorkingDir && defaultSourceKind !== 'git_repo' && (
-                          <button
-                            type="button"
-                            className="rk-btn-ghost-sm"
-                            onClick={() => {
-                              void onPickWorkingDir(workingDir).then((picked) => {
-                                if (picked) setWorkingDir(picked);
-                              });
-                            }}
-                          >
-                            浏览
-                          </button>
-                        )}
-                      </div>
-                      <div className="rk-pop-group-label">执行节点与隔离模式</div>
-                      {defaultSourceKind !== 'git_repo' && (
-                        <button
-                          type="button"
-                          className={`rk-pop-item${workspaceDriver === 'local_worktree' && !useWorktree ? ' selected' : ''}`}
-                          onClick={() => {
-                            setWorkspaceDriver('local_worktree');
-                            setUseWorktree(false);
-                            setOpenPop(null);
-                          }}
-                        >
-                          <span>🖥 本机 · 当前目录</span>
-                          <span className="rk-pop-badge">Solo</span>
-                        </button>
-                      )}
-                      {(defaultIsGit || defaultSourceKind === 'git_repo') && (
-                        <button
-                          type="button"
-                          className={`rk-pop-item${workspaceDriver === 'local_worktree' && (useWorktree || defaultSourceKind === 'git_repo') ? ' selected' : ''}`}
-                          onClick={() => {
-                            setWorkspaceDriver('local_worktree');
-                            setUseWorktree(true);
-                            setOpenPop(null);
-                          }}
-                        >
-                          <span>🌿 本机 · 隔离 Worktree</span>
-                          <span className="rk-pop-badge">推荐</span>
-                        </button>
-                      )}
-                      {(defaultIsGit || defaultSourceKind === 'git_repo') && (
-                        <button
-                          type="button"
-                          className={`rk-pop-item${workspaceDriver === 'docker_sandbox' ? ' selected' : ''}`}
-                          disabled={!dockerReady}
-                          title={dockerCap?.detail ?? '需要本机 Docker Desktop / Engine'}
-                          onClick={() => {
-                            setWorkspaceDriver('docker_sandbox');
-                            setUseWorktree(true);
-                            setOpenPop(null);
-                          }}
-                        >
-                          <span>🐳 Docker 容器沙箱</span>
-                          <span className="rk-pop-badge">{dockerReady ? '就绪' : '未就绪'}</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={`rk-pop-item${newProjectDeployment === 'cloud_ready' ? ' selected' : ''}`}
-                        title="切换为远端 / 云端多租户就绪模式（后期可绑定 GitLab 仓库与云端执行节点）"
-                        onClick={() => {
-                          onNewProjectDeploymentChange?.('cloud_ready');
-                          setOpenPop(null);
-                        }}
-                      >
-                        <span>☁ 远端 · 云端多租户就绪</span>
-                        <span className="rk-pop-badge">Cloud</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Task Mode Pill ("对话 ⌄") */}
-                <div className={`rk-new-pill-wrap${openPop === 'new-mode' ? ' open' : ''}`}>
-                  <button
-                    type="button"
-                    className="rk-new-ctx-pill"
-                    title="切换单会话、Orca 多 Agent 协同或长周期目标"
-                    onClick={() => setOpenPop((p) => (p === 'new-mode' ? null : 'new-mode'))}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                    </svg>
-                    <span>{newModePillLabel}</span>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
-                  </button>
-                  {openPop === 'new-mode' && (
-                    <div className="rk-new-pill-menu" role="menu">
-                      <div className="rk-pop-group-label">任务执行模式</div>
-                      <button
-                        type="button"
-                        className={`rk-pop-item${newTaskMode === 'chat' ? ' selected' : ''}`}
-                        onClick={() => {
-                          setNewTaskMode('chat');
-                          setOpenPop(null);
-                        }}
-                      >
-                        <span>💬 对话</span>
-                        <span className="rk-pop-badge">单会话</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`rk-pop-item${newTaskMode === 'orca' ? ' selected' : ''}`}
-                        onClick={() => {
-                          setNewTaskMode('orca');
-                          setOpenPop(null);
-                          setMicNotice('Orca 多 Agent 协同编排将在 Stage B 接入，当前以单会话启动');
-                          setTimeout(() => setMicNotice(''), 2800);
-                        }}
-                      >
-                        <span>👥 Orca 协同</span>
-                        <span className="rk-pop-badge">Stage B</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`rk-pop-item${newTaskMode === 'goal' ? ' selected' : ''}`}
-                        onClick={() => {
-                          setNewTaskMode('goal');
-                          setOpenPop(null);
-                          setMicNotice('长周期自主目标编排将在 Stage B 接入，当前以单会话启动');
-                          setTimeout(() => setMicNotice(''), 2800);
-                        }}
-                      >
-                        <span>◎ 长周期目标</span>
-                        <span className="rk-pop-badge">Stage B</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
+              <NewTaskContextBar
+                projects={availableProjects}
+                selectedProjectId={activeProjectId}
+                newProjectMode={newProjectMode}
+                newProjectName={newProjectName}
+                onSelectProject={(pid) => onSelectProject?.(pid)}
+                onOpenNewProject={() => onOpenNewProject?.()}
+                gitInspection={gitInspection}
+                gitInspectLoading={gitInspectLoading}
+                gitFetching={gitFetching}
+                {...(onFetchGitRemote ? { onFetchGitRemote } : {})}
+                worktreePolicyState={worktreePolicyState}
+                selectedBaseRef={selectedBaseRef}
+                onSelectBaseRef={(ref) => onSelectBaseRef?.(ref)}
+                onChangeWorktreePolicy={async (patch) => {
+                  await onChangeWorktreePolicy?.(patch);
+                }}
+                draftPolicy={draftWorktreePolicy}
+                onDraftPolicyChange={setDraftWorktreePolicy}
+              />
             </div>
 
             {composerBoxNode}
@@ -2758,6 +2821,311 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 }
 
                 if (turn.kind === 'system') {
+                  if (turn.timeline) {
+                    const tl = turn.timeline;
+
+                    if (tl.type === 'model_switch') {
+                      const fromLabel = formatModelSwitchLabel(tl.fromModelGroup, modelCatalog);
+                      const toLabel = formatModelSwitchLabel(tl.toModelGroup, modelCatalog);
+                      return (
+                        <div key={turn.id} className="rk-timeline-block" role="status">
+                          <div className="rk-timeline-divider">
+                            <span className="rk-timeline-line" aria-hidden="true" />
+                            <span className="rk-timeline-pill">
+                              <svg className="rk-timeline-pill-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M17 4l4 4-4 4" />
+                                <path d="M21 8H7" />
+                                <path d="M7 20l-4-4 4-4" />
+                                <path d="M3 16h14" />
+                              </svg>
+                              <span>
+                                {fromLabel} → {toLabel}
+                              </span>
+                            </span>
+                            <span className="rk-timeline-line" aria-hidden="true" />
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (tl.type === 'handover') {
+                      const isOpen = Boolean(expandedTimelineIds[turn.id]);
+                      const isDetailOpen = Boolean(expandedTimelineDetailIds[turn.id]);
+                      const fromName =
+                        HARNESS_DISPLAY[tl.fromHarness as RuntimeKind]?.name ?? tl.fromHarness;
+                      const toName =
+                        HARNESS_DISPLAY[tl.toHarness as RuntimeKind]?.name ?? tl.toHarness;
+                      const modelEntry = tl.modelGroup
+                        ? modelCatalog.find((m) => m.modelGroup === tl.modelGroup)
+                        : undefined;
+                      const modelShort = modelEntry?.modelId ?? tl.modelGroup ?? '';
+                      const files = tl.filesTouched.length > 0 ? tl.filesTouched : workLedger?.filesTouched ?? [];
+                      const cmds = tl.commandsRun.length > 0 ? tl.commandsRun : workLedger?.commandsRun ?? [];
+                      const notes = tl.conclusions.length > 0 ? tl.conclusions : workLedger?.conclusions ?? [];
+                      const itemCount =
+                        tl.ledgerItemCount > 0 ? tl.ledgerItemCount : files.length + cmds.length + notes.length;
+
+                      return (
+                        <div key={turn.id} className="rk-timeline-block" role="region" aria-label="引擎交接记录">
+                          <div className="rk-timeline-divider">
+                            <span className="rk-timeline-line" aria-hidden="true" />
+                            <button
+                              type="button"
+                              className={`rk-timeline-pill clickable${isOpen ? ' open' : ''}`}
+                              aria-expanded={isOpen}
+                              onClick={() =>
+                                setExpandedTimelineIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                              }
+                            >
+                              <svg className="rk-timeline-pill-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M17 4l4 4-4 4" />
+                                <path d="M21 8H7" />
+                                <path d="M7 20l-4-4 4-4" />
+                                <path d="M3 16h14" />
+                              </svg>
+                              <span>
+                                已从 {fromName} 切换到 {toName}
+                                {modelShort ? (
+                                  <>
+                                    {' '}
+                                    · <span className="font-mono">{modelShort}</span>
+                                  </>
+                                ) : null}
+                                {' · '}已续接原任务，期间记录已压缩
+                              </span>
+                              <svg className="rk-timeline-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="m6 9 6 6 6-6" />
+                              </svg>
+                            </button>
+                            <span className="rk-timeline-line" aria-hidden="true" />
+                          </div>
+
+                          {isOpen && (
+                            <div className="rk-timeline-preview-card">
+                              <div className="rk-timeline-preview-head">
+                                <span className="rk-timeline-preview-title tabular-nums">
+                                  工作记录 · {itemCount} 项
+                                </span>
+                                {tl.atSeq !== undefined && (
+                                  <span className="rk-timeline-preview-meta font-mono">
+                                    seq #{tl.atSeq}
+                                    {tl.layer2Degraded ? ' · L1 快速交接' : ''}
+                                  </span>
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                className={`rk-timeline-disclosure${isDetailOpen ? ' open' : ''}`}
+                                aria-expanded={isDetailOpen}
+                                onClick={() =>
+                                  setExpandedTimelineDetailIds((prev) => ({
+                                    ...prev,
+                                    [turn.id]: !prev[turn.id],
+                                  }))
+                                }
+                              >
+                                <span className="rk-timeline-disclosure-tri" aria-hidden="true">
+                                  ▸
+                                </span>
+                                <span>用于接续对话的交接内容</span>
+                              </button>
+
+                              {isDetailOpen && (
+                                <div className="rk-timeline-detail-body">
+                                  {files.length > 0 && (
+                                    <div className="rk-timeline-detail-group">
+                                      <div className="rk-timeline-detail-label">涉及文件 ({files.length})</div>
+                                      <div className="rk-timeline-detail-chips">
+                                        {files.slice(0, 8).map((fp) => (
+                                          <span key={fp} className="rk-timeline-chip font-mono">
+                                            {fp}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                  {cmds.length > 0 && (
+                                    <div className="rk-timeline-detail-group">
+                                      <div className="rk-timeline-detail-label">执行命令 ({cmds.length})</div>
+                                      <ul className="rk-timeline-detail-list font-mono">
+                                        {cmds.slice(0, 5).map((cmd) => (
+                                          <li key={cmd}>{cmd}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                  {notes.length > 0 && (
+                                    <div className="rk-timeline-detail-group">
+                                      <div className="rk-timeline-detail-label">关键结论</div>
+                                      <ul className="rk-timeline-detail-list">
+                                        {notes.slice(0, 4).map((note) => (
+                                          <li key={note}>{note}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                  {tl.previewText ? (
+                                    <pre className="rk-timeline-detail-pre font-mono">{tl.previewText}</pre>
+                                  ) : (
+                                    files.length === 0 &&
+                                    cmds.length === 0 &&
+                                    notes.length === 0 && (
+                                      <div className="rk-timeline-preview-brief">
+                                        已完成 {fromName} → {toName} 上下文交接，后续轮次将继续沿用此工作记录。
+                                      </div>
+                                    )
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    // Compaction divider pill (Image 3) + Image-2-style simple expandable preview card
+                    const isOpen = Boolean(expandedTimelineIds[turn.id]);
+                    const isDetailOpen = Boolean(expandedTimelineDetailIds[turn.id]);
+                    const modeTitle = tl.autoCompacted ? '自动压缩' : '手动压缩';
+                    const hasTokenDelta =
+                      typeof tl.tokensBefore === 'number' &&
+                      tl.tokensBefore > 0 &&
+                      typeof tl.tokensAfter === 'number';
+                    const savedTokens =
+                      hasTokenDelta && tl.tokensBefore! > tl.tokensAfter!
+                        ? tl.tokensBefore! - tl.tokensAfter!
+                        : 0;
+                    const files = tl.filesTouched.length > 0 ? tl.filesTouched : workLedger?.filesTouched ?? [];
+                    const cmds = tl.commandsRun.length > 0 ? tl.commandsRun : workLedger?.commandsRun ?? [];
+                    const notes = tl.conclusions.length > 0 ? tl.conclusions : workLedger?.conclusions ?? [];
+                    const itemCount =
+                      tl.ledgerItemCount > 0 ? tl.ledgerItemCount : files.length + cmds.length + notes.length;
+                    const briefPreview = tl.summary
+                      ? tl.summary.length > 160
+                        ? `${tl.summary.slice(0, 160)}…`
+                        : tl.summary
+                      : tl.fallbackText;
+
+                    return (
+                      <div key={turn.id} className="rk-timeline-block" role="region" aria-label="上下文压缩记录">
+                        <div className="rk-timeline-divider">
+                          <span className="rk-timeline-line" aria-hidden="true" />
+                          <button
+                            type="button"
+                            className={`rk-timeline-pill clickable${isOpen ? ' open' : ''}`}
+                            aria-expanded={isOpen}
+                            title="点击展开压缩摘要与工作记录预览"
+                            onClick={() =>
+                              setExpandedTimelineIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                            }
+                          >
+                            <svg className="rk-timeline-pill-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <polygon points="12 2 2 7 12 12 22 7 12 2" />
+                              <polyline points="2 12 12 17 22 12" />
+                              <polyline points="2 17 12 22 22 17" />
+                            </svg>
+                            <span className="tabular-nums">
+                              {modeTitle}
+                              {hasTokenDelta
+                                ? ` · ${formatTokenCountShort(tl.tokensBefore!)} → ${formatTokenCountShort(tl.tokensAfter!)} tokens`
+                                : tl.compactedCount
+                                  ? ` · 第 ${tl.compactedCount} 次`
+                                  : ' · 上下文已压缩'}
+                            </span>
+                            <svg className="rk-timeline-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="m6 9 6 6 6-6" />
+                            </svg>
+                          </button>
+                          <span className="rk-timeline-line" aria-hidden="true" />
+                        </div>
+
+                        {isOpen && (
+                          <div className="rk-timeline-preview-card">
+                            <div className="rk-timeline-preview-head">
+                              <span className="rk-timeline-preview-title tabular-nums">
+                                工作记录 · {itemCount} 项
+                              </span>
+                              <span className="rk-timeline-preview-meta tabular-nums">
+                                {tl.compactedCount ? `第 ${tl.compactedCount} 次压缩` : modeTitle}
+                                {savedTokens > 0 ? ` · 释放 ${formatTokenCountShort(savedTokens)} tokens` : ''}
+                              </span>
+                            </div>
+
+                            {briefPreview && (
+                              <div className="rk-timeline-preview-brief">{briefPreview}</div>
+                            )}
+
+                            <button
+                              type="button"
+                              className={`rk-timeline-disclosure${isDetailOpen ? ' open' : ''}`}
+                              aria-expanded={isDetailOpen}
+                              onClick={() =>
+                                setExpandedTimelineDetailIds((prev) => ({
+                                  ...prev,
+                                  [turn.id]: !prev[turn.id],
+                                }))
+                              }
+                            >
+                              <span className="rk-timeline-disclosure-tri" aria-hidden="true">
+                                ▸
+                              </span>
+                              <span>用于接续对话的压缩内容</span>
+                            </button>
+
+                            {isDetailOpen && (
+                              <div className="rk-timeline-detail-body">
+                                {tl.summary && (
+                                  <div className="rk-timeline-detail-group">
+                                    <div className="rk-timeline-detail-label">压缩摘要</div>
+                                    <pre className="rk-timeline-detail-pre">{tl.summary}</pre>
+                                  </div>
+                                )}
+                                {files.length > 0 && (
+                                  <div className="rk-timeline-detail-group">
+                                    <div className="rk-timeline-detail-label">保留文件台账 ({files.length})</div>
+                                    <div className="rk-timeline-detail-chips">
+                                      {files.slice(0, 10).map((fp) => (
+                                        <span key={fp} className="rk-timeline-chip font-mono">
+                                          {fp}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                                {cmds.length > 0 && (
+                                  <div className="rk-timeline-detail-group">
+                                    <div className="rk-timeline-detail-label">近期命令 ({cmds.length})</div>
+                                    <ul className="rk-timeline-detail-list font-mono">
+                                      {cmds.slice(0, 6).map((cmd) => (
+                                        <li key={cmd}>{cmd}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+                                {notes.length > 0 && (
+                                  <div className="rk-timeline-detail-group">
+                                    <div className="rk-timeline-detail-label">关键结论</div>
+                                    <ul className="rk-timeline-detail-list">
+                                      {notes.slice(0, 5).map((note) => (
+                                        <li key={note}>{note}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+                                {!tl.summary && files.length === 0 && cmds.length === 0 && notes.length === 0 && (
+                                  <div className="rk-timeline-preview-brief">
+                                    {tl.fallbackText || '本次压缩已将历史对话整理为精简上下文。'}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
                   return (
                     <div key={turn.id} className={turn.error ? 'rk-notice rk-notice-error' : 'rk-notice'}>
                       <span>{turn.error ? `执行失败：${turn.error}` : turn.text}</span>
