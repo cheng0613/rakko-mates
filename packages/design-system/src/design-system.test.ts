@@ -46,6 +46,9 @@ describe('@rakko/design-system', () => {
       expect(tokensCss).toContain(`${token}: ${DARK_TOKENS[token]};`);
     }
 
+    // Mechanical guard: form controls must inherit typography & color so Windows Chrome never falls back to SimSun/Arial
+    expect(tokensCss).toMatch(/button,\s*input,\s*select,\s*textarea\s*\{[^}]*font:\s*inherit;[^}]*color:\s*inherit;/s);
+
     // Mechanical guard: every CSS var(--*) referenced by apps/web/src/styles.css must exist in tokens.css
     const webCssPath = path.resolve(pkgRoot, '../../apps/web/src/styles.css');
     if (fs.existsSync(webCssPath)) {

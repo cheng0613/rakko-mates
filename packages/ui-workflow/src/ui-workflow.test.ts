@@ -13,11 +13,13 @@ import {
 describe('@rakko/ui-workflow (B2-04 · UX-04 / SVC-08)', () => {
   it('exports an autonomous ModuleUiManifest with zero cross-UI dependencies', () => {
     expect(UI_WORKFLOW_MANIFEST.moduleId).toBe('ui-workflow');
-    expect(UI_WORKFLOW_MANIFEST.navEntries?.[0]?.id).toBe('workflows');
+    expect(UI_WORKFLOW_MANIFEST.navEntries?.map((e) => e.id)).toEqual(['mates', 'workflows', 'schedules']);
     expect(UI_WORKFLOW_MANIFEST.routes.map((r) => r.path)).toEqual([
+      '/mates',
       '/workflows',
       '/workflows/:slug',
       '/workflows/runs/:runId',
+      '/schedules',
     ]);
     expect(UI_WORKFLOW_MANIFEST.inboxProviders?.[0]?.sourceId).toBe('workflow-human-gate');
   });
