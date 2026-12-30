@@ -587,7 +587,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     bridge,
     connected,
     activeSession,
-    defaultWorkingDir = '.',
+    defaultWorkingDir = '',
     defaultIsGit = false,
     defaultSourceKind = 'local_dir',
     defaultDriver = 'local_worktree',
@@ -1264,7 +1264,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       harness: effectiveHarness,
       modelGroup: effectiveModelGroup,
       reasoningEffort: effectiveEffort,
-      workingDir: effectiveWorkingDir.trim() || '.',
+      workingDir: effectiveWorkingDir.trim(),
       useWorktree: !activeSession && (useWorktree || defaultSourceKind === 'git_repo'),
       workspaceDriver: activeSession?.workspaceDriver ?? workspaceDriver,
       permissionMode: effectivePermission,
@@ -1323,10 +1323,10 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   }`;
 
   const workspaceShortName = (() => {
-    const cleaned = (effectiveWorkingDir || '.').replace(/[\\/]+$/, '');
+    const cleaned = (effectiveWorkingDir || '').replace(/[\\/]+$/, '');
     const dirLabel =
       !cleaned || cleaned === '.'
-        ? activeProjectName || 'rakko-mates'
+        ? activeProjectName || '自动隔离目录'
         : cleaned.split(/[\\/]/).pop() || cleaned;
     if (worktreeBranch) return `${dirLabel} (${worktreeBranch})`;
     return dirLabel;
@@ -2255,8 +2255,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     <input
                       className="rk-field font-mono"
                       style={{ flex: 1, minWidth: 0 }}
-                      placeholder="本地工作目录（默认 .，GitLab 可后期在项目设置绑定）"
-                      value={workingDir}
+                      placeholder="留空自动在默认项目根目录创建独立文件夹并初始化 Git"
+                      value={workingDir === '.' ? '' : workingDir}
                       onChange={(e) => setWorkingDir(e.target.value)}
                     />
                     {onPickWorkingDir && (
@@ -2317,8 +2317,14 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                           className="rk-field font-mono"
                           style={{ flex: 1, minWidth: 0 }}
                           aria-label="工作目录"
-                          placeholder="工作目录"
-                          value={defaultSourceKind === 'git_repo' && defaultRepoUrl ? defaultRepoUrl : workingDir}
+                          placeholder="留空自动分配隔离目录"
+                          value={
+                            defaultSourceKind === 'git_repo' && defaultRepoUrl
+                              ? defaultRepoUrl
+                              : workingDir === '.'
+                                ? ''
+                                : workingDir
+                          }
                           readOnly={defaultSourceKind === 'git_repo'}
                           onChange={(e) => setWorkingDir(e.target.value)}
                         />

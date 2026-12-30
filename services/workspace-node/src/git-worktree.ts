@@ -53,6 +53,92 @@ export function resolveMainRepoRoot(dir: string): string {
   return normalizePosixPath(root);
 }
 
+/**
+ * Ensures a path pattern (e.g. ".rakko-worktrees/") is listed in the repo's private
+ * .git/info/exclude file so project-local worktrees never dirty git status or tracked .gitignore.
+ */
+export function ensureGitInfoExclude(repoRoot: string, pattern: string): void {
+  try {
+    const commonDirRaw = runGit(repoRoot, ['rev-parse', '--git-common-dir']).trim();
+    const absCommon = path.resolve(repoRoot, commonDirRaw);
+    const infoDir = path.join(absCommon, 'info');
+    fs.mkdirSync(infoDir, { recursive: true });
+    const excludeFile = path.join(infoDir, 'exclude');
+    const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+    const lines = existing.split(/\r?\n/).map((l) => l.trim());
+    if (lines.includes(pattern.trim())) return;
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+    fs.writeFileSync(excludeFile, `${existing}${prefix}${pattern.trim()}\n`, 'utf8');
+  } catch {
+    // Non-fatal if .git/info is read-only
+  }
+}
+
+/**
+ * Initializes a brand-new local project directory as a Git repository with an initial commit
+ * so Git Worktree isolation, Diff review, and Checkpoint rewind work from Turn 1.
+ */
+export function initLocalGitRepo(dir: string, projectName?: string): { defaultBranch: string } {
+  const absDir = path.resolve(dir);
+  fs.mkdirSync(absDir, { recursive: true });
+  try {
+    runGit(absDir, ['init', '-b', 'main']);
+  } catch {
+    runGit(absDir, ['init']);
+    try {
+      runGit(absDir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    } catch {
+      // Ignore on older git
+    }
+  }
+  const readmePath = path.join(absDir, 'README.md');
+  if (!fs.existsSync(readmePath)) {
+    fs.writeFileSync(readmePath, `# ${projectName?.trim() || path.basename(absDir)}\n`, 'utf8');
+  }
+  ensureGitInfoExclude(absDir, '.rakko-worktrees/');
+  try {
+    runGit(absDir, ['add', '-A']);
+    runGit(absDir, [
+      '-c',
+      'user.name=Rakko Mates',
+      '-c',
+      'user.email=local@rakko.dev',
+      'commit',
+      '-m',
+      'chore: initialize project workspace',
+    ]);
+  } catch {
+    // Repo already has commits or nothing to commit
+  }
+  let defaultBranch = 'main';
+  try {
+    const b = runGit(absDir, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    if (b && b !== 'HEAD') defaultBranch = b;
+  } catch {
+    // Fallback main
+  }
+  return { defaultBranch };
+}
+
+const WT_ADJECTIVES = ['amber', 'brisk', 'cedar', 'clear', 'crisp', 'lively', 'moss', 'nimble', 'quiet', 'warm'] as const;
+const WT_NOUNS = ['badger', 'falcon', 'harbor', 'lynx', 'meadow', 'otter', 'pine', 'river', 'sparrow', 'swift'] as const;
+
+export function generateReadableWorktreeSlug(label?: string): string {
+  const cleaned = (label ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28);
+  const randHex = crypto.randomBytes(2).toString('hex');
+  if (cleaned && cleaned !== 'dev' && cleaned !== 'solo' && cleaned !== 'worker') {
+    return `${cleaned}-${randHex}`;
+  }
+  const adj = WT_ADJECTIVES[crypto.randomInt(WT_ADJECTIVES.length)]!;
+  const noun = WT_NOUNS[crypto.randomInt(WT_NOUNS.length)]!;
+  return `${adj}-${noun}-${randHex}`;
+}
+
 /** Strict GIT_ASKPASS anti-phishing URL guard (HTTPS only, exact host allowlist). */
 export function validateGitAskpassUrl(rawUrl: string, allowedHosts: readonly string[]): boolean {
   try {

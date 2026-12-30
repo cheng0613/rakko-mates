@@ -37,6 +37,7 @@ import {
   type WorkflowRunRecord,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
+  type WorkspaceStorageOverview,
 } from '@rakko/contracts';
 import type { ThemeMode } from '@rakko/design-system';
 import {
@@ -51,7 +52,6 @@ import { OrcaSplitView } from '@rakko/ui-orca';
 import {
   ProjectSopControlCard,
   WorkflowWorkbench,
-  type WorkflowWorkbenchCounts,
   type WorkflowWorkbenchSection,
   type WorkflowWorkbenchTab,
 } from '@rakko/ui-workflow';
@@ -243,12 +243,6 @@ export function App() {
   const [workflowTargetRunId, setWorkflowTargetRunId] = useState<string>('');
   const [workflowOpenCanvasNonce, setWorkflowOpenCanvasNonce] = useState<number>(0);
   const [workflowsMounted, setWorkflowsMounted] = useState<boolean>(false);
-  const [workflowCounts, setWorkflowCounts] = useState<WorkflowWorkbenchCounts>({
-    flows: 0,
-    mates: 0,
-    enabledSchedules: 0,
-    waitingRuns: 0,
-  });
   const [showInternalSessions, setShowInternalSessions] = useState<boolean>(false);
 
   const isWorkflowSectionView = mainView === 'mates' || mainView === 'flows' || mainView === 'schedules';
@@ -271,7 +265,7 @@ export function App() {
   const [cmdSearchHits, setCmdSearchHits] = useState<SessionSearchHit[]>([]);
 
   // Left Sidebar Resizable + Mini Rail (210..380px, snap <150px -> 64px)
-  const [sbWidth, setSbWidth] = useState(256);
+  const [sbWidth, setSbWidth] = useState(280);
   const [sbMini, setSbMini] = useState(false);
   const [sbResizing, setSbResizing] = useState(false);
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
@@ -323,7 +317,11 @@ export function App() {
   // WS, Daemon & Native Desktop Shell State (Stage C)
   const desktopBridge = useMemo(() => getDesktopBridge(), []);
   const [desktopBoot, setDesktopBoot] = useState<DesktopBootstrap | null>(null);
-  const [settingsInitialSection, setSettingsInitialSection] = useState<'general' | 'providers' | 'shortcuts' | 'about'>('providers');
+  const [storageOverview, setStorageOverview] = useState<WorkspaceStorageOverview | null>(null);
+  const [worktreeActionBusy, setWorktreeActionBusy] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<
+    'general' | 'providers' | 'shortcuts' | 'storage' | 'about'
+  >('general');
   const seenDesktopNotifIdsRef = useRef<Set<string>>(new Set());
   const [wsUrl, setWsUrl] = useState(DEFAULT_WS_URL);
   const [wsToken, setWsToken] = useState(INITIAL_URL_TOKEN);
@@ -485,7 +483,8 @@ export function App() {
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
-  const currentWorkingDir = activeSession?.workingDir ?? activeProject?.rootPath ?? '.';
+  const defaultWorkspaceRoot = storageOverview?.defaultProjectsDir ?? '';
+  const currentWorkingDir = activeSession?.workingDir ?? activeProject?.rootPath ?? (defaultWorkspaceRoot || '.');
   const activeWorktree = activeSession?.worktreeId
     ? worktrees.find((w) => w.id === activeSession.worktreeId) ?? null
     : null;
@@ -1026,24 +1025,41 @@ export function App() {
   };
 
   const refreshMetadata = async (client: RakkoWsClient) => {
-    const [r, l, h, s, aprs, qs, provList, activeProv, projs, wts, audits, appCfg, appInstalls, ctxInfo, drvCaps] =
-      await Promise.all([
-        client.rpc<RouteSummary[]>('model-gateway.listRoutes'),
-        client.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', { limit: 30 }),
-        client.rpc<HarnessOption[]>('session-runtime.listAvailableHarnesses'),
-        client.rpc<SessionSummary[]>('session-runtime.listSessions', { limit: 40 }),
-        client.rpc<PendingApprovalItem[]>('session-runtime.listPendingApprovals'),
-        client.rpc<AsyncQuestionItem[]>('session-runtime.listPendingQuestions'),
-        client.rpc<ProviderSummary[]>('model-gateway.listProviderConfigs'),
-        client.rpc<ProviderSummary | null>('model-gateway.getActiveProviderSummary'),
-        client.rpc<ProjectSummary[]>('workspace-node.listProjects'),
-        client.rpc<WorktreeSummary[]>('workspace-node.listWorktrees'),
-        client.rpc<AuditLogEntry[]>('identity-team.listAuditLogs', { limit: 25 }),
-        client.rpc<{ sandboxOrigin: string }>('app-hosting.getRuntimeConfig').catch(() => ({ sandboxOrigin: '' })),
-        client.rpc<HostedAppInstallSummary[]>('app-hosting.listInstalls').catch(() => []),
-        client.rpc<{ workspaceId: string }>('identity-team.resolveContext').catch(() => null),
-        client.rpc<WorkspaceDriverCapability[]>('workspace-node.getDriverCapabilities').catch(() => []),
-      ]);
+    const [
+      r,
+      l,
+      h,
+      s,
+      aprs,
+      qs,
+      provList,
+      activeProv,
+      projs,
+      wts,
+      audits,
+      appCfg,
+      appInstalls,
+      ctxInfo,
+      drvCaps,
+      storageInfo,
+    ] = await Promise.all([
+      client.rpc<RouteSummary[]>('model-gateway.listRoutes'),
+      client.rpc<LedgerSummary[]>('model-gateway.queryUsageLedger', { limit: 30 }),
+      client.rpc<HarnessOption[]>('session-runtime.listAvailableHarnesses'),
+      client.rpc<SessionSummary[]>('session-runtime.listSessions', { limit: 40 }),
+      client.rpc<PendingApprovalItem[]>('session-runtime.listPendingApprovals'),
+      client.rpc<AsyncQuestionItem[]>('session-runtime.listPendingQuestions'),
+      client.rpc<ProviderSummary[]>('model-gateway.listProviderConfigs'),
+      client.rpc<ProviderSummary | null>('model-gateway.getActiveProviderSummary'),
+      client.rpc<ProjectSummary[]>('workspace-node.listProjects'),
+      client.rpc<WorktreeSummary[]>('workspace-node.listWorktrees'),
+      client.rpc<AuditLogEntry[]>('identity-team.listAuditLogs', { limit: 25 }),
+      client.rpc<{ sandboxOrigin: string }>('app-hosting.getRuntimeConfig').catch(() => ({ sandboxOrigin: '' })),
+      client.rpc<HostedAppInstallSummary[]>('app-hosting.listInstalls').catch(() => []),
+      client.rpc<{ workspaceId: string }>('identity-team.resolveContext').catch(() => null),
+      client.rpc<WorkspaceDriverCapability[]>('workspace-node.getDriverCapabilities').catch(() => []),
+      client.rpc<WorkspaceStorageOverview>('workspace-node.getStorageOverview').catch(() => null),
+    ]);
     setRoutes(r);
     setLedger(l);
     setAvailableHarnesses(h);
@@ -1056,24 +1072,18 @@ export function App() {
     setWorktrees(wts);
     setAuditLogs(audits);
     setDriverCapabilities(drvCaps);
+    if (storageInfo) setStorageOverview(storageInfo);
     void refreshOrcaState(client, activeSessionIdRef.current);
     void Promise.all([
       client.rpc<WorkflowRunRecord[]>('workflow-orchestrator.listRuns', { limit: 20 }).catch(() => []),
       client.rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', {}).catch(() => []),
       client.rpc<TeammateRecord[]>('identity-team.listTeammates').catch(() => []),
-      client.rpc<Array<{ enabled: boolean }>>('knowledge-memory.scheduleList').catch(() => []),
-    ]).then(([runList, wfList, tmList, schList]) => {
+    ]).then(([runList, wfList, tmList]) => {
       const waiting = runList.filter((r) => r.status === 'waiting_human');
       setWaitingWfRuns(waiting);
       setRecentWfRuns(runList);
       setMentionWorkflows(wfList);
       setMentionTeammates(tmList);
-      setWorkflowCounts({
-        flows: wfList.length,
-        mates: tmList.length,
-        enabledSchedules: schList.filter((x) => x.enabled).length,
-        waitingRuns: waiting.length,
-      });
     });
     if (!initialDeepLinkDoneRef.current && INITIAL_URL_SESSION_ID) {
       initialDeepLinkDoneRef.current = true;
@@ -1375,11 +1385,12 @@ export function App() {
           deploymentTarget: newProjectDeployment,
         });
       } else {
-        const p = newProjectPath.trim() || '.';
+        const p = newProjectPath.trim();
+        const isExplicitDir = Boolean(p && p !== '.');
         proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
           ...(trimmedName ? { name: trimmedName } : {}),
           sourceKind: 'local_dir',
-          rootPath: p,
+          ...(isExplicitDir ? { rootPath: p } : { createUnderDefaultRoot: true }),
           ...(newProjectRepoUrl.trim() ? { repoUrl: newProjectRepoUrl.trim() } : {}),
           ...(newProjectBranch.trim() ? { defaultBranch: newProjectBranch.trim() } : {}),
           defaultDriver: newProjectDriver,
@@ -1681,22 +1692,23 @@ export function App() {
     let effectiveProject: ProjectSummary | undefined = activeProject ?? undefined;
     let targetSessionId = activeSession?.id ?? '';
 
-    // B2.7-3: Dialog-first New Project — auto-register project, initialize 6-layer LLM Wiki & Project Control Session
+    // B2.7-3 / C2-01: Dialog-first New Project — auto-create under Default Projects Dir if no explicit folder chosen
     if (newProjectDraftMode) {
       try {
-        const cleanRoot = opts.workingDir?.trim() || '.';
+        const rawRoot = opts.workingDir?.trim() ?? '';
+        const isExplicitDir = Boolean(rawRoot && rawRoot !== '.' && rawRoot !== defaultWorkspaceRoot);
         const derivedName =
           newProjectName.trim() ||
           opts.prompt
             .replace(/^@[a-z0-9-]+\s*/i, '')
             .trim()
             .slice(0, 24) ||
-          cleanRoot.split(/[\\/]/).filter(Boolean).pop() ||
+          (isExplicitDir ? rawRoot.split(/[\\/]/).filter(Boolean).pop() : '') ||
           '新项目';
         const proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
           name: derivedName,
           sourceKind: 'local_dir',
-          rootPath: cleanRoot,
+          ...(isExplicitDir ? { rootPath: rawRoot } : { createUnderDefaultRoot: true }),
           defaultDriver: opts.workspaceDriver ?? 'local_worktree',
           preferredMode: 'workflow',
           deploymentTarget: newProjectDeployment,
@@ -1758,7 +1770,7 @@ export function App() {
             {
               slugOrId: matchedWf.slug,
               inputs: { requirement: requirementRest || matchedWf.name },
-              workingDir: opts.workingDir || effectiveProject?.rootPath || '.',
+              workingDir: opts.workingDir || effectiveProject?.rootPath || defaultWorkspaceRoot || '.',
               ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
               async: true,
             },
@@ -1794,7 +1806,7 @@ export function App() {
           title: `${effectiveProject ? `${effectiveProject.name} · ` : ''}@${matchedTm.displayName}`,
           harness: matchedTm.defaultHarness,
           modelGroup: matchedTm.modelPolicy.primaryRoute || opts.modelGroup,
-          workingDir: opts.workingDir || effectiveProject?.rootPath || '.',
+          workingDir: opts.workingDir || effectiveProject?.rootPath || defaultWorkspaceRoot || '.',
           permissionMode: matchedTm.permissionMode,
           teammateSlug: matchedTm.slug,
           ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
@@ -1808,7 +1820,8 @@ export function App() {
       }
     }
 
-    let effectiveDir = opts.workingDir || effectiveProject?.rootPath || '.';
+    const rawEffectiveDir = opts.workingDir?.trim() || effectiveProject?.rootPath || '';
+    let effectiveDir = rawEffectiveDir || defaultWorkspaceRoot || '.';
     let createdWorktreeId: string | undefined;
     let sandboxContainerId: string | undefined;
     let sandboxAgentDir: string | undefined;
@@ -1816,6 +1829,20 @@ export function App() {
       opts.workspaceDriver ?? effectiveProject?.defaultDriver ?? 'local_worktree';
 
     if (!targetSessionId) {
+      // C2-01: Standalone tasks without an explicit project or custom folder get an isolated scratch workspace under _tasks/
+      if (
+        !effectiveProject &&
+        (!rawEffectiveDir || rawEffectiveDir === '.' || rawEffectiveDir === defaultWorkspaceRoot)
+      ) {
+        const allocated = await clientRef.current
+          .rpc<{ workingDir: string; isolated: boolean }>('workspace-node.allocateTaskWorkspace', {
+            titleHint: effectivePrompt.slice(0, 32),
+          })
+          .catch(() => null);
+        if (allocated?.workingDir) {
+          effectiveDir = allocated.workingDir;
+        }
+      }
       const needsPrepare =
         opts.useWorktree || effectiveDriver === 'docker_sandbox' || effectiveProject?.sourceKind === 'git_repo';
       if (needsPrepare) {
@@ -2619,8 +2646,82 @@ export function App() {
     );
   };
 
+  const [accountName, setAccountName] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('rakko_account_name_v1') || 'Rakko · Solo';
+    } catch {
+      return 'Rakko · Solo';
+    }
+  });
+  const handleAccountNameChange = useCallback((next: string) => {
+    setAccountName(next);
+    try {
+      window.localStorage.setItem('rakko_account_name_v1', next);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleMergeActiveWorktree = useCallback(async () => {
+    if (!clientRef.current || wsState !== 'connected' || !activeWorktree || worktreeActionBusy) return;
+    const targetBranch = activeProject?.defaultBranch?.trim() || 'main';
+    setWorktreeActionBusy(true);
+    try {
+      const res = await clientRef.current.rpc<{
+        merged: boolean;
+        targetBranch: string;
+        conflictFiles: string[];
+      }>('workspace-node.mergeWorktree', {
+        worktreeId: activeWorktree.id,
+        targetBranch,
+        strategy: 'merge',
+      });
+      const wts = await clientRef.current.rpc<WorktreeSummary[]>('workspace-node.listWorktrees').catch(() => null);
+      if (wts) setWorktrees(wts);
+      void refreshDiff(activeWorktree.path);
+      if (res.merged) {
+        showToast(`已将 ${activeWorktree.branch} 合并至 ${res.targetBranch}`);
+      } else {
+        showToast(
+          res.conflictFiles.length > 0
+            ? `合并冲突 (${res.conflictFiles.length} 个文件)：${res.conflictFiles.slice(0, 3).join(', ')}`
+            : `未能自动合并至 ${res.targetBranch}，请先提交或处理变更`,
+        );
+      }
+    } catch (err) {
+      showToast(`合并 Worktree 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWorktreeActionBusy(false);
+    }
+  }, [activeProject?.defaultBranch, activeWorktree, refreshDiff, showToast, worktreeActionBusy, wsState]);
+
+  const handleRemoveActiveWorktree = useCallback(async () => {
+    if (!clientRef.current || wsState !== 'connected' || !activeWorktree || worktreeActionBusy) return;
+    if (
+      !window.confirm(
+        `确认清理隔离 Worktree（${activeWorktree.branch}）？\n将释放工作区目录并保留 Git 历史分支（未提交改动请先保存或合并）。`,
+      )
+    ) {
+      return;
+    }
+    setWorktreeActionBusy(true);
+    try {
+      await clientRef.current.rpc('workspace-node.removeWorktree', {
+        worktreeId: activeWorktree.id,
+        deleteBranch: false,
+      });
+      const wts = await clientRef.current.rpc<WorktreeSummary[]>('workspace-node.listWorktrees').catch(() => null);
+      if (wts) setWorktrees(wts);
+      showToast(`已清理 Worktree：${activeWorktree.branch}`);
+    } catch (err) {
+      showToast(`清理 Worktree 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWorktreeActionBusy(false);
+    }
+  }, [activeWorktree, showToast, worktreeActionBusy, wsState]);
+
   const openSettingsPage = useCallback(
-    (initialSec: 'general' | 'providers' | 'shortcuts' | 'about' = 'providers') => {
+    (initialSec: 'general' | 'providers' | 'shortcuts' | 'storage' | 'about' = 'general') => {
       setAvatarMenuPos(null);
       setRpOpen(false);
       setSettingsInitialSection(initialSec);
@@ -2675,9 +2776,12 @@ export function App() {
         setMainView('flows');
       } else if (target.kind === 'settings') {
         const sec =
-          target.section === 'general' || target.section === 'shortcuts' || target.section === 'about'
+          target.section === 'providers' ||
+          target.section === 'shortcuts' ||
+          target.section === 'storage' ||
+          target.section === 'about'
             ? target.section
-            : 'providers';
+            : 'general';
         openSettingsPage(sec);
       } else if (target.kind === 'command_palette') {
         setCmdOpen(true);
@@ -2728,8 +2832,13 @@ export function App() {
           connected={wsState === 'connected'}
           initialSection={settingsInitialSection}
           desktopBoot={desktopBoot}
+          storageOverview={storageOverview}
+          onStorageOverviewChange={setStorageOverview}
           wsUrl={wsUrl}
           wsState={wsState}
+          accountName={accountName}
+          accountId={desktopBoot?.activeProfileId ? `usr_${desktopBoot.activeProfileId}` : 'usr_solo_s0bp'}
+          onAccountNameChange={handleAccountNameChange}
           onDesktopBootChange={(next) => {
             setDesktopBoot(next);
             if (next.activeProfile.wsUrl !== wsUrl && next.activeToken) {
@@ -2823,9 +2932,9 @@ export function App() {
             <button
               type="button"
               className="rk-icon-btn"
-              title="模型路由与供应商设置"
-              aria-label="模型设置"
-              onClick={() => openRightTab('gateway')}
+              title="设置"
+              aria-label="设置"
+              onClick={() => openSettingsPage('general')}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
                 <circle cx="12" cy="12" r="3" />
@@ -2862,7 +2971,6 @@ export function App() {
                   <path d="M16 3.13a4 4 0 0 1 0 7.75" />
                 </svg>
                 <span>伙伴</span>
-                <span className="rk-sb-nav-pill tabular-nums">{workflowCounts.mates}</span>
               </button>
               <button
                 type="button"
@@ -2876,13 +2984,6 @@ export function App() {
                   <path d="M9 7h6M6 10v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2" />
                 </svg>
                 <span>流程</span>
-                {waitingWfRuns.length > 0 ? (
-                  <span className="rk-pill-warn tabular-nums" style={{ marginLeft: 'auto' }}>
-                    {waitingWfRuns.length}
-                  </span>
-                ) : (
-                  <span className="rk-sb-nav-pill tabular-nums">{workflowCounts.flows}</span>
-                )}
               </button>
               <button
                 type="button"
@@ -2894,7 +2995,6 @@ export function App() {
                   <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
                 </svg>
                 <span>知识库</span>
-                <span className="rk-sb-nav-pill tabular-nums">{projects.length}</span>
               </button>
               <button
                 type="button"
@@ -2906,7 +3006,6 @@ export function App() {
                   <polyline points="12 7 12 12 15.5 14" />
                 </svg>
                 <span>定时任务</span>
-                <span className="rk-sb-nav-pill tabular-nums">{workflowCounts.enabledSchedules}</span>
               </button>
               <button
                 type="button"
@@ -2923,7 +3022,6 @@ export function App() {
                   <rect x="14" y="14" width="7" height="7" rx="1.5" />
                 </svg>
                 <span>应用</span>
-                <span className="rk-sb-nav-pill tabular-nums">{hostedInstalls.length}</span>
               </button>
               <button
                 type="button"
@@ -3009,18 +3107,11 @@ export function App() {
                   <span>置顶</span>
                   {secChevronSvg}
                 </button>
-                <span className="tabular-nums">{pinnedProjects.length + pinnedSessions.length}</span>
               </div>
-              {!collapsedSections.pinned && (
+              {!collapsedSections.pinned && pinnedProjects.length + pinnedSessions.length > 0 && (
                 <div className="rk-sb-list">
-                  {pinnedProjects.length + pinnedSessions.length === 0 ? (
-                    <div className="rk-sb-empty-hint">悬停任意会话或项目，点击 ⋮ 即可置顶</div>
-                  ) : (
-                    <>
-                      {pinnedProjects.map(renderProjectRow)}
-                      {pinnedSessions.map(renderSessionRow)}
-                    </>
-                  )}
+                  {pinnedProjects.map(renderProjectRow)}
+                  {pinnedSessions.map(renderSessionRow)}
                 </div>
               )}
             </div>
@@ -3050,15 +3141,9 @@ export function App() {
                   <span className="tabular-nums">Solo · {unpinnedSessions.length}</span>
                 </span>
               </div>
-              {!collapsedSections.sessions && (
+              {!collapsedSections.sessions && unpinnedSessions.length > 0 && (
                 <div className="rk-sb-list">
-                  {unpinnedSessions.length === 0 ? (
-                    <div className="rk-sb-empty-hint">
-                      {activeSessions.length === 0 ? '暂无历史任务' : '全部会话已置顶'}
-                    </div>
-                  ) : (
-                    unpinnedSessions.map(renderSessionRow)
-                  )}
+                  {unpinnedSessions.map(renderSessionRow)}
                 </div>
               )}
             </div>
@@ -3092,15 +3177,9 @@ export function App() {
                   + 新建项目
                 </button>
               </div>
-              {!collapsedSections.projects && (
+              {!collapsedSections.projects && unpinnedProjects.length > 0 && (
                 <div className="rk-sb-list">
-                  {unpinnedProjects.length === 0 ? (
-                    <div className="rk-sb-empty-hint">
-                      {activeProjects.length === 0 ? '默认当前目录 (.)' : '全部项目已置顶'}
-                    </div>
-                  ) : (
-                    unpinnedProjects.map(renderProjectRow)
-                  )}
+                  {unpinnedProjects.map(renderProjectRow)}
                 </div>
               )}
             </div>
@@ -3203,8 +3282,8 @@ export function App() {
                     {desktopBoot
                       ? desktopBoot.activeProfile.kind === 'cloud_team'
                         ? desktopBoot.activeProfile.name
-                        : 'Rakko · Solo'
-                      : 'Rakko · Solo'}
+                        : accountName
+                      : accountName}
                   </div>
                   <div className="rk-sb-user-ver tabular-nums">
                     {desktopBoot?.activeProfile.kind === 'cloud_team' ? '云端' : 'Solo'} ·{' '}
@@ -3229,7 +3308,7 @@ export function App() {
                 <button
                   type="button"
                   className="rk-sb-circle-pill"
-                  title={theme === 'light' ? '切换深色主题' : '切换暖纸浅色主题'}
+                  title={theme === 'light' ? '切换 Atom One 深色主题' : '切换 Atom One 浅色主题'}
                   aria-label="切换主题"
                   onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
                 >
@@ -3512,7 +3591,7 @@ export function App() {
                 </div>
                 <div className="rk-mf-list">
                   {activeProjects.length === 0 ? (
-                    <div className="rk-sb-empty-hint">默认当前目录 (.)</div>
+                    <div className="rk-sb-empty-hint">暂无项目</div>
                   ) : (
                     activeProjects.map((p) => {
                       const cnt = sessionsForProject(p).length;
@@ -3594,7 +3673,10 @@ export function App() {
             )}
             <span className="rk-topbar-title">{topbarTitle}</span>
             {mainView === 'session' && topbarBranch && (
-              <span className="rk-branch-tag font-mono">
+              <span
+                className="rk-branch-tag font-mono"
+                title={activeWorktree ? `隔离 Worktree：${activeWorktree.path}` : topbarBranch}
+              >
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
                   <line x1="6" y1="3" x2="6" y2="15" />
                   <circle cx="18" cy="6" r="3" />
@@ -3603,6 +3685,54 @@ export function App() {
                 </svg>
                 {topbarBranch}
               </span>
+            )}
+            {mainView === 'session' && activeWorktree && activeWorktree.status !== 'removed' && wsState === 'connected' && (
+              <div className="rk-capsules" style={{ marginLeft: 4 }}>
+                <button
+                  type="button"
+                  className="rk-btn-ghost-sm"
+                  title="查看当前 Worktree 的 Git Diff"
+                  onClick={() => openRightTab('diff')}
+                >
+                  Diff
+                </button>
+                {desktopBridge && (
+                  <button
+                    type="button"
+                    className="rk-btn-ghost-sm"
+                    title={`在系统文件管理器中打开：${activeWorktree.path}`}
+                    onClick={() => {
+                      void desktopBridge.openPathInExplorer(activeWorktree.path).then((ok) => {
+                        if (!ok) showToast(`无法打开目录：${activeWorktree.path}`);
+                      });
+                    }}
+                  >
+                    打开目录
+                  </button>
+                )}
+                {activeWorktree.status === 'active' ? (
+                  <button
+                    type="button"
+                    className="rk-btn-ghost-sm"
+                    disabled={worktreeActionBusy}
+                    title={`将 ${activeWorktree.branch} 合回主分支 (${activeProject?.defaultBranch || 'main'})`}
+                    onClick={() => void handleMergeActiveWorktree()}
+                  >
+                    合回主分支
+                  </button>
+                ) : (
+                  <span className="rk-pill-ok">已合并</span>
+                )}
+                <button
+                  type="button"
+                  className="rk-btn-ghost-sm"
+                  disabled={worktreeActionBusy}
+                  title="移除该隔离 Worktree 目录并释放磁盘空间"
+                  onClick={() => void handleRemoveActiveWorktree()}
+                >
+                  清理
+                </button>
+              </div>
             )}
             {wsState !== 'connected' && (
               <span className="rk-pill tabular-nums">
@@ -3786,7 +3916,6 @@ export function App() {
               activeTabOverride={workflowWorkbenchTab}
               onTabChange={setWorkflowWorkbenchTab}
               onRequestSection={(sec) => setMainView(sec)}
-              onCountsChange={setWorkflowCounts}
               openCanvasNonce={workflowOpenCanvasNonce}
               {...(workflowTargetRunId ? { initialRunId: workflowTargetRunId } : {})}
               modelGroups={routes.map((r) => r.group)}
@@ -3904,7 +4033,7 @@ export function App() {
                   connected={wsState === 'connected'}
                   projectId={activeProject?.id ?? activeSession!.projectId!}
                   {...(activeProject?.name ? { projectName: activeProject.name } : {})}
-                  workingDir={activeProject?.rootPath ?? activeSession?.workingDir ?? '.'}
+                  workingDir={activeProject?.rootPath ?? activeSession?.workingDir ?? (defaultWorkspaceRoot || '.')}
                   {...(workflowTargetRunId ? { focusRunId: workflowTargetRunId } : {})}
                   invokeRpc={invokeAppRpc}
                   subscribeWorkflowRun={subscribeChildWorkflowRun}
@@ -3923,8 +4052,8 @@ export function App() {
                 bridge={bridge}
                 connected={wsState === 'connected'}
                 activeSession={activeSession}
-                defaultWorkingDir={activeProject?.rootPath ?? '.'}
-                defaultIsGit={activeProject?.isGit ?? true}
+                defaultWorkingDir={activeProject?.rootPath ?? ''}
+                defaultIsGit={activeProject ? activeProject.isGit : false}
                 defaultSourceKind={activeProject?.sourceKind ?? 'local_dir'}
                 defaultDriver={activeProject?.defaultDriver ?? 'local_worktree'}
                 {...(activeProject?.repoUrl ? { defaultRepoUrl: activeProject.repoUrl } : {})}
@@ -3939,11 +4068,14 @@ export function App() {
                 onCancelNewProjectMode={() => setNewProjectDraftMode(false)}
                 {...(desktopBridge
                   ? {
-                      onPickWorkingDir: (currentDir?: string) =>
-                        desktopBridge.pickDirectory({
+                      onPickWorkingDir: (currentDir?: string) => {
+                        const fallbackDir =
+                          currentDir && currentDir !== '.' ? currentDir : defaultWorkspaceRoot || undefined;
+                        return desktopBridge.pickDirectory({
                           title: '选择本地项目工作目录',
-                          ...(currentDir && currentDir !== '.' ? { defaultPath: currentDir } : {}),
-                        }),
+                          ...(fallbackDir ? { defaultPath: fallbackDir } : {}),
+                        });
+                      },
                     }
                   : {})}
                 mentionWorkflows={mentionWorkflows.map((w) => ({
@@ -5252,47 +5384,11 @@ export function App() {
           role="menu"
           style={{ left: `${avatarMenuPos.left}px`, bottom: `${avatarMenuPos.bottom}px` }}
         >
-          {desktopBoot && desktopBoot.profiles.length > 0 && (
-            <>
-              <div className="rk-pop-group-label" style={{ padding: '4px 10px' }}>
-                切换工作区 (Solo ↔ 云端)
-              </div>
-              {desktopBoot.profiles.map((p) => {
-                const isCur = p.id === desktopBoot.activeProfileId;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="rk-avatar-popover-item"
-                    role="menuitemradio"
-                    aria-checked={isCur}
-                    onClick={() => void handleSwitchDesktopProfile(p.id)}
-                  >
-                    <span className="rk-truncate" style={{ flex: 1, textAlign: 'left' }}>
-                      {p.name}
-                    </span>
-                    <span className={isCur ? 'rk-pill-ok' : 'rk-pill'} style={{ fontSize: 10 }}>
-                      {isCur ? '当前' : p.kind === 'local_solo' ? '本机' : '云端'}
-                    </span>
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                className="rk-avatar-popover-item"
-                role="menuitem"
-                onClick={() => openSettingsPage('general')}
-              >
-                <span>管理云端连接与本机节点…</span>
-              </button>
-              <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 6px' }} />
-            </>
-          )}
           <button
             type="button"
             className="rk-avatar-popover-item"
             role="menuitem"
-            onClick={() => openSettingsPage('providers')}
+            onClick={() => openSettingsPage('general')}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="3" />
@@ -5429,7 +5525,7 @@ export function App() {
                   setCmdOpen(false);
                 }}
               >
-                <span>切换暖纸浅色 / 暖炭深色主题</span>
+                <span>切换 Atom One 浅色 / 深色主题</span>
                 <span className="font-mono">Theme</span>
               </button>
               {cmdSearchHits.length > 0 && (
@@ -5563,12 +5659,16 @@ export function App() {
 
                 {newProjectTab === 'local_dir' && (
                   <label className="rk-wf-field-label">
-                    <span>本地项目目录路径（留空默认当前目录 .）</span>
+                    <span>本地项目目录路径（留空自动在默认项目根目录创建独立文件夹并初始化 Git）</span>
                     <div style={{ display: 'flex', gap: 8 }}>
                       <input
                         className="rk-field font-mono"
                         style={{ flex: 1 }}
-                        placeholder="例如：C:/Users/.../my-project 或 ."
+                        placeholder={
+                          defaultWorkspaceRoot
+                            ? `留空自动创建于 ${defaultWorkspaceRoot}/<项目名>`
+                            : '留空将在默认项目根目录自动创建'
+                        }
                         value={newProjectPath}
                         onChange={(e) => setNewProjectPath(e.target.value)}
                       />
@@ -5577,12 +5677,14 @@ export function App() {
                           type="button"
                           className="rk-btn-outline"
                           onClick={() => {
+                            const fallbackDir =
+                              newProjectPath.trim() && newProjectPath.trim() !== '.'
+                                ? newProjectPath.trim()
+                                : defaultWorkspaceRoot || undefined;
                             void desktopBridge
                               .pickDirectory({
                                 title: '选择本地项目目录',
-                                ...(newProjectPath.trim() && newProjectPath.trim() !== '.'
-                                  ? { defaultPath: newProjectPath.trim() }
-                                  : {}),
+                                ...(fallbackDir ? { defaultPath: fallbackDir } : {}),
                               })
                               .then((picked) => {
                                 if (picked) setNewProjectPath(picked);
