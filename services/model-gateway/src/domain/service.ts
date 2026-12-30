@@ -12,6 +12,7 @@ import {
   type BudgetCounterRecord,
   type BudgetScopeKind,
   type BudgetScopeRef,
+  type ProviderModelEntry,
   type SessionTokenRecord,
   type UsageLedgerEntry,
 } from '../db/repository.js';
@@ -82,10 +83,16 @@ export interface CompleteInput {
 
 export interface ProviderSummary {
   providerId: string;
+  displayName?: string;
+  enabled?: boolean;
+  sortOrder?: number;
+  allowRemoteCall?: boolean;
   modelGroup: SemanticModelGroup | 'all';
   protocol: ModelProtocol;
   baseUrl: string;
   modelId: string;
+  models?: ProviderModelEntry[];
+  customHeaders?: Record<string, string>;
   hasApiKey: boolean;
 }
 
@@ -115,11 +122,17 @@ export interface ModelGatewayService {
     ctx: RequestContext,
     input: {
       providerId?: string;
+      displayName?: string;
+      enabled?: boolean;
+      sortOrder?: number;
+      allowRemoteCall?: boolean;
       modelGroup?: SemanticModelGroup | 'all';
       protocol?: ModelProtocol;
       baseUrl: string;
       apiKey?: string;
-      modelId: string;
+      modelId?: string;
+      models?: ProviderModelEntry[];
+      customHeaders?: Record<string, string>;
       inputMicrosPer1k?: number;
       outputMicrosPer1k?: number;
       cacheReadMicrosPer1k?: number;
@@ -129,8 +142,25 @@ export interface ModelGatewayService {
   deleteProviderConfig(ctx: RequestContext, input: { providerId: string }): Promise<{ deleted: boolean }>;
   testProviderConnection(
     ctx: RequestContext,
-    input: { providerId?: string; protocol?: ModelProtocol; baseUrl: string; modelId: string; apiKey?: string },
+    input: {
+      providerId?: string;
+      protocol?: ModelProtocol;
+      baseUrl: string;
+      modelId: string;
+      apiKey?: string;
+      customHeaders?: Record<string, string>;
+    },
   ): Promise<{ ok: boolean; status: number; latencyMs: number; message: string }>;
+  fetchProviderModels(
+    ctx: RequestContext,
+    input: {
+      providerId?: string;
+      protocol?: ModelProtocol;
+      baseUrl: string;
+      apiKey?: string;
+      customHeaders?: Record<string, string>;
+    },
+  ): Promise<{ ok: boolean; status: number; latencyMs: number; message: string; models: ProviderModelEntry[] }>;
   getActiveProviderSummary(ctx: RequestContext): Promise<ProviderSummary | null>;
   resolveRouteForProxy(
     rawSessionToken: string,
@@ -210,6 +240,73 @@ const MODEL_PRICING_PATTERNS: Array<[RegExp, ModelPricingSpec]> = [
   [/deepseek.*flash/i, { inputMicrosPer1k: 140, outputMicrosPer1k: 280, cacheReadMicrosPer1k: 14 }],
   [/deepseek/i, { inputMicrosPer1k: 270, outputMicrosPer1k: 1_100, cacheReadMicrosPer1k: 70 }],
 ];
+
+export function inferProviderModelMeta(modelId: string, contextWindowHint?: number): ProviderModelEntry {
+  const lower = modelId.toLowerCase();
+  const isEmbedding = /embed|bge-|text-embedding|rerank|whisper|tts/i.test(lower);
+  let vendor = '其他';
+  if (/deepseek/i.test(lower)) vendor = '深度求索';
+  else if (/minimax|abab/i.test(lower)) vendor = 'MINIMAX';
+  else if (/claude|anthropic/i.test(lower)) vendor = 'Anthropic';
+  else if (/gpt|o1|o3|o4|openai|chatgpt/i.test(lower)) vendor = 'OpenAI';
+  else if (/gemini|gemma|google/i.test(lower)) vendor = 'Google';
+  else if (/qwen|qwq/i.test(lower)) vendor = '通义千问';
+  else if (/glm|chatglm|zhipu/i.test(lower)) vendor = '智谱';
+  else if (/kimi|moonshot/i.test(lower)) vendor = 'Moonshot';
+  else if (/doubao|seed/i.test(lower)) vendor = '字节豆包';
+  else if (/llama|meta/i.test(lower)) vendor = 'Meta';
+  else if (/grok|xai/i.test(lower)) vendor = 'xAI';
+  else if (/mistral|mixtral|codestral/i.test(lower)) vendor = 'Mistral';
+  else if (modelId.includes('/')) vendor = modelId.split('/')[0] || '其他';
+
+  let contextWindow = contextWindowHint;
+  if (!contextWindow) {
+    if (/gemini.*(1\.5|2\.|2\.5|3)/i.test(lower)) contextWindow = 1_048_576;
+    else if (/claude.*(3\.5|3\.7|4)/i.test(lower)) contextWindow = 200_000;
+    else if (/deepseek.*v4/i.test(lower)) contextWindow = 500_000;
+    else if (/deepseek|gpt-4o|gpt-5|o3|o4|qwen|kimi|glm-4|minimax/i.test(lower)) contextWindow = 128_000;
+    else contextWindow = isEmbedding ? 8_192 : 128_000;
+  }
+
+  const reasoningEffort: ProviderModelEntry['reasoningEffort'] =
+    /r1|o1|o3|o4|reasoner|thinking|opus|sonnet-4|pro|v4|qwq/i.test(lower) && !isEmbedding ? 'high' : '';
+  const pricing = resolveModelPricing(modelId);
+  return {
+    id: modelId,
+    vendor,
+    kind: isEmbedding ? 'embedding' : 'chat',
+    contextWindow,
+    inputMicrosPer1k: pricing.inputMicrosPer1k,
+    outputMicrosPer1k: pricing.outputMicrosPer1k,
+    reasoningEffort,
+    enabled: true,
+  };
+}
+
+function normalizeProviderModels(models: ProviderModelEntry[] | undefined, fallbackModelId: string): ProviderModelEntry[] {
+  const seen = new Set<string>();
+  const list: ProviderModelEntry[] = [];
+  for (const raw of models ?? []) {
+    const id = raw.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const inferred = inferProviderModelMeta(id, raw.contextWindow);
+    const vendor = raw.vendor?.trim() || inferred.vendor;
+    const kind = raw.kind ?? inferred.kind;
+    list.push({
+      ...inferred,
+      ...raw,
+      id,
+      ...(vendor ? { vendor } : {}),
+      ...(kind ? { kind } : {}),
+      enabled: raw.enabled !== false,
+    });
+  }
+  if (list.length === 0 && fallbackModelId.trim()) {
+    list.push(inferProviderModelMeta(fallbackModelId.trim()));
+  }
+  return list;
+}
 
 export function resolveModelPricing(
   modelId: string,
@@ -405,16 +502,25 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
       routes[g] = [...baseRoutes[g]];
     }
     if (!secretCipher) return;
-    const stored = repository.listProviderConfigs();
-    // Apply older first so most recently saved has highest priority; keep fallback chain!
-    for (const p of [...stored].reverse()) {
+    const stored = repository.listProviderConfigs().filter((p) => p.enabled);
+    // Apply lower priority first so higher priority (smaller sortOrder, or newer updatedAtMs on ties) wins!
+    const sortAsc = [...stored].sort((a, b) => b.sortOrder - a.sortOrder || a.updatedAtMs - b.updatedAtMs);
+    const ordered = [
+      ...sortAsc.filter((p) => p.modelGroup === 'all'),
+      ...sortAsc.filter((p) => p.modelGroup !== 'all'),
+    ];
+    for (const p of ordered) {
       try {
         const apiKey = p.encryptedApiKey ? secretCipher.decrypt(p.encryptedApiKey) : undefined;
+        const normalizedModels = normalizeProviderModels(p.models, p.modelId);
+        const primaryMatch = normalizedModels.find((m) => m.id === p.modelId && m.enabled);
+        const firstEnabledChat = normalizedModels.find((m) => m.enabled && m.kind !== 'embedding');
+        const effectiveModelId = primaryMatch?.id ?? firstEnabledChat?.id ?? p.modelId;
         const spec: ProviderRouteSpec = {
           providerId: p.providerId,
           protocol: p.protocol,
           baseUrl: p.baseUrl,
-          modelId: p.modelId,
+          modelId: effectiveModelId,
           ...(apiKey ? { apiKey } : {}),
           inputMicrosPer1k: p.inputMicrosPer1k,
           outputMicrosPer1k: p.outputMicrosPer1k,
@@ -545,19 +651,31 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
         });
       }
       const providerId = input.providerId?.trim() || 'custom-openai';
-      const modelGroup = input.modelGroup ?? 'all';
-      const protocol: ModelProtocol = input.protocol ?? 'openai-chat';
+      const existing = repository.listProviderConfigs(ctx.workspaceId).find((p) => p.providerId === providerId);
+      const displayName = input.displayName?.trim() || existing?.displayName || providerId;
+      const enabled = input.enabled ?? existing?.enabled ?? true;
+      const sortOrder = input.sortOrder ?? existing?.sortOrder ?? 0;
+      const allowRemoteCall = input.allowRemoteCall ?? existing?.allowRemoteCall ?? false;
+      const modelGroup = input.modelGroup ?? existing?.modelGroup ?? 'all';
+      const protocol: ModelProtocol = input.protocol ?? existing?.protocol ?? 'openai-chat';
       const baseUrl = input.baseUrl.trim();
-      const modelId = input.modelId.trim();
+      const rawModels = input.models ?? existing?.models;
+      const explicitModelId = input.modelId?.trim();
+      const firstFromModels = rawModels?.find((m) => m.enabled)?.id ?? rawModels?.[0]?.id;
+      const modelId = explicitModelId || firstFromModels || existing?.modelId || '';
       if (!baseUrl || !modelId) {
         throw new RakkoError('INVALID_PARAMS', 'baseUrl and modelId are required', { traceId: ctx.traceId });
       }
+      let models = normalizeProviderModels(rawModels, modelId);
+      if (explicitModelId && !models.some((m) => m.id === explicitModelId)) {
+        models = [inferProviderModelMeta(explicitModelId), ...models];
+      }
+      const customHeaders = input.customHeaders ?? existing?.customHeaders ?? {};
       const pricing = resolveModelPricing(modelId, {
         ...(input.inputMicrosPer1k !== undefined ? { inputMicrosPer1k: input.inputMicrosPer1k } : {}),
         ...(input.outputMicrosPer1k !== undefined ? { outputMicrosPer1k: input.outputMicrosPer1k } : {}),
         ...(input.cacheReadMicrosPer1k !== undefined ? { cacheReadMicrosPer1k: input.cacheReadMicrosPer1k } : {}),
       });
-      const existing = repository.listProviderConfigs(ctx.workspaceId).find((p) => p.providerId === providerId);
       const encryptedApiKey =
         input.apiKey !== undefined && input.apiKey.trim() !== ''
           ? secretCipher.encrypt(input.apiKey.trim())
@@ -565,24 +683,49 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
       repository.upsertProviderConfig({
         workspaceId: ctx.workspaceId,
         providerId,
+        displayName,
+        enabled,
+        sortOrder,
+        allowRemoteCall,
         modelGroup,
         protocol,
         baseUrl,
         modelId,
+        models,
+        customHeaders,
         encryptedApiKey,
         ...pricing,
       });
       rebuildRoutesFromDb();
-      return { providerId, modelGroup, protocol, baseUrl, modelId, hasApiKey: Boolean(encryptedApiKey) };
+      return {
+        providerId,
+        displayName,
+        enabled,
+        sortOrder,
+        allowRemoteCall,
+        modelGroup,
+        protocol,
+        baseUrl,
+        modelId,
+        models,
+        customHeaders,
+        hasApiKey: Boolean(encryptedApiKey),
+      };
     },
 
     async listProviderConfigs(ctx) {
       return repository.listProviderConfigs(ctx.workspaceId).map((p) => ({
         providerId: p.providerId,
+        displayName: p.displayName,
+        enabled: p.enabled,
+        sortOrder: p.sortOrder,
+        allowRemoteCall: p.allowRemoteCall,
         modelGroup: p.modelGroup,
         protocol: p.protocol,
         baseUrl: p.baseUrl,
         modelId: p.modelId,
+        models: normalizeProviderModels(p.models, p.modelId),
+        customHeaders: p.customHeaders,
         hasApiKey: Boolean(p.encryptedApiKey),
       }));
     },
@@ -623,7 +766,10 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
       const timer = setTimeout(() => controller.abort(), 15_000);
       try {
         let url: string;
-        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        const headers: Record<string, string> = {
+          ...(input.customHeaders ?? {}),
+          'content-type': 'application/json',
+        };
         let body: Record<string, unknown>;
         if (protocol === 'anthropic-messages') {
           url = `${baseUrl}/messages`;
@@ -663,6 +809,120 @@ export function createModelGatewayService(deps: ModelGatewayServiceDeps): ModelG
           status: 503,
           latencyMs: Date.now() - start,
           message: err instanceof Error ? err.message : 'Connection failed',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
+    async fetchProviderModels(ctx, input) {
+      const protocol: ModelProtocol = input.protocol ?? 'openai-chat';
+      const baseUrl = input.baseUrl.trim().replace(/\/$/, '');
+      if (!baseUrl) {
+        return { ok: false, status: 400, latencyMs: 0, message: '请先填写基础 URL', models: [] };
+      }
+      let apiKey = input.apiKey?.trim() || '';
+      if (!apiKey && input.providerId && secretCipher) {
+        const stored = repository.listProviderConfigs(ctx.workspaceId).find((p) => p.providerId === input.providerId);
+        if (stored?.encryptedApiKey) {
+          try {
+            apiKey = secretCipher.decrypt(stored.encryptedApiKey);
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      if (!apiKey) {
+        const active = routes.standard[0] ?? routes.fast[0];
+        if (active && active.baseUrl?.replace(/\/$/, '') === baseUrl && active.apiKey) {
+          apiKey = active.apiKey;
+        }
+      }
+
+      const start = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      try {
+        const headers: Record<string, string> = { ...(input.customHeaders ?? {}), accept: 'application/json' };
+        let url: string;
+        if (protocol === 'anthropic-messages') {
+          url = `${baseUrl}/models`;
+          if (apiKey) headers['x-api-key'] = apiKey;
+          headers['anthropic-version'] = '2023-06-01';
+        } else if (protocol === 'gemini-native') {
+          url = `${baseUrl}/models${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
+        } else {
+          url = `${baseUrl}/models`;
+          if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+        }
+        const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+        const latencyMs = Date.now() - start;
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          const safeErr = apiKey ? errText.split(apiKey).join('[REDACTED]') : errText;
+          return {
+            ok: false,
+            status: resp.status,
+            latencyMs,
+            message: safeErr.slice(0, 200) || `HTTP ${resp.status}`,
+            models: [],
+          };
+        }
+        const payload = (await resp.json().catch(() => ({}))) as {
+          data?: Array<Record<string, unknown>>;
+          models?: Array<Record<string, unknown>>;
+        };
+        const rawItems = Array.isArray(payload.data)
+          ? payload.data
+          : Array.isArray(payload.models)
+            ? payload.models
+            : [];
+        const seen = new Set<string>();
+        const discovered: ProviderModelEntry[] = [];
+        for (const item of rawItems) {
+          const rawId =
+            typeof item.id === 'string'
+              ? item.id
+              : typeof item.name === 'string'
+                ? item.name.replace(/^models\//, '')
+                : '';
+          const id = rawId.trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const ctxHint =
+            typeof item.context_length === 'number'
+              ? item.context_length
+              : typeof item.context_window === 'number'
+                ? item.context_window
+                : typeof item.inputTokenLimit === 'number'
+                  ? item.inputTokenLimit
+                  : undefined;
+          const displayName =
+            typeof item.display_name === 'string'
+              ? item.display_name
+              : typeof item.displayName === 'string'
+                ? item.displayName
+                : undefined;
+          const entry = inferProviderModelMeta(id, ctxHint);
+          discovered.push({
+            ...entry,
+            ...(displayName && displayName !== id ? { displayName } : {}),
+          });
+        }
+        return {
+          ok: true,
+          status: resp.status,
+          latencyMs,
+          message: `已获取 ${discovered.length} 个模型 (${latencyMs}ms)`,
+          models: discovered,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 503,
+          latencyMs: Date.now() - start,
+          message: err instanceof Error ? err.message : '拉取模型列表失败',
+          models: [],
         };
       } finally {
         clearTimeout(timer);
@@ -992,11 +1252,17 @@ export function registerModelGatewayEndpoints(registry: ServiceRegistry, service
       ctx,
       i as {
         providerId?: string;
+        displayName?: string;
+        enabled?: boolean;
+        sortOrder?: number;
+        allowRemoteCall?: boolean;
         modelGroup?: SemanticModelGroup | 'all';
         protocol?: ModelProtocol;
         baseUrl: string;
         apiKey?: string;
-        modelId: string;
+        modelId?: string;
+        models?: ProviderModelEntry[];
+        customHeaders?: Record<string, string>;
         inputMicrosPer1k?: number;
         outputMicrosPer1k?: number;
         cacheReadMicrosPer1k?: number;
@@ -1010,7 +1276,26 @@ export function registerModelGatewayEndpoints(registry: ServiceRegistry, service
   registry.register('model-gateway', 'testProviderConnection', (ctx, i) =>
     service.testProviderConnection(
       ctx,
-      i as { providerId?: string; protocol?: ModelProtocol; baseUrl: string; modelId: string; apiKey?: string },
+      i as {
+        providerId?: string;
+        protocol?: ModelProtocol;
+        baseUrl: string;
+        modelId: string;
+        apiKey?: string;
+        customHeaders?: Record<string, string>;
+      },
+    ),
+  );
+  registry.register('model-gateway', 'fetchProviderModels', (ctx, i) =>
+    service.fetchProviderModels(
+      ctx,
+      i as {
+        providerId?: string;
+        protocol?: ModelProtocol;
+        baseUrl: string;
+        apiKey?: string;
+        customHeaders?: Record<string, string>;
+      },
     ),
   );
   registry.register('model-gateway', 'getActiveProviderSummary', (ctx) => service.getActiveProviderSummary(ctx));

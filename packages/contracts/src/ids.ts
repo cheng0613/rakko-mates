@@ -26,7 +26,8 @@ export const ID_PREFIXES = {
   workflow: 'wf_',
   workflowRun: 'wfr_',
   workflowStepRun: 'wfs_',
-  cuaSession: 'cua_',
+  cuaSession: 'cus_',
+  cuaTakeover: 'ctk_',
   hostedApp: 'app_',
   hostedAppRelease: 'rel_',
   hostedAppInstall: 'ins_',
@@ -38,6 +39,12 @@ export const ID_PREFIXES = {
   mcpServer: 'mcp_',
   projectAsset: 'ast_',
   contextEntry: 'ctx_',
+  orcaReport: 'rpt_',
+  orcaSavedTeam: 'stm_',
+  wikiPage: 'wik_',
+  wikiLog: 'wlg_',
+  wikiRevision: 'wrv_',
+  contextSnapshot: 'csn_',
 } as const;
 
 export type IdEntity = keyof typeof ID_PREFIXES;

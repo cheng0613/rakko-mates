@@ -10,6 +10,8 @@ import {
   RakkoError,
   RequestContextSchema,
   ServerWsFrameSchema,
+  TeammateRecordSchema,
+  WikiPageRecordSchema,
   WorkflowDslV1Schema,
   createPrefixedId,
   isPrefixedId,
@@ -21,9 +23,9 @@ import {
 } from './index.js';
 
 describe('@rakko/contracts', () => {
-  it('generates valid monotonic prefixed ULIDs for all 37 entities', () => {
+  it('generates valid monotonic prefixed ULIDs for all 44 entities', () => {
     const prefixes = Object.values(ID_PREFIXES);
-    expect(prefixes).toHaveLength(37);
+    expect(prefixes).toHaveLength(44);
 
     const fixedTime = 1_760_000_000_000;
     const id1 = createPrefixedId(ID_PREFIXES.session, fixedTime);
@@ -35,8 +37,8 @@ describe('@rakko/contracts', () => {
     expect(prefixedIdSchema(ID_PREFIXES.orcaTeam).safeParse(id1).success).toBe(false);
   });
 
-  it('defines all 21 standard error codes with HTTP metadata and serialization', () => {
-    expect(RAKKO_ERROR_CODES).toHaveLength(21);
+  it('defines all 23 standard error codes with HTTP metadata and serialization', () => {
+    expect(RAKKO_ERROR_CODES).toHaveLength(23);
     for (const code of RAKKO_ERROR_CODES) {
       expect(RAKKO_ERROR_META[code].httpStatus).toBeGreaterThanOrEqual(400);
     }
@@ -128,5 +130,60 @@ describe('@rakko/contracts', () => {
       },
     });
     expect(manifest.capabilities.networkDomains).toEqual([]);
+  });
+
+  it('validates unified AI/Human Teammates and Project LLM Wiki records (B2.5)', () => {
+    const humanTm = TeammateRecordSchema.parse({
+      id: createPrefixedId(ID_PREFIXES.teammate),
+      orgId: 'org_1',
+      workspaceId: 'ws_1',
+      slug: 'zhang-approver',
+      displayName: '张工（架构审批）',
+      kind: 'human',
+      roleCategory: 'reviewer',
+      visibility: 'workspace',
+      version: 1,
+      personaPrompt: '负责架构变更与发布前审批',
+      defaultHarness: 'pi',
+      modelPolicy: { primaryRoute: 'standard', fallbackRoutes: [] },
+      permissionMode: 'read-only',
+      worktreeMode: 'shared_root',
+      humanProfile: { email: 'zhang@example.com', title: 'Principal Architect', notifyChannel: 'inbox' },
+      createdBy: 'usr_1',
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    });
+    expect(humanTm.kind).toBe('human');
+    expect(humanTm.wikiWritePaths).toEqual(['wiki/**']);
+
+    const wiki = WikiPageRecordSchema.parse({
+      id: createPrefixedId(ID_PREFIXES.wikiPage),
+      workspaceId: 'ws_1',
+      projectId: 'prj_1',
+      path: 'wiki/index.md',
+      title: '项目知识总览',
+      content: '# Index\n参见 [[architecture]]',
+      links: ['architecture'],
+      sourceAssetUris: ['asset://prj_1/ast_1'],
+      version: 1,
+      updatedBy: 'usr_1',
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    });
+    expect(wiki.links).toEqual(['architecture']);
+
+    // B2.6: sub_workflow node + contextPolicy
+    const subDsl = WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug: 'parent-release' },
+      contextPolicy: {
+        pinnedWikiPaths: ['wiki/architecture.md'],
+        snapshotMode: 'pin_on_run_start',
+      },
+      nodes: [{ id: 'qa_sub', type: 'sub_workflow', config: { workflowSlug: 'qa-smoke' } }],
+    });
+    expect(subDsl.nodes[0]?.type).toBe('sub_workflow');
+    expect(subDsl.contextPolicy?.snapshotMode).toBe('pin_on_run_start');
   });
 });

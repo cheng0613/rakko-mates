@@ -124,4 +124,128 @@ describe('@rakko/service-identity-team (M1-01 · SEC-02 / SEC-04 / SVC-05)', () 
       await handle.close();
     }
   });
+
+  it('B2-02 (WT-06): manages versioned Teammates & TeamBlueprints with 5-level RBAC guards', async () => {
+    const repo = new IdentityTeamRepository(':memory:');
+    const svc = createIdentityTeamService({ repository: repo });
+    const builderCtx = makeCtx({ traceId: 'tr_bdr_1', actorRole: 'builder' });
+    const viewerCtx = makeCtx({
+      orgId: builderCtx.orgId,
+      workspaceId: builderCtx.workspaceId,
+      actorRole: 'viewer',
+      traceId: 'tr_vwr_1',
+    });
+    const adminCtx = makeCtx({
+      orgId: builderCtx.orgId,
+      workspaceId: builderCtx.workspaceId,
+      actorRole: 'admin',
+      traceId: 'tr_adm_1',
+    });
+
+    try {
+      // Viewer cannot author teammates
+      await expect(
+        svc.upsertTeammate(viewerCtx, { slug: 'dev-1', displayName: 'Dev', personaPrompt: 'Write clean TS' }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      // Builder can author workspace teammate but cannot promote visibility='org'
+      await expect(
+        svc.upsertTeammate(builderCtx, {
+          slug: 'org-sec',
+          displayName: 'Sec',
+          visibility: 'org',
+          personaPrompt: 'Audit',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      const v1 = await svc.upsertTeammate(builderCtx, {
+        slug: 'senior-dev',
+        displayName: 'Senior Dev',
+        roleCategory: 'developer',
+        personaPrompt: 'Build modular TypeScript.',
+        modelPolicy: { primaryRoute: 'expert', fallbackRoutes: ['standard'] },
+        allowedMcpTools: ['github.get_pr'],
+      });
+      expect(v1.version).toBe(1);
+      expect(v1.id).toMatch(/^tmt_/);
+
+      const v2 = await svc.upsertTeammate(adminCtx, {
+        slug: 'senior-dev',
+        displayName: 'Senior Dev v2',
+        visibility: 'org',
+        roleCategory: 'developer',
+        personaPrompt: 'Build modular TypeScript with tests.',
+      });
+      expect(v2.version).toBe(2);
+      expect((await svc.listTeammates(viewerCtx)).map((t) => t.version)).toEqual([2]);
+      expect((await svc.listTeammates(viewerCtx, { includeAllVersions: true })).length).toBe(2);
+
+      const bp = await svc.upsertTeamBlueprint(builderCtx, {
+        slug: 'core-squad',
+        name: 'Core Delivery Squad',
+        leadTeammateSlug: 'senior-dev',
+        members: [{ teammateSlug: 'senior-dev', label: 'dev-pi', count: 2, worktreeMode: 'isolated_worktree' }],
+        defaultBudgetCapMicros: 5_000_000,
+      });
+      expect(bp.id).toMatch(/^bp_/);
+      expect(bp.version).toBe(1);
+      expect((await svc.getTeamBlueprint(viewerCtx, { slugOrId: 'core-squad' })).members[0]?.count).toBe(2);
+
+      expect((await svc.deleteTeamBlueprint(builderCtx, { slugOrId: 'core-squad' })).deleted).toBe(true);
+      expect((await svc.deleteTeammate(builderCtx, { slugOrId: 'senior-dev' })).deleted).toBe(true);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('B2.5: supports unified AI & Human teammates, Reuse-First search, and project teammate bindings', async () => {
+    const repo = new IdentityTeamRepository(':memory:');
+    const svc = createIdentityTeamService({ repository: repo });
+    const ctx = makeCtx({ actorRole: 'builder', traceId: 'tr_b25_tm' });
+    const projectId = 'prj_alpha_01';
+
+    try {
+      const codingAi = await svc.upsertTeammate(ctx, {
+        slug: 'coding-expert',
+        displayName: '全栈编码专家',
+        kind: 'ai',
+        roleCategory: 'developer',
+        personaPrompt: '专注 TypeScript 与 React 架构实现',
+        wikiWritePaths: ['wiki/features/**'],
+        boundSkills: ['vue'],
+      });
+      expect(codingAi.kind).toBe('ai');
+      expect(codingAi.wikiWritePaths).toEqual(['wiki/features/**']);
+
+      const humanReviewer = await svc.upsertTeammate(ctx, {
+        slug: 'zhang-approver',
+        displayName: '张工（架构审批）',
+        kind: 'human',
+        personaPrompt: '代码规范与上线风险把关',
+        humanProfile: { email: 'zhang@example.com', title: 'Principal Architect', notifyChannel: 'inbox' },
+        bindProjectId: projectId,
+      });
+      expect(humanReviewer.kind).toBe('human');
+      expect(humanReviewer.humanProfile?.email).toBe('zhang@example.com');
+
+      // Reuse-First search finds coding-expert from workspace pool & ranks bound project teammates higher
+      const foundAi = await svc.searchTeammates(ctx, { query: 'TypeScript', kind: 'ai', projectId });
+      expect(foundAi[0]?.slug).toBe('coding-expert');
+      expect(foundAi[0]?.boundToProject).toBe(false);
+
+      await svc.bindProjectTeammate(ctx, {
+        projectId,
+        teammateSlugOrId: 'coding-expert',
+        wikiWritePathsOverride: ['wiki/api/**'],
+      });
+      const bound = await svc.listProjectTeammates(ctx, { projectId });
+      expect(bound.map((b) => b.teammate.slug)).toEqual(['zhang-approver', 'coding-expert']);
+      expect(bound[1]?.binding.wikiWritePathsOverride).toEqual(['wiki/api/**']);
+
+      expect((await svc.unbindProjectTeammate(ctx, { projectId, teammateSlugOrId: 'coding-expert' })).unbound).toBe(true);
+      expect((await svc.listProjectTeammates(ctx, { projectId })).map((b) => b.teammate.slug)).toEqual(['zhang-approver']);
+    } finally {
+      repo.close();
+    }
+  });
 });

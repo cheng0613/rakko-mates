@@ -34,6 +34,9 @@ export default function (pi: ExtensionAPI) {
   const forgeUrl = process.env.RAKKO_FORGE_URL;
   const questionUrl = process.env.RAKKO_QUESTION_URL;
   const kmUrl = process.env.RAKKO_KM_URL;
+  const orcaUrl = process.env.RAKKO_ORCA_URL;
+  const orcaRole = process.env.RAKKO_ORCA_ROLE ?? "";
+  const copilotUrl = process.env.RAKKO_COPILOT_URL;
   const appendixPath = process.env.RAKKO_SYSTEM_APPENDIX_PATH;
 
   if (proxyUrl) {
@@ -485,6 +488,603 @@ export default function (pi: ExtensionAPI) {
       },
       "/context/list",
     );
+
+    // Stage B2.5 / B2.6: Project LLM Wiki & Versioned Context Engineering tools (shared across all project agents & SOP nodes)
+    registerKmTool(
+      "wiki_read",
+      "Read Project Wiki Page",
+      "Read a Markdown page from the shared Project LLM Wiki (e.g. wiki/index.md, wiki/architecture.md). Pass optional version to read an immutable historical revision.",
+      "wiki_read(path, version?): read a shared project wiki page (optionally at a historical version).",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          version: { type: "number" },
+        },
+        required: ["path"],
+      },
+      "/wiki/read",
+    );
+
+    registerKmTool(
+      "wiki_history",
+      "List Project Wiki History",
+      "List immutable revision history for a specific wiki page (or across the whole project) with run/node provenance.",
+      "wiki_history(path?, limit?): inspect version history of project wiki pages.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          limit: { type: "number" },
+        },
+      },
+      "/wiki/history",
+    );
+
+    registerKmTool(
+      "wiki_diff",
+      "Diff Project Wiki Versions",
+      "Compute a line-level unified diff between two immutable versions of a project wiki page.",
+      "wiki_diff(path, fromVersion, toVersion): compare two versions of a wiki page.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          fromVersion: { type: "number" },
+          toVersion: { type: "number" },
+        },
+        required: ["path", "fromVersion", "toVersion"],
+      },
+      "/wiki/diff",
+    );
+
+    registerKmTool(
+      "project_context_locate",
+      "Locate Project Context (L0/L1/L2)",
+      "Unified fast search across Project Wiki (with 1-hop [[link]] expansion), raw/ assets, context timeline (WorkLedgers & rework lessons), and optional historical wiki revisions or pinned snapshots.",
+      "project_context_locate(query, asOfSnapshotId?, includeHistory?, expandLinks?, tags?, limit?): locate current or historical project context.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          asOfSnapshotId: { type: "string" },
+          includeHistory: { type: "boolean" },
+          expandLinks: { type: "boolean" },
+          tags: { type: "array", items: { type: "string" } },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      "/context/locate",
+    );
+
+    registerKmTool(
+      "wiki_write",
+      "Write Project Wiki Page",
+      "Create or update a Markdown page in the shared Project LLM Wiki. Use [[page]] links and asset:// URIs to connect docs and raw/ files. Path permissions are enforced by host policy.",
+      "wiki_write(path, content, title?, summary?, tags?, logSummary?): write or update a project wiki page.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          content: { type: "string" },
+          title: { type: "string" },
+          summary: { type: "string" },
+          tags: { type: "array", items: { type: "string" } },
+          logSummary: { type: "string" },
+        },
+        required: ["path", "content"],
+      },
+      "/wiki/write",
+    );
+
+    registerKmTool(
+      "wiki_search",
+      "Search Project Wiki",
+      "Search pages in the shared Project LLM Wiki by keywords (FTS5 + CJK).",
+      "wiki_search(query, limit?): search project wiki pages.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+      "/wiki/search",
+    );
+
+    registerKmTool(
+      "wiki_lint",
+      "Lint Project Wiki",
+      "Check the Project LLM Wiki for missing SCHEMA.md/index.md, broken [[links]], orphan pages, and pending uncompiled raw/ sources.",
+      "wiki_lint(): audit project wiki links and pending raw/ sources.",
+      { type: "object", properties: {} },
+      "/wiki/lint",
+    );
+
+    registerKmTool(
+      "wiki_ingest",
+      "Ingest Raw Source Into Wiki",
+      "Compile an immutable raw/ source (by asset:// URI or assetId) into wiki/sources/<slug>.md, registering a 1-line summary in wiki/index.md and appending wiki/log.md.",
+      "wiki_ingest(assetUriOrId, autoUpdateIndex?): compile an immutable raw/ source into wiki/sources/.",
+      {
+        type: "object",
+        properties: {
+          assetUriOrId: { type: "string" },
+          autoUpdateIndex: { type: "boolean" },
+        },
+        required: ["assetUriOrId"],
+      },
+      "/wiki/ingest",
+    );
+  }
+
+  // Stage B1: Cindy-aligned Orca Multi-Agent Collaboration tools (Host-authenticated via sessionToken)
+  if (orcaUrl && typeof (pi as any).registerTool === "function") {
+    const callOrca = async (endpoint: string, body: Record<string, unknown>) => {
+      const resp = await fetch(orcaUrl + endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { code?: string; message?: string } };
+      if (!resp.ok || !json.ok) {
+        const prefix = json.error && json.error.code ? "[" + json.error.code + "] " : "";
+        throw new Error(prefix + ((json.error && json.error.message) || ("Orca error HTTP " + resp.status)));
+      }
+      return json.result;
+    };
+
+    const registerOrcaTool = (
+      name: string,
+      description: string,
+      parameters: Record<string, unknown>,
+      endpoint: string,
+    ) => {
+      (pi as any).registerTool({
+        name,
+        label: name,
+        description,
+        promptSnippet: name + ": " + description,
+        parameters,
+        async execute(_id: string, params: Record<string, unknown>) {
+          const result = await callOrca(endpoint, params ?? {});
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+        },
+      });
+    };
+
+    if (orcaRole === "worker") {
+      registerOrcaTool(
+        "send_to_lead",
+        "Report task completion, progress, or blocker back to your Orca Lead. Always call this when finishing a dispatched assignment.",
+        {
+          type: "object",
+          properties: {
+            message: { type: "string" },
+            statusHint: { type: "string", enum: ["in_review", "blocked", "info"] },
+            delivery: { type: "string", enum: ["queue", "steer"] },
+            silent: { type: "boolean" },
+            artifacts: { type: "array", items: { type: "string" } },
+          },
+          required: ["message"],
+        },
+        "/worker/send-to-lead",
+      );
+    } else {
+      registerOrcaTool(
+        "start_team",
+        "Upgrade the current session into an Orca Lead and create an active multi-worker team.",
+        {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            savedTeamId: { type: "string" },
+            defaultPermissionMode: { type: "string", enum: ["read-only", "workspace-write", "full-access"] },
+          },
+        },
+        "/lead/start_team",
+      );
+      registerOrcaTool(
+        "create_workers",
+        "Spawn one or more Orca Worker sessions (with isolated Git worktrees by default) and optionally dispatch initialTask.",
+        {
+          type: "object",
+          properties: {
+            workers: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  role: { type: "string" },
+                  label: { type: "string" },
+                  harness: { type: "string" },
+                  modelGroup: { type: "string" },
+                  permissionMode: { type: "string" },
+                  worktreeMode: { type: "string", enum: ["isolated_worktree", "shared_root"] },
+                  initialTask: { type: "string" },
+                  batchId: { type: "string" },
+                },
+                required: ["role"],
+              },
+            },
+          },
+          required: ["workers"],
+        },
+        "/lead/create_workers",
+      );
+      registerOrcaTool(
+        "list_workers",
+        "List all workers in the active Orca team with status, epoch, queue count, and worktree diff stat.",
+        { type: "object", properties: { includeArchived: { type: "boolean" } } },
+        "/lead/list_workers",
+      );
+      registerOrcaTool(
+        "switch_focus",
+        "Switch the UI focused worker panel to a specific worker.",
+        { type: "object", properties: { workerRef: { type: "string" } }, required: ["workerRef"] },
+        "/lead/switch_focus",
+      );
+      registerOrcaTool(
+        "send_to_worker",
+        "Dispatch an instruction to a worker (immediate if idle, queued or steered if busy).",
+        {
+          type: "object",
+          properties: {
+            workerRef: { type: "string" },
+            message: { type: "string" },
+            delivery: { type: "string", enum: ["queue", "steer"] },
+            batchId: { type: "string" },
+          },
+          required: ["workerRef", "message"],
+        },
+        "/lead/send_to_worker",
+      );
+      registerOrcaTool(
+        "interrupt_worker",
+        "Atomically reserve a new instruction at the front of a worker's queue and gracefully stop its current turn.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, message: { type: "string" }, batchId: { type: "string" } },
+          required: ["workerRef", "message"],
+        },
+        "/lead/interrupt_worker",
+      );
+      registerOrcaTool(
+        "get_worker_queue_status",
+        "Inspect a worker's live working status, queue version, and pending/held messages.",
+        { type: "object", properties: { workerRef: { type: "string" } } },
+        "/lead/get_worker_queue_status",
+      );
+      registerOrcaTool(
+        "update_queued_message",
+        "Replace the text of an unconsumed queued message.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, queuedMessageId: { type: "string" }, message: { type: "string" }, expectedVersion: { type: "number" } },
+          required: ["queuedMessageId", "message"],
+        },
+        "/lead/update_queued_message",
+      );
+      registerOrcaTool(
+        "cancel_queued_message",
+        "Cancel an unconsumed queued message.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, queuedMessageId: { type: "string" }, expectedVersion: { type: "number" } },
+          required: ["queuedMessageId"],
+        },
+        "/lead/cancel_queued_message",
+      );
+      registerOrcaTool(
+        "merge_queued_messages",
+        "Atomically merge 2+ queued messages into one (optimistic expectedVersion lock).",
+        {
+          type: "object",
+          properties: {
+            workerRef: { type: "string" },
+            queuedMessageIds: { type: "array", items: { type: "string" } },
+            message: { type: "string" },
+            expectedVersion: { type: "number" },
+          },
+          required: ["queuedMessageIds", "message", "expectedVersion"],
+        },
+        "/lead/merge_queued_messages",
+      );
+      registerOrcaTool(
+        "move_queued_message",
+        "Move a queued message to a new 0-based position.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, queuedMessageId: { type: "string" }, position: { type: "number" }, expectedVersion: { type: "number" } },
+          required: ["queuedMessageId", "position"],
+        },
+        "/lead/move_queued_message",
+      );
+      registerOrcaTool(
+        "hold_queued_message",
+        "Pause a single queued message while allowing other messages in the queue to drain normally.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, queuedMessageId: { type: "string" }, expectedVersion: { type: "number" } },
+          required: ["queuedMessageId"],
+        },
+        "/lead/hold_queued_message",
+      );
+      registerOrcaTool(
+        "release_queue_hold",
+        "Resume a held queued message back to pending in its original position.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, queuedMessageId: { type: "string" }, expectedVersion: { type: "number" } },
+          required: ["queuedMessageId"],
+        },
+        "/lead/release_queue_hold",
+      );
+      registerOrcaTool(
+        "steer_queued_message",
+        "Steer a queued message into a worker's active turn, or omit workerRef to pull a queued Lead report immediately.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, queuedMessageId: { type: "string" } },
+          required: ["queuedMessageId"],
+        },
+        "/lead/steer_queued_message",
+      );
+      registerOrcaTool(
+        "update_worker",
+        "Rename a worker's role or label without restarting its session.",
+        {
+          type: "object",
+          properties: { workerRef: { type: "string" }, role: { type: "string" }, label: { type: "string" } },
+          required: ["workerRef"],
+        },
+        "/lead/update_worker",
+      );
+      registerOrcaTool(
+        "set_worker_runtime",
+        "Change an idle worker's harness, modelGroup, permissionMode, or executionNodeId.",
+        {
+          type: "object",
+          properties: {
+            workerRef: { type: "string" },
+            harness: { type: "string" },
+            modelGroup: { type: "string" },
+            permissionMode: { type: "string" },
+            executionNodeId: { type: "string" },
+          },
+          required: ["workerRef"],
+        },
+        "/lead/set_worker_runtime",
+      );
+      registerOrcaTool(
+        "idle_worker",
+        "Stop a worker's active turn cleanly and release its runtime handle.",
+        { type: "object", properties: { workerRef: { type: "string" }, reason: { type: "string" } }, required: ["workerRef"] },
+        "/lead/idle_worker",
+      );
+      registerOrcaTool(
+        "archive_worker",
+        "Archive an idle worker with explicit diffDisposition (merge | keep_branch | discard) if uncommitted work exists.",
+        {
+          type: "object",
+          properties: {
+            workerRef: { type: "string" },
+            diffDisposition: { type: "string", enum: ["merge", "keep_branch", "discard"] },
+          },
+          required: ["workerRef"],
+        },
+        "/lead/archive_worker",
+      );
+      registerOrcaTool(
+        "end_team",
+        "End the active Orca team and archive workers (returns blockedWorkers if uncommitted diffs lack diffDisposition).",
+        {
+          type: "object",
+          properties: {
+            archiveWorkers: { type: "boolean" },
+            diffDisposition: { type: "string", enum: ["merge", "keep_branch", "discard"] },
+          },
+        },
+        "/lead/end_team",
+      );
+      registerOrcaTool(
+        "wait_for_batch",
+        "Register a non-blocking barrier to wake the Lead once all workers in batchId finish or timeoutSec elapses.",
+        {
+          type: "object",
+          properties: { batchId: { type: "string" }, timeoutSec: { type: "number" } },
+          required: ["batchId"],
+        },
+        "/lead/wait_for_batch",
+      );
+      registerOrcaTool(
+        "read_report",
+        "Read full or paginated text of a long worker report by reportId.",
+        {
+          type: "object",
+          properties: { reportId: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } },
+          required: ["reportId"],
+        },
+        "/lead/read_report",
+      );
+      registerOrcaTool("list_saved_teams", "List reusable saved team templates.", { type: "object", properties: {} }, "/lead/list_saved_teams");
+      registerOrcaTool(
+        "save_team",
+        "Save or update a reusable team template.",
+        {
+          type: "object",
+          properties: {
+            savedTeamId: { type: "string" },
+            name: { type: "string" },
+            defaultPermissionMode: { type: "string" },
+            members: { type: "array", items: { type: "object" } },
+            expectedRevision: { type: "number" },
+          },
+          required: ["name", "members"],
+        },
+        "/lead/save_team",
+      );
+      registerOrcaTool(
+        "delete_saved_team",
+        "Delete a saved team template by savedTeamId.",
+        { type: "object", properties: { savedTeamId: { type: "string" } }, required: ["savedTeamId"] },
+        "/lead/delete_saved_team",
+      );
+    }
+  }
+
+  // Stage B2.5: Flow Copilot tools (only mounted for sessionKind === 'flow_copilot')
+  if (copilotUrl && typeof (pi as any).registerTool === "function") {
+    const callCopilot = async (endpoint: string, body: Record<string, unknown>) => {
+      const resp = await fetch(copilotUrl + endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { code?: string; message?: string } };
+      if (!resp.ok || !json.ok) {
+        const prefix = json.error && json.error.code ? "[" + json.error.code + "] " : "";
+        throw new Error(prefix + ((json.error && json.error.message) || ("Copilot error HTTP " + resp.status)));
+      }
+      return json.result;
+    };
+
+    const registerCopilotTool = (
+      name: string,
+      description: string,
+      parameters: Record<string, unknown>,
+      endpoint: string,
+    ) => {
+      (pi as any).registerTool({
+        name,
+        label: name,
+        description,
+        promptSnippet: name + ": " + description,
+        parameters,
+        async execute(_id: string, params: Record<string, unknown>) {
+          const result = await callCopilot(endpoint, params ?? {});
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+        },
+      });
+    };
+
+    registerCopilotTool(
+      "copilot_list_teammates",
+      "ALWAYS call this first to search existing AI & Human teammates in the workspace before creating new ones (Reuse-First).",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          kind: { type: "string", enum: ["ai", "human"] },
+        },
+      },
+      "/teammates/list",
+    );
+
+    registerCopilotTool(
+      "copilot_create_teammate",
+      "Create a missing AI or Human teammate and bind it to the current project. Only call after copilot_list_teammates confirms no suitable teammate exists.",
+      {
+        type: "object",
+        properties: {
+          slug: { type: "string" },
+          displayName: { type: "string" },
+          kind: { type: "string", enum: ["ai", "human"] },
+          roleCategory: { type: "string", enum: ["lead", "developer", "reviewer", "tester", "cua", "analyst", "custom"] },
+          personaPrompt: { type: "string" },
+          modelRoute: { type: "string" },
+          permissionMode: { type: "string", enum: ["read-only", "workspace-write", "full-access"] },
+          worktreeMode: { type: "string", enum: ["shared_root", "isolated_worktree", "cua_sandbox"] },
+          boundSkills: { type: "array", items: { type: "string" } },
+          wikiWritePaths: { type: "array", items: { type: "string" } },
+          humanProfile: {
+            type: "object",
+            properties: {
+              email: { type: "string" },
+              title: { type: "string" },
+              notifyChannel: { type: "string", enum: ["inbox", "im", "email"] },
+            },
+          },
+        },
+        required: ["slug", "displayName"],
+      },
+      "/teammates/create",
+    );
+
+    registerCopilotTool(
+      "copilot_list_workflows",
+      "List existing saved/verified SOP workflows available to embed as reusable sub_workflow nodes (Reuse-First).",
+      { type: "object", properties: { verifiedOnly: { type: "boolean" } } },
+      "/workflows/list",
+    );
+
+    registerCopilotTool(
+      "copilot_list_capabilities",
+      "List real installed Skills, approved External MCP Tools, and installed Hosted Apps/Plugins so you can attach accurate capabilityOverlay items to SOP nodes.",
+      { type: "object", properties: {} },
+      "/capabilities/list",
+    );
+
+    registerCopilotTool(
+      "copilot_get_workflow_draft",
+      "Read the current project workflows and active canvas draft DSL.",
+      { type: "object", properties: { slug: { type: "string" } } },
+      "/workflow/get",
+    );
+
+    registerCopilotTool(
+      "copilot_apply_workflow_draft",
+      "Validate and push a complete WorkflowDslV1 draft directly to the user's canvas in real time. Reuse existing teammates first; for any needed role not yet in the teammate roster, include a draft entry in missingTeammates so the user can confirm creation or pick an existing mate.",
+      {
+        type: "object",
+        properties: {
+          summary: { type: "string" },
+          dsl: { type: "object" },
+          reusedTeammateSlugs: { type: "array", items: { type: "string" } },
+          createdTeammateSlugs: { type: "array", items: { type: "string" } },
+          missingTeammates: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                slug: { type: "string" },
+                displayName: { type: "string" },
+                kind: { type: "string", enum: ["ai", "human"] },
+                roleCategory: { type: "string" },
+                personaPrompt: { type: "string" },
+                permissionMode: { type: "string" },
+                boundSkills: { type: "array", items: { type: "string" } },
+                reason: { type: "string" },
+              },
+              required: ["slug", "displayName"],
+            },
+          },
+        },
+        required: ["summary", "dsl"],
+      },
+      "/workflow/apply-draft",
+    );
+
+    registerCopilotTool(
+      "copilot_trigger_test_run",
+      "Execute a test run (isTestRun=true) of the provided or latest proposed workflow draft to verify all nodes work before publishing.",
+      {
+        type: "object",
+        properties: {
+          dsl: { type: "object" },
+          inputs: { type: "object" },
+        },
+      },
+      "/workflow/test-run",
+    );
   }
 }
 `;
@@ -584,6 +1184,9 @@ export class PiAdapter implements AgentAdapter {
       if (input.forgeEndpointUrl) dockerArgs.push('-e', `RAKKO_FORGE_URL=${input.forgeEndpointUrl}`);
       if (input.questionEndpointUrl) dockerArgs.push('-e', `RAKKO_QUESTION_URL=${input.questionEndpointUrl}`);
       if (input.kmEndpointUrl) dockerArgs.push('-e', `RAKKO_KM_URL=${input.kmEndpointUrl}`);
+      if (input.orcaEndpointUrl) dockerArgs.push('-e', `RAKKO_ORCA_URL=${input.orcaEndpointUrl}`);
+      if (input.orcaRole) dockerArgs.push('-e', `RAKKO_ORCA_ROLE=${input.orcaRole}`);
+      if (input.copilotEndpointUrl) dockerArgs.push('-e', `RAKKO_COPILOT_URL=${input.copilotEndpointUrl}`);
       if (cAppendixPath) dockerArgs.push('-e', `RAKKO_SYSTEM_APPENDIX_PATH=${cAppendixPath}`);
       if (input.reasoningEffort) dockerArgs.push('-e', `RAKKO_REASONING_EFFORT=${input.reasoningEffort}`);
 
@@ -634,6 +1237,15 @@ export class PiAdapter implements AgentAdapter {
       }
       if (input.kmEndpointUrl) {
         childEnv.RAKKO_KM_URL = input.kmEndpointUrl;
+      }
+      if (input.orcaEndpointUrl) {
+        childEnv.RAKKO_ORCA_URL = input.orcaEndpointUrl;
+      }
+      if (input.orcaRole) {
+        childEnv.RAKKO_ORCA_ROLE = input.orcaRole;
+      }
+      if (input.copilotEndpointUrl) {
+        childEnv.RAKKO_COPILOT_URL = input.copilotEndpointUrl;
       }
       if (hostAppendixPath) {
         childEnv.RAKKO_SYSTEM_APPENDIX_PATH = hostAppendixPath;

@@ -111,6 +111,34 @@ export function moveQueuedMessage(
   };
 }
 
+/** Cindy-aligned per-item hold: pauses only this message while other pending items continue draining. */
+export function holdQueuedMessage(
+  state: OrcaQueueState,
+  id: string,
+  expectedVersion?: number,
+): OrcaQueueState {
+  assertVersion(state, expectedVersion);
+  assertMutableItem(state.items.find((i) => i.id === id), id);
+  return {
+    version: state.version + 1,
+    items: state.items.map((i) => (i.id === id ? { ...i, status: 'paused' } : i)),
+  };
+}
+
+/** Cindy-aligned per-item release: restores a held message to pending at its original position. */
+export function releaseQueuedMessage(
+  state: OrcaQueueState,
+  id: string,
+  expectedVersion?: number,
+): OrcaQueueState {
+  assertVersion(state, expectedVersion);
+  assertMutableItem(state.items.find((i) => i.id === id), id);
+  return {
+    version: state.version + 1,
+    items: state.items.map((i) => (i.id === id ? { ...i, status: 'pending' } : i)),
+  };
+}
+
 export function dequeueNextPending(state: OrcaQueueState): {
   state: OrcaQueueState;
   dispatched: OrcaQueueItem | null;

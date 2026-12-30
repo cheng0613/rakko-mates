@@ -119,3 +119,44 @@ export function archiveWorker(state: WorkerMachineState): WorkerMachineState {
   }
   return { ...state, status: 'archived' };
 }
+
+/**
+ * 64KB UTF-16 surrogate-safe rolling tail buffer for worker fallback reports (Spec 01 §5.1 / CT-04).
+ */
+export class CapturedTextBuffer {
+  private buf = '';
+  private truncated = false;
+  readonly maxChars: number;
+
+  constructor(maxChars = 64 * 1024) {
+    this.maxChars = maxChars;
+  }
+
+  append(chunk: string): void {
+    if (!chunk) return;
+    this.buf += chunk;
+    if (this.buf.length > this.maxChars) {
+      let cut = this.buf.length - this.maxChars;
+      // Avoid slicing in the middle of a UTF-16 surrogate pair
+      const code = this.buf.charCodeAt(cut);
+      if (code >= 0xdc00 && code <= 0xdfff && cut < this.buf.length - 1) {
+        cut += 1;
+      }
+      this.buf = this.buf.slice(cut);
+      this.truncated = true;
+    }
+  }
+
+  getText(): string {
+    return this.buf;
+  }
+
+  wasTruncated(): boolean {
+    return this.truncated;
+  }
+
+  clear(): void {
+    this.buf = '';
+    this.truncated = false;
+  }
+}

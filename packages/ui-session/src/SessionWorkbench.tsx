@@ -7,6 +7,7 @@ import {
   type ReasoningEffort,
   type RuntimeKind,
   type SessionCheckpointRecord,
+  type SessionKind,
   type SessionWorkLedger,
   type SidebarTagColor,
   type WorkspaceDriverCapability,
@@ -26,6 +27,8 @@ export interface SessionSummary {
   worktreeId?: string;
   workspaceDriver?: WorkspaceDriverKind;
   projectId?: string;
+  sessionKind?: SessionKind;
+  teammateSlug?: string;
   isPinned?: boolean;
   archivedAtMs?: number;
   isUnread?: boolean;
@@ -111,6 +114,17 @@ export interface SessionWorkbenchProps {
   driverCapabilities?: WorkspaceDriverCapability[];
   activeProjectName?: string;
   worktreeBranch?: string;
+  /** B2.7-3: Dialog-first New Project mode + bottom-right local/remote selector + unified @mention roster */
+  newProjectMode?: boolean;
+  newProjectName?: string;
+  onNewProjectNameChange?: (name: string) => void;
+  newProjectDeployment?: 'local' | 'cloud_ready';
+  onNewProjectDeploymentChange?: (target: 'local' | 'cloud_ready') => void;
+  onCancelNewProjectMode?: () => void;
+  mentionWorkflows?: Array<{ id: string; slug: string; name: string; bindingKind?: string }>;
+  mentionTeammates?: Array<{ slug: string; displayName: string; kind: 'ai' | 'human'; roleCategory: string }>;
+  mentionWikiPages?: Array<{ path: string; title: string }>;
+  onReadWikiExcerpt?: (path: string) => Promise<string | null>;
   availableHarnesses: HarnessOption[];
   modelGroups: string[];
   modelCatalog?: ModelCatalogEntry[];
@@ -171,6 +185,18 @@ export interface SessionWorkbenchProps {
   onOpenModelSettings?: () => void;
   onSelectSessionRef?: (sessionId: string) => void;
   onNewTask?: () => void;
+  orcaMode?: {
+    pendingEnabled: boolean;
+    teamActive: boolean;
+    workerCount: number;
+    runningCount: number;
+    splitOpen: boolean;
+    savedTeams: Array<{ id: string; name: string; memberCount: number }>;
+    selectedSavedTeamId: string;
+    onSelectPendingOrca: (enabled: boolean, savedTeamId?: string) => void;
+    onStartNow?: (savedTeamId?: string) => Promise<void>;
+    onToggleSplit: () => void;
+  };
 }
 
 interface ToolStepItem {
@@ -538,7 +564,7 @@ export function buildScrubberItems(turns: readonly RenderedTurn[], fallbackHarne
   return items;
 }
 
-type OpenPopover = 'plus' | 'perm' | 'model' | 'effort' | 'ws' | 'ledger' | 'new-node' | 'new-mode' | null;
+type OpenPopover = 'plus' | 'perm' | 'collab' | 'model' | 'effort' | 'ws' | 'ledger' | 'new-node' | 'new-mode' | null;
 
 interface LiveRunTelemetry {
   startedAtMs: number;
@@ -568,6 +594,16 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     driverCapabilities = [],
     activeProjectName,
     worktreeBranch,
+    newProjectMode = false,
+    newProjectName = '',
+    onNewProjectNameChange,
+    newProjectDeployment = 'local',
+    onNewProjectDeploymentChange,
+    onCancelNewProjectMode,
+    mentionWorkflows = [],
+    mentionTeammates = [],
+    mentionWikiPages = [],
+    onReadWikiExcerpt,
     availableHarnesses,
     modelGroups,
     modelCatalog = [],
@@ -606,6 +642,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     onOpenModelSettings,
     onSelectSessionRef,
     onNewTask,
+    orcaMode,
   } = props;
 
   const [draft, setDraft] = useState('');
@@ -624,6 +661,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const [denyReasons, setDenyReasons] = useState<Record<string, string>>({});
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [atSuggestions, setAtSuggestions] = useState<string[]>([]);
+  const [atQuery, setAtQuery] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
 
   // Cindy Composer Popovers & Search State
@@ -824,10 +862,11 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     };
   }, []);
 
-  const getAnchoredPopConfig = (kind: 'plus' | 'perm' | 'model' | 'effort') => {
-    const estSize: Record<'plus' | 'perm' | 'model' | 'effort', { width: number; height: number; align: 'left' | 'right' }> = {
+  const getAnchoredPopConfig = (kind: 'plus' | 'perm' | 'collab' | 'model' | 'effort') => {
+    const estSize: Record<'plus' | 'perm' | 'collab' | 'model' | 'effort', { width: number; height: number; align: 'left' | 'right' }> = {
       plus: { width: 344, height: 340, align: 'left' },
       perm: { width: 268, height: 170, align: 'left' },
+      collab: { width: 288, height: 220, align: 'left' },
       model: { width: 416, height: 410, align: 'right' },
       effort: { width: 292, height: 145, align: 'right' },
     };
@@ -837,7 +876,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     };
   };
 
-  const toggleAnchoredPop = (kind: 'plus' | 'perm' | 'model' | 'effort', anchorEl: HTMLElement) => {
+  const toggleAnchoredPop = (kind: 'plus' | 'perm' | 'collab' | 'model' | 'effort', anchorEl: HTMLElement) => {
     if (openPop === kind) {
       setOpenPop(null);
       setPopPos(null);
@@ -859,7 +898,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
   // Re-measure anchored composer popover after DOM layout & on window resize so it never clips or drifts
   useLayoutEffect(() => {
-    if (openPop !== 'plus' && openPop !== 'perm' && openPop !== 'model' && openPop !== 'effort') {
+    if (openPop !== 'plus' && openPop !== 'perm' && openPop !== 'collab' && openPop !== 'model' && openPop !== 'effort') {
       return;
     }
     const recompute = () => {
@@ -991,17 +1030,45 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
   const handleDraftChange = (val: string) => {
     setDraft(val);
-    const m = val.match(/(?:^|\s)@([^\s@]{1,64})$/);
-    if (m && onSearchFiles && connected) {
-      void onSearchFiles(effectiveWorkingDir || '.', m[1]!).then(setAtSuggestions).catch(() => setAtSuggestions([]));
-    } else if (atSuggestions.length > 0) {
-      setAtSuggestions([]);
+    const m = val.match(/(?:^|\s)@([^\s@]{0,64})$/);
+    if (m) {
+      const q = m[1] ?? '';
+      setAtQuery(q);
+      if (q.length >= 1 && onSearchFiles && connected) {
+        void onSearchFiles(effectiveWorkingDir || '.', q).then(setAtSuggestions).catch(() => setAtSuggestions([]));
+      } else {
+        setAtSuggestions([]);
+      }
+    } else {
+      if (atQuery !== null) setAtQuery(null);
+      if (atSuggestions.length > 0) setAtSuggestions([]);
+    }
+  };
+
+  const insertAtMentionToken = (token: string) => {
+    setDraft((prev) => prev.replace(/@[^\s@]{0,64}$/, `@${token} `));
+    setAtQuery(null);
+    setAtSuggestions([]);
+  };
+
+  const attachWikiMention = async (wikiPath: string) => {
+    insertAtMentionToken(`wiki:${wikiPath}`);
+    if (onReadWikiExcerpt) {
+      const excerpt = await onReadWikiExcerpt(wikiPath).catch(() => null);
+      if (excerpt) {
+        setAttachments((prev) =>
+          prev.some((a) => a.name === wikiPath)
+            ? prev
+            : [...prev, { name: wikiPath, mimeType: 'text/markdown', textExcerpt: excerpt.slice(0, 8000) }],
+        );
+      }
     }
   };
 
   const attachWorkspaceFile = async (relPath: string, insertMention = false) => {
     if (insertMention) {
-      setDraft((prev) => prev.replace(/@[^\s@]{1,64}$/, `@${relPath} `));
+      setDraft((prev) => prev.replace(/@[^\s@]{0,64}$/, `@${relPath} `));
+      setAtQuery(null);
       setAtSuggestions([]);
     }
     if (onReadFileExcerpt) {
@@ -1338,27 +1405,127 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   const dockerCap = driverCapabilities.find((c) => c.kind === 'docker_sandbox');
   const dockerReady = dockerCap ? dockerCap.available : false;
   const newNodePillLabel =
-    workspaceDriver === 'docker_sandbox'
-      ? 'Docker 沙箱'
-      : useWorktree || defaultSourceKind === 'git_repo'
-        ? '本机 · Worktree'
-        : '本机';
+    newProjectDeployment === 'cloud_ready'
+      ? '远端 · 云端就绪'
+      : workspaceDriver === 'docker_sandbox'
+        ? '本机 · Docker 沙箱'
+        : useWorktree || defaultSourceKind === 'git_repo'
+          ? '本机 · Worktree'
+          : '本机';
   const newModePillLabel = newTaskMode === 'orca' ? '协同' : newTaskMode === 'goal' ? '目标' : '对话';
+
+  const atQueryLower = (atQuery ?? '').toLowerCase();
+  const filteredAtWorkflows =
+    atQuery !== null
+      ? mentionWorkflows
+          .filter(
+            (w) =>
+              !atQueryLower ||
+              w.slug.toLowerCase().includes(atQueryLower) ||
+              w.name.toLowerCase().includes(atQueryLower),
+          )
+          .slice(0, 5)
+      : [];
+  const filteredAtTeammates =
+    atQuery !== null
+      ? mentionTeammates
+          .filter(
+            (t) =>
+              !atQueryLower ||
+              t.slug.toLowerCase().includes(atQueryLower) ||
+              t.displayName.toLowerCase().includes(atQueryLower),
+          )
+          .slice(0, 5)
+      : [];
+  const filteredAtWiki =
+    atQuery !== null
+      ? mentionWikiPages
+          .filter(
+            (p) =>
+              !atQueryLower ||
+              p.path.toLowerCase().includes(atQueryLower) ||
+              p.title.toLowerCase().includes(atQueryLower),
+          )
+          .slice(0, 5)
+      : [];
+  const hasAnyAtMenu =
+    atQuery !== null &&
+    (filteredAtWorkflows.length > 0 ||
+      filteredAtTeammates.length > 0 ||
+      filteredAtWiki.length > 0 ||
+      atSuggestions.length > 0);
 
   const composerBoxNode = (
     <div className={activeSession ? 'rk-composer-box' : 'rk-new-composer-box'}>
-      {atSuggestions.length > 0 && (
-        <div className="rk-at-menu" role="listbox" aria-label="引用文件建议">
-          {atSuggestions.slice(0, 8).map((file) => (
-            <button
-              key={file}
-              type="button"
-              className="rk-pop-item font-mono"
-              onClick={() => void attachWorkspaceFile(file, true)}
-            >
-              @{file}
-            </button>
-          ))}
+      {hasAnyAtMenu && (
+        <div className="rk-at-menu" role="listbox" aria-label="引用流程、伙伴、知识库与文件">
+          {filteredAtWorkflows.length > 0 && (
+            <>
+              <div className="rk-pop-group-label">流程 SOP（@slug 触发执行）</div>
+              {filteredAtWorkflows.map((wf) => (
+                <button
+                  key={`wf-${wf.id}`}
+                  type="button"
+                  className="rk-pop-item"
+                  onClick={() => insertAtMentionToken(wf.slug)}
+                >
+                  <span className="font-mono">@{wf.slug}</span>
+                  <span className="rk-pop-badge rk-truncate" style={{ maxWidth: 160 }}>
+                    {wf.name}
+                  </span>
+                </button>
+              ))}
+            </>
+          )}
+          {filteredAtTeammates.length > 0 && (
+            <>
+              <div className="rk-pop-group-label">伙伴（@slug 唤起分析 / 协作）</div>
+              {filteredAtTeammates.map((tm) => (
+                <button
+                  key={`tm-${tm.slug}`}
+                  type="button"
+                  className="rk-pop-item"
+                  onClick={() => insertAtMentionToken(tm.slug)}
+                >
+                  <span className="font-mono">@{tm.slug}</span>
+                  <span className="rk-pop-badge">
+                    {tm.displayName} · {tm.kind === 'human' ? '真人' : tm.roleCategory}
+                  </span>
+                </button>
+              ))}
+            </>
+          )}
+          {filteredAtWiki.length > 0 && (
+            <>
+              <div className="rk-pop-group-label">项目 LLM Wiki（只读附入上下文）</div>
+              {filteredAtWiki.map((wp) => (
+                <button
+                  key={`wk-${wp.path}`}
+                  type="button"
+                  className="rk-pop-item font-mono"
+                  onClick={() => void attachWikiMention(wp.path)}
+                >
+                  <span className="rk-truncate">@{wp.path}</span>
+                  <span className="rk-pop-badge">{wp.title}</span>
+                </button>
+              ))}
+            </>
+          )}
+          {atSuggestions.length > 0 && (
+            <>
+              <div className="rk-pop-group-label">工作区文件</div>
+              {atSuggestions.slice(0, 6).map((file) => (
+                <button
+                  key={file}
+                  type="button"
+                  className="rk-pop-item font-mono"
+                  onClick={() => void attachWorkspaceFile(file, true)}
+                >
+                  @{file}
+                </button>
+              ))}
+            </>
+          )}
         </div>
       )}
 
@@ -1678,6 +1845,94 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
         </div>
       )}
 
+      {/* POPOVER 4B: Collaboration Mode (Single Agent vs Orca Multi-Agent Team) */}
+      {openPop === 'collab' && orcaMode && (
+        <div
+          ref={activePopRef}
+          className="rk-popover rk-popover-anchored rk-perm-popover"
+          role="dialog"
+          aria-label="选择协作模式"
+          style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
+        >
+          <div className="rk-pop-group-label">执行协作模式</div>
+          {!orcaMode.teamActive ? (
+            <>
+              <button
+                type="button"
+                className={`rk-perm-option${!orcaMode.pendingEnabled ? ' selected' : ''}`}
+                onClick={() => {
+                  orcaMode.onSelectPendingOrca(false, '');
+                  setOpenPop(null);
+                }}
+              >
+                <div className="rk-perm-opt-title">单 Agent 模式</div>
+                <div className="rk-perm-opt-desc">当前会话由单个引擎直接执行任务</div>
+              </button>
+              <button
+                type="button"
+                className={`rk-perm-option${orcaMode.pendingEnabled && !orcaMode.selectedSavedTeamId ? ' selected' : ''}`}
+                onClick={() => {
+                  setOpenPop(null);
+                  if (activeSession && orcaMode.onStartNow) {
+                    void orcaMode.onStartNow('');
+                  } else {
+                    orcaMode.onSelectPendingOrca(true, '');
+                  }
+                }}
+              >
+                <div className="rk-perm-opt-title">
+                  {activeSession ? '立即开启 Orca 多 Agent 协同' : 'Orca 多 Agent 协同（Pi 默认双人班底）'}
+                </div>
+                <div className="rk-perm-opt-desc">
+                  发送后自动建 Lead + 独立 Worktree Workers 并展开主分屏
+                </div>
+              </button>
+              {orcaMode.savedTeams.length > 0 && (
+                <>
+                  <div className="rk-pop-group-label" style={{ marginTop: 4 }}>
+                    按已保存班底启动 Orca
+                  </div>
+                  {orcaMode.savedTeams.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      className={`rk-perm-option${orcaMode.pendingEnabled && orcaMode.selectedSavedTeamId === st.id ? ' selected' : ''}`}
+                      onClick={() => {
+                        setOpenPop(null);
+                        if (activeSession && orcaMode.onStartNow) {
+                          void orcaMode.onStartNow(st.id);
+                        } else {
+                          orcaMode.onSelectPendingOrca(true, st.id);
+                        }
+                      }}
+                    >
+                      <div className="rk-perm-opt-title">
+                        {st.name} ({st.memberCount} 人)
+                      </div>
+                      <div className="rk-perm-opt-desc">复用团队模板拉起并行 Worker</div>
+                    </button>
+                  ))}
+                </>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              className="rk-perm-option selected"
+              onClick={() => {
+                orcaMode.onToggleSplit();
+                setOpenPop(null);
+              }}
+            >
+              <div className="rk-perm-opt-title">
+                {orcaMode.splitOpen ? '折叠 Orca 协同分屏' : '展开 Orca 协同分屏'}（{orcaMode.workerCount} Worker）
+              </div>
+              <div className="rk-perm-opt-desc">当前会话已处于 Orca Lead 协作模式</div>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* POPOVER 4: Reasoning Effort 4-Step Slider Card */}
       {openPop === 'effort' && (
         <div
@@ -1795,6 +2050,40 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               </svg>
             </button>
           )}
+
+          {orcaMode && (
+            <button
+              type="button"
+              className={`rk-collab-pill${orcaMode.teamActive || orcaMode.pendingEnabled ? ' active' : ''}`}
+              title={
+                orcaMode.teamActive
+                  ? '展开/折叠 Orca 多 Agent 主舞台分屏'
+                  : orcaMode.pendingEnabled
+                    ? '已选择 Orca 多 Agent 协同模式，发送即自动拉起小队'
+                    : '切换单 Agent / Orca 多 Agent 协同模式'
+              }
+              aria-label="协作模式"
+              onClick={(e) => {
+                if (orcaMode.teamActive) {
+                  orcaMode.onToggleSplit();
+                } else {
+                  toggleAnchoredPop('collab', e.currentTarget);
+                }
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M12 4v16" />
+              </svg>
+              <span>
+                {orcaMode.teamActive
+                  ? `Orca · ${orcaMode.workerCount}${orcaMode.runningCount > 0 ? ` (${orcaMode.runningCount}运行)` : ''}`
+                  : orcaMode.pendingEnabled
+                    ? 'Orca 协同'
+                    : '单 Agent'}
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="rk-composer-right">
@@ -1835,6 +2124,28 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               <span>{activeEffortMeta.label}</span>
             </button>
           </div>
+
+          {newProjectMode && onNewProjectDeploymentChange && (
+            <div className="rk-capsules" style={{ gap: 2 }} role="group" aria-label="项目创建位置">
+              <button
+                type="button"
+                className={newProjectDeployment === 'local' ? 'rk-btn-solid' : 'rk-btn-ghost-sm'}
+                style={{ padding: '3px 9px', fontSize: 11.5 }}
+                onClick={() => onNewProjectDeploymentChange('local')}
+              >
+                本机
+              </button>
+              <button
+                type="button"
+                className={newProjectDeployment === 'cloud_ready' ? 'rk-btn-solid' : 'rk-btn-ghost-sm'}
+                style={{ padding: '3px 9px', fontSize: 11.5 }}
+                title="本地先研，结构与多租户云端完全兼容，后期可一键切远端节点或绑定 GitLab"
+                onClick={() => onNewProjectDeploymentChange('cloud_ready')}
+              >
+                远端
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
@@ -1916,6 +2227,41 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
         <div className="rk-empty-stage">
           <div ref={composerWrapRef} className="rk-new-center-col">
             {micNotice && <div className="rk-inline-toast" style={{ marginBottom: 8 }}>{micNotice}</div>}
+
+            {newProjectMode && (
+              <div className="rk-flat-card" style={{ marginBottom: 10, padding: '10px 12px', gap: 8 }}>
+                <div className="rk-approval-head">
+                  <div className="rk-capsules">
+                    <strong style={{ fontSize: 13 }}>新建项目 · 对话式启动</strong>
+                    <span className="rk-pill">自动初始化 3 层 LLM Wiki</span>
+                  </div>
+                  {onCancelNewProjectMode && (
+                    <button type="button" className="rk-btn-ghost-sm" onClick={onCancelNewProjectMode}>
+                      取消
+                    </button>
+                  )}
+                </div>
+                <div className="rk-form-row" style={{ gap: 8 }}>
+                  <input
+                    className="rk-field"
+                    style={{ flex: 1 }}
+                    placeholder="项目名称（可选，留空将根据首条需求自动命名）"
+                    value={newProjectName}
+                    onChange={(e) => onNewProjectNameChange?.(e.target.value)}
+                  />
+                  <input
+                    className="rk-field font-mono"
+                    style={{ flex: 1 }}
+                    placeholder="本地工作目录（默认 .，GitLab 可后期在项目设置绑定）"
+                    value={workingDir}
+                    onChange={(e) => setWorkingDir(e.target.value)}
+                  />
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                  先在对话框右下角选择「本机 / 远端」，直接输入项目目标或键入 <code className="font-mono">@</code> 提及已有流程 / 伙伴即可创建并启动。
+                </div>
+              </div>
+            )}
 
             <div className="rk-new-brand-row">
               <div className="rk-new-brand-mark">
@@ -2006,12 +2352,15 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       )}
                       <button
                         type="button"
-                        className="rk-pop-item"
-                        disabled
-                        title="Stage D 云端团队版支持同网段 LAN 与成员共享节点"
+                        className={`rk-pop-item${newProjectDeployment === 'cloud_ready' ? ' selected' : ''}`}
+                        title="切换为远端 / 云端多租户就绪模式（后期可绑定 GitLab 仓库与云端执行节点）"
+                        onClick={() => {
+                          onNewProjectDeploymentChange?.('cloud_ready');
+                          setOpenPop(null);
+                        }}
                       >
-                        <span>📡 同网段 LAN / 共享节点</span>
-                        <span className="rk-pop-badge">Stage D</span>
+                        <span>☁ 远端 · 云端多租户就绪</span>
+                        <span className="rk-pop-badge">Cloud</span>
                       </button>
                     </div>
                   )}

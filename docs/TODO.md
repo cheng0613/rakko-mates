@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.1` · **更新日期**：`2026-12-29` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
-> **v2.1 修订说明（ADR-0003）**：Stage A（A1–A4）已 100% 收官；Stage B 内部重排为 **B0（轻量项目资产中枢与 FTS5 知识库）→ B1（Cindy 对齐版 Pi Orca 协同）→ B2（LoopForge 式自有 SOP 编排 + Scheduler）→ B3（轻量 Browser CDP + 单品真拆）**。
+> **文档版本**：`v2.5` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
+> **v2.5 修订说明**：增设 **B2.8（对齐主流 3 层 LLM Wiki 规范 `SCHEMA.md + raw/ + wiki/`、落地标准 `Ingest / Query / Lint` 闭环、自动留存原始上下文并独立「知识库」一级菜单）**。
 
 ---
 
@@ -71,19 +71,49 @@
 - [x] **B0-05 · 前端项目资产视图**：在 `EcosystemPanel` 增设「项目资产」子页（文件上传与静态资源列表/`asset://` 复制、轻量 KB 检索与版本热更新、项目会话上下文时间线）
 
 ### B1 · Cindy 对齐版 Orca 多 Agent 协同（Pi 优先）
-- [ ] **B1-01 · `services/orca-coordinator` 核心引擎（Cindy 对齐子集）**：连接级 `mcp_binding_token` 宿主鉴权与双侧 MCP（Lead：`start_team / create_workers / list_workers / send_to_worker / interrupt_worker / 队列原子操作含 hold & release / switch_focus / set_worker_runtime / idle_worker / archive_worker / end_team / wait_for_batch / read_report / save_team CRUD`；Worker：`send_to_lead` + 长期记忆只读防线，**CT-01 ~ CT-06、CT-08 ~ CT-10、SVC-06**）；先以 Pi Lead + Pi Workers 跑通，Task Board DAG / 多人 Control Lease 视实战按需追加
-- [ ] **B1-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/hold/Steer、Worktree Diff 批注合流、全局顶部铃铛待办聚合（**UX-02、UX-03**）
+- [x] **B1-01 · `services/orca-coordinator` 核心引擎（Cindy 对齐子集）**：连接级 `mcp_binding_token` 宿主鉴权与双侧 MCP（Lead：`start_team / create_workers / list_workers / send_to_worker / interrupt_worker / 队列原子操作含 hold & release / switch_focus / set_worker_runtime / idle_worker / archive_worker / end_team / wait_for_batch / read_report / save_team CRUD`；Worker：`send_to_lead` + 长期记忆只读防线，**CT-01 ~ CT-06、CT-08 ~ CT-10、SVC-06**）；先以 Pi Lead + Pi Workers 跑通，Task Board DAG / 多人 Control Lease 视实战按需追加
+- [x] **B1-02 · `packages/ui-orca` 与全局 `Attention Inbox`**：Cindy 式 `OrcaSplitView` 分屏、Worker 队列编辑/hold/Steer、Worktree Diff 批注合流、全局顶部铃铛待办聚合（**UX-02、UX-03**）
 
 ### B2 · LoopForge 风格自有 SOP 编排引擎（`services/workflow-orchestrator`）
-- [ ] **B2-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：
+- [x] **B2-01 · `RakkoNativeEngine` 核心引擎（原 `M3-01`）**：
   - 7 类节点执行器（`teammate_agent` / `orca_team` / `deterministic(shell/script/http/mcp/git)` / `control` / `human_gate` / `cua_action` / 预留 `dify_app` 槽）、不可变 Run Snapshot、Checkpoint 断点续跑、重试/超时/错误路由（**WT-01 ~ WT-03**）
   - **LoopForge 核心机制**：基于 B0 `asset://` 传递节点上下游产物、确定性 Script/Test 节点退出码卡关、`human_gate` 打回指定上游节点返工（`reject_to_node` 保留工作区）、取消后单分支重跑恢复兄弟分支、Preview 产物提取并直通 Module 2 沙箱展示、对话按 `workspaceRunId` 借用/接管运行中工作区
   - **Replay-from-Node**（上游 Checkpoint `$0` 复用分支重跑，**WT-04**）与 Workflow ↔ Orca 双向嵌套深度（≤3）/预算熔断护栏（**WT-05**）
-- [ ] **B2-02 · AI 数字团队资产化（原 `M3-02`）**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
-- [ ] **B2-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
-- [ ] **B2-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
+- [x] **B2-02 · AI 数字团队资产化（原 `M3-02`）**：`Teammate` 与 `TeamBlueprint` 版本化 CRUD、模型降级链、工具最小权限白名单、一键拉起班底
+- [x] **B2-03 · 后台定时调度与触发器（`knowledge-memory` Scheduler）**：Cron / Interval / Webhook HMAC / Event + `fire_key` 幂等 + 防重入与并发吞吐上限（**KM-06、KM-07**）
+- [x] **B2-04 · `packages/ui-workflow` 编排与运行工作台**：React Flow 画布 ↔ YAML 双向无损编辑器（**UX-04**）、Human Gate 审阅/打回卡片、Replay 对比视图、Teammates / Blueprints 与定时调度页
+
+### B2.5 · 项目三要素空间 × Project LLM Wiki × 伙伴即节点 × 画布编排助手
+> 详见 [docs/plans/stage-b2-5-project-wiki-and-copilot.md](./plans/stage-b2-5-project-wiki-and-copilot.md)。
+- [x] **B2.5-01 · 统一项目/伙伴/SOP/Wiki 契约**：`Project` 扩展默认入口模式（`workflow / orca / chat`）与上云预留标记；`Teammate` 统一 `kind: 'ai' | 'human'` 与 `wikiWritePaths` / 项目伙伴绑定；`Workflow` 归属 `projectId` 与验真试跑标记（`lastVerifiedRunId`）；`human_gate` 支持指派真人伙伴；`KnowledgeMemoryPort` 增补 Project LLM Wiki 契约
+- [x] **B2.5-02 · Project LLM Wiki 与伙伴运行期闭环**：`services/knowledge-memory` 落地 `raw/`（`asset://`）+ `wiki/`（`index.md` + `[[双链]]` + FTS5 + 伙伴写路径校验 + 一键导出 `.rakko/wiki/`）+ `log.md` + `wiki_lint`；`runAgentNode` 全量生效 `boundSkills / allowedMcpTools / worktreeMode / dedicatedMemoryScope / resume_on_rework`；Pi 工具链挂载 `wiki_read/write/search/lint` 并自动注入 ≤3KB `wiki/index.md`
+- [x] **B2.5-03 · 画布右侧「编排助手（Flow Copilot）」后端工具链**：受管 Pi 会话按需挂载 `copilot_list_teammates / copilot_create_teammate / copilot_get_workflow_draft / copilot_apply_workflow_draft / copilot_trigger_test_run`（强制 Reuse-First 优先复用已有伙伴，缺失新建）；支持草稿试跑与验真发布
+- [x] **B2.5-04 · 项目向导、三要素空间与画布 Copilot UI**：两步新建项目向导（命名/Git/本地或云端 → 选 Orca 或 SOP 编排）；统一「项目空间（流程 · 伙伴 · 知识库 LLM Wiki · 对话/Orca）」；画布左侧伙伴池 + 顶部试跑验真栏 + 右侧 Flow Copilot 对话框；外部对话一键沉淀为伙伴；项目可移植包导出（为 Stage C/D 平滑上云铺路）
+
+### B2.6 · 企业级 SOP 深度编排、节点能力叠加与版本化上下文工程
+> 详见 [docs/plans/stage-b2-6-sop-orchestration-and-context-engineering.md](./plans/stage-b2-6-sop-orchestration-and-context-engineering.md)。
+- [x] **B2.6-A · 非阻塞流式运行、子流程复用与审批证据闭环**：新增 `sub_workflow` 子流程节点（环检测/深度 ≤ 3/预算归集/审批穿透/双击面包屑下钻）；非阻塞试跑与画布内联状态追踪；`human_gate` 同屏内嵌代码 Git Diff / Preview 沙箱 / Wiki Diff；单节点独立调试 + Pin Mock 上游数据；画布顶栏瘦身、连线点击配条件与一键自动排版
+- [x] **B2.6-B · 节点能力 Overlay、`{{`/`@` 变量选择器与微应用桥接补齐**：节点级 `capabilityOverlay`（可视化多选叠加 Skills / External MCP / Hosted Apps Plugins，运行期含返工续接生效，支持回写伙伴或另存新伙伴）；接实 `app-sandbox-server` 中 `kb/search`、`workflow/run`、`mcp/call` 三个槽位；Prompt `{{` / `@` 智能变量选择器；Copilot 新增子流程/能力发现、选中节点定向改图与变更高亮
+- [x] **B2.6-C · 版本化项目上下文工程（L0/L1/L2）**：`km_wiki_revisions` 页级不可变快照（Diff + 一键回滚）+ `km_context_snapshots` Run/项目里程碑（支持 `pin_on_run_start` 锁版）；L0 路由索引升级 + 统一跨源定位 `project_context_locate` + `wiki_history/diff/read(version)`；SOP/节点级上下文策略配置 UI 与主聊天框 `@sop-slug` 轻触发入口
+
+### B2.7 · 项目全链路闭环、Project LLM Wiki 与跨项目上下文编排
+> 详见 [docs/plans/stage-b2-7-project-lifecycle-and-layered-wiki.md](./plans/stage-b2-7-project-lifecycle-and-layered-wiki.md)。
+- [x] **B2.7-0 · 一级菜单独立拆分与设置收口**：`伙伴` / `流程`（列表 CRUD → 全宽 Canvas，关闭全局右侧栏） / `定时任务` 独立为与应用托管同级的一级菜单；落地模型供应商设置视图与全量门禁验真
+- [x] **B2.7-1 · 6 层 Project LLM Wiki（L0–L5）与跨项目只读引用**：初始化 L0 索引地图 / L1 `raw/` 原始资产 / L2 领域规格 / L3 编排经验 / L4 对话轨迹 / L5 快照归档六层骨架；SOP 完成与审批打回自动蒸馏沉淀；支持节点/伙伴通过 `externalWikiRefs` 只读挂载其他项目知识库（`SEC-08` 标签隔离）
+- [x] **B2.7-2 · 项目 ↔ SOP 独立 ID 多对多绑定与后期热配 GitLab**：新增 `wf_project_bindings` 关联表（复用已有流程独立 `wf_*` ID 或新建/派生项目副本）；项目支持后期随时补配/修改 GitLab 仓库、分支与运行落点（本机 / 云端多租户）
+- [x] **B2.7-3 · 对话优先「新建项目」、底部「本机/远端」切换与统一 `@` 提及**：点「新建项目」直接进入项目对话页，底部右侧切换本机/远端运行位置；输入框 `@` 分组补全 `@流程` / `@伙伴` / `@项目Wiki` / `@文件`，支持 `@伙伴` 直接介入分析需求或 `@流程` 触发执行
+- [x] **B2.7-4 · Flow Copilot 多模态传图编排、缺失伙伴引导创建与跨项目知识库选择器**：编排助手支持上传/粘贴图片（同步归档 L1 `raw/`）生成 DAG；外部伙伴缺失时展示结构化草案卡引导一键新建或改选已有伙伴；画布节点与伙伴属性抽屉支持跨项目选页微调
+- [x] **B2.7-5 · 信息台节点完成度回执、审批提醒与结项一键归档**：信息台聚合 SOP 节点完成度进度回执与人工审批提醒；任务/项目完成归档前自动生成 L5 归档总结与不可变 Context Snapshot
+
+### B2.8 · 主流 3 层 LLM Wiki 对齐、`Ingest/Query/Lint` 与独立「知识库」一级菜单 *(已完成)*
+> 详见 [docs/plans/stage-b2-8-mainstream-llm-wiki-and-knowledge-hub.md](./plans/stage-b2-8-mainstream-llm-wiki-and-knowledge-hub.md)。
+- [x] **B2.8-1 · 回归主流 3 层 LLM Wiki 与 `raw/` 原始上下文留存**：统一为 `SCHEMA.md` + `raw/`（不可变原典、LLM 硬只读）+ `wiki/`（`index.md` / `log.md` / `sources/` / `concepts/` / `entities/` / `outputs/`）；对话与 SOP 完整原文自动归档 `raw/`
+- [x] **B2.8-2 · 标准 `Ingest / Query / Lint` 闭环**：落地 `wikiIngestRaw`（编译 `raw/` 原典为 `wiki/sources/*.md` 并同步更新 `index.md` 与 `log.md`，支持 `fast` 模型与确定性降级）、`Query` 默认注入 `SCHEMA.md` + `index.md` 按需下钻原文、`Lint` 标出未编译 `raw/` 与跨项目全局搜索
+- [x] **B2.8-3 · 独立一级菜单「知识库」（全局跨项目上下文中心）**：新增同级一级菜单「知识库」（全宽无右侧栏），统一浏览活跃/已归档项目与跨项目全局检索，支持一键粘贴原始上下文与一键 Ingest 编译
+- [x] **B2.8-4 · 自动化测试与全量门禁验收**：补齐 `raw/` 只读防篡改、Ingest/Lint、跨项目检索与租户隔离单测及真浏览器端到端验收
 
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
+> 详见 [docs/plans/stage-b3-browser-cdp-and-standalone-shell.md](./plans/stage-b3-browser-cdp-and-standalone-shell.md)。
 - [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）
 - [ ] **B3-02 · `apps/standalone-shell` 首次真拆单品打包验收（原 `M2-05`）**：验证任一模块（如 `services/orca-coordinator` + `packages/ui-orca` 或 `services/app-hosting` + `packages/ui-app-hosting`）脱离总壳独立打包运行（**UX-08、SVC-05、SVC-08**），并完成 Playwright E2E（4 Worker ≥ 55 FPS）
 
@@ -119,6 +149,10 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.5` | `2026-12-30` | 增设 **B2.8（对齐主流 3 层 LLM Wiki `SCHEMA.md + raw/ + wiki/`、标准 `Ingest/Query/Lint` 闭环与独立「知识库」一级菜单）** |
+| `v2.4` | `2026-12-30` | 增设 **B2.7（项目全链路闭环、6 层 Project LLM Wiki、跨项目只读上下文挂载、一级菜单拆分、多模态编排助手与信息台/归档闭环）** |
+| `v2.3` | `2026-12-29` | 增设 **B2.6（`sub_workflow` 子流程、节点能力叠加、画布内联追踪与审批证据、版本化上下文工程 L0/L1/L2）** |
+| `v2.2` | `2026-12-29` | 增设 **B2.5（项目三要素空间 + Project LLM Wiki + AI/真人统一伙伴 + 画布右侧 Flow Copilot）**，置于 B2 之后、B3 之前优先收口核心研发编排体验 |
 | `v2.1` | `2026-12-29` | 对齐 ADR-0003：Stage B 重排为 B0（项目资产中枢 + 轻量 FTS5 KB）→ B1（Cindy 对齐版 Pi Orca）→ B2（LoopForge SOP + Scheduler）→ B3（轻量 CDP + 单品真拆） |
 | `v2.0` | `2026-12-29` | 对齐 ADR-0002：将剩余任务重排为 Stage A–D（双模工作区、P0 断点与 Pi 深度控制力、轻量生态核前置、LoopForge 自有编排优先、纳入 `apps/desktop`、Dify/重型 CUA/重型 KB 移至 Stage D） |
 | `v1.1` | `2026-12-28` | 同步已完成基线（M0/M1/M3-03/M4-03），聚焦 v0.1 模块切片 |

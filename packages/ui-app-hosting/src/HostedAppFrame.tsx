@@ -57,6 +57,8 @@ export function HostedAppFrame({
 }: HostedAppFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const replyOriginRef = useRef<string>('*');
+  const onBridgeInvokeRef = useRef(onBridgeInvoke);
+  onBridgeInvokeRef.current = onBridgeInvoke;
   const instanceId = useMemo(() => `inst_${appId}_${releaseId}_${Math.random().toString(36).slice(2, 8)}`, [appId, releaseId]);
   const [cardHeight, setCardHeight] = useState(260);
   const [handshakeReady, setHandshakeReady] = useState(false);
@@ -123,7 +125,7 @@ export function HostedAppFrame({
         const reqId = msg.id;
         const method = msg.method;
         const payload = (msg.payload && typeof msg.payload === 'object' ? msg.payload : {}) as Record<string, unknown>;
-        void onBridgeInvoke(method, payload)
+        void onBridgeInvokeRef.current(method, payload)
           .then((result) => {
             win.postMessage(
               {
@@ -156,7 +158,7 @@ export function HostedAppFrame({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [sandboxOrigin, instanceId, surface, theme, appVersion, approvedCapabilities, onBridgeInvoke]);
+  }, [sandboxOrigin, instanceId, surface, theme, appVersion, approvedCapabilities]);
 
   // Push live theme + token updates AFTER parent shell has committed data-theme to <html>
   useEffect(() => {

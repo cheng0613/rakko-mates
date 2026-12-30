@@ -8,3 +8,7 @@ export * from './app-manifest.js';
 export * from './ports.js';
 export * from './runtime.js';
 export * from './knowledge-memory.js';
+export * from './orca.js';
+export * from './teams.js';
+export * from './scheduler.js';
+export * from './cua.js';

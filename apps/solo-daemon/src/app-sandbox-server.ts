@@ -10,7 +10,9 @@ import {
 } from '@rakko/contracts';
 import { RAKKO_BRIDGE_JS } from '@rakko/app-sdk';
 import type { AppHostingService } from '@rakko/service-app-hosting';
+import type { KnowledgeMemoryService } from '@rakko/service-knowledge-memory';
 import type { ModelGatewayService, SemanticModelGroup } from '@rakko/service-model-gateway';
+import type { WorkflowOrchestratorService } from '@rakko/service-workflow-orchestrator';
 
 export interface SandboxServerDeps {
   appHosting: AppHostingService;
@@ -284,6 +286,8 @@ export async function startAppSandboxServer(deps: SandboxServerDeps): Promise<Sa
 export interface AppBridgeHandlerDeps {
   appHosting: AppHostingService;
   modelGateway: ModelGatewayService;
+  knowledgeMemory?: KnowledgeMemoryService;
+  workflowOrchestrator?: WorkflowOrchestratorService;
   sandboxOrigin: string;
 }
 
@@ -294,7 +298,12 @@ function mapAiTierToModelGroup(tier: AiModelTier): SemanticModelGroup {
 
 /** Shared executor for both embedded `postMessage` bridge calls and standalone `/api/app-bridge/v1/*` HTTP calls. */
 export async function executeAppBridgeMethod(
-  deps: { appHosting: AppHostingService; modelGateway: ModelGatewayService },
+  deps: {
+    appHosting: AppHostingService;
+    modelGateway: ModelGatewayService;
+    knowledgeMemory?: KnowledgeMemoryService;
+    workflowOrchestrator?: WorkflowOrchestratorService;
+  },
   ctx: RequestContext,
   payload: AppCapabilityTokenPayload,
   method: string,
@@ -452,20 +461,67 @@ export async function executeAppBridgeMethod(
   if (method === 'kb/search') {
     const kbTarget = String(body.kb ?? 'dedicated');
     deps.appHosting.assertKbAllowed(payload, kbTarget);
-    // shortcut: v0.1 focuses on app-hosting; full KB indexing/FTS5 connects when Wave 3 services/knowledge-memory lands
-    return { hits: [], note: 'Knowledge base capability approved; Wave 3 knowledge-memory engine not yet mounted.' };
+    const query = String(body.query ?? '').trim();
+    if (!query || !deps.knowledgeMemory) {
+      return { hits: [], promptBlock: '' };
+    }
+    const limit = typeof body.limit === 'number' ? Math.min(20, Math.max(1, body.limit)) : 8;
+    const isDedicated = kbTarget === 'dedicated';
+    const ownerKind = isDedicated ? 'hosted_app' : 'workspace';
+    const ownerId = isDedicated ? payload.appId : ctx.workspaceId;
+    return deps.knowledgeMemory.kbSearch(ctx, {
+      query,
+      ownerKind,
+      ownerId,
+      ...(isDedicated || kbTarget === 'workspace' ? {} : { kbSlug: kbTarget }),
+      limit,
+    });
   }
   if (method === 'workflow/run') {
-    const slug = String(body.slug ?? '');
+    const slug = String(body.slug ?? '').trim();
     deps.appHosting.assertWorkflowAllowed(payload, slug);
-    // shortcut: v0.1 focuses on app-hosting; Wave 3 workflow-orchestrator plugs into this capability-gated slot
-    return { status: 'slot_unmounted', slug, note: 'Workflow capability approved; Wave 3 workflow-orchestrator not yet mounted.' };
+    if (!slug) throw new RakkoError('INVALID_PARAMS', 'workflow/run requires slug');
+    if (!deps.workflowOrchestrator) {
+      throw new RakkoError('INTERNAL_ERROR', 'Workflow orchestrator is not attached');
+    }
+    const detail = await deps.workflowOrchestrator.startRun(ctx, {
+      slugOrId: slug,
+      ...(body.inputs && typeof body.inputs === 'object' ? { inputs: body.inputs as Record<string, unknown> } : {}),
+      ...(typeof body.projectId === 'string' ? { projectId: body.projectId } : {}),
+      ...(typeof body.async === 'boolean' ? { async: body.async } : {}),
+    });
+    return {
+      runId: detail.run.id,
+      status: detail.run.status,
+      spentMicros: detail.run.spentMicros,
+      previewUrls: detail.run.previewUrls,
+    };
   }
   if (method === 'mcp/call') {
-    const toolName = String(body.toolName ?? '');
-    deps.appHosting.assertMcpToolAllowed(payload, toolName);
-    // shortcut: v0.1 focuses on app-hosting; Wave 3 external MCP gateway plugs into this capability-gated slot
-    return { status: 'slot_unmounted', toolName, note: 'MCP tool capability approved; Wave 3 MCP gateway not yet mounted.' };
+    const qualified = String(body.toolName ?? '').trim();
+    deps.appHosting.assertMcpToolAllowed(payload, qualified);
+    if (!qualified) throw new RakkoError('INVALID_PARAMS', 'mcp/call requires toolName');
+    if (!deps.knowledgeMemory) {
+      throw new RakkoError('INTERNAL_ERROR', 'External MCP gateway is not attached');
+    }
+    let serverId = typeof body.serverId === 'string' ? body.serverId.trim() : '';
+    let toolName = qualified;
+    if (!serverId && qualified.includes('.')) {
+      const dot = qualified.indexOf('.');
+      serverId = qualified.slice(0, dot);
+      toolName = qualified.slice(dot + 1);
+    }
+    if (!serverId) {
+      throw new RakkoError('INVALID_PARAMS', 'mcp/call requires serverId or qualified "serverSlug.toolName"');
+    }
+    return deps.knowledgeMemory.mcpCallTool(ctx, {
+      serverId,
+      toolName,
+      ...(body.arguments && typeof body.arguments === 'object'
+        ? { arguments: body.arguments as Record<string, unknown> }
+        : {}),
+      allowedQualifiedTools: [qualified],
+    });
   }
   throw new RakkoError('NOT_FOUND', `Unknown app bridge method "${method}"`);
 }
