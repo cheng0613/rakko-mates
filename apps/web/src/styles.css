@@ -4837,3 +4837,109 @@
   flex: 1;
   min-width: 0;
 }
+
+/* =========================================================
+   B2.7: Live Node Telemetry & Unified Project Control Dock
+   ========================================================= */
+.rk-wf-live-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--status-warning);
+  background: var(--surface-subtle);
+}
+.rk-wf-live-line {
+  font-size: 11px;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.rk-wf-live-tail {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 68px;
+  overflow-y: auto;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-default);
+}
+.rk-proj-sop-dock {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+}
+.rk-proj-sop-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  flex-wrap: wrap;
+}
+.rk-proj-sop-dock-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 0;
+  cursor: pointer;
+  min-width: 0;
+}
+.rk-proj-sop-dock-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.rk-proj-sop-dock-body {
+  padding: 8px 14px 12px;
+  border-top: 1px solid var(--border-default);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.rk-proj-sop-nodes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rk-proj-sop-node {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-elevated);
+}
+.rk-proj-sop-node.st-running,
+.rk-proj-sop-node.st-waiting_human {
+  border-color: var(--status-warning);
+}
+.rk-proj-sop-node.st-succeeded {
+  border-color: var(--status-success);
+}
+.rk-proj-sop-node.st-failed {
+  border-color: var(--status-danger);
+}
+.rk-sb-sec-action {
+  border: 1px solid var(--border-default);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rk-sb-sec-action:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}

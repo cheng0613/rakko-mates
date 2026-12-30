@@ -598,4 +598,94 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
       repo.close();
     }
   });
+
+  it('B2.7: binds step sessionId live, truly interrupts active sessions on cancelRun, and supports share_run_session', async () => {
+    const repo = new WorkflowOrchestratorRepository(':memory:');
+    const ctx = makeCtx();
+    const interrupted: string[] = [];
+    const stepUpdates: Array<{ nodeId: string; status: string; sessionId?: string }> = [];
+    const seenResumeIds: Array<{ nodeId: string; resumeSessionId?: string }> = [];
+    let releaseSlowTurn: (() => void) | null = null;
+
+    const svc = createWorkflowOrchestratorService({
+      repository: repo,
+      onRunStreamEvent: (_runId, topic, data) => {
+        if (topic === 'workflow.step.updated') {
+          const s = (data as { step?: { nodeId: string; status: string; sessionId?: string } }).step;
+          if (s) stepUpdates.push({ nodeId: s.nodeId, status: s.status, ...(s.sessionId ? { sessionId: s.sessionId } : {}) });
+        }
+      },
+      runtime: {
+        runAgentNode: async (_ctx, input) => {
+          seenResumeIds.push({ nodeId: input.nodeId, ...(input.resumeSessionId ? { resumeSessionId: input.resumeSessionId } : {}) });
+          const sid = input.resumeSessionId ?? `ses_live_${input.nodeId}`;
+          input.onSessionBound?.(sid);
+          if (input.nodeId === 'slow_step') {
+            await new Promise<void>((resolve) => {
+              releaseSlowTurn = resolve;
+            });
+          }
+          return { text: `done:${input.nodeId}`, sessionId: sid, costMicros: 500 };
+        },
+        interruptSession: async (_ctx, sid) => {
+          interrupted.push(sid);
+          (releaseSlowTurn as (() => void) | null)?.();
+        },
+      },
+    });
+
+    try {
+      // 1. share_run_session: step_b reuses step_a's sessionId in the same run
+      await svc.saveWorkflow(ctx, {
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'shared-ctx-sop', name: '共享上下文 SOP', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 300, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 10 },
+          inputs: {},
+          nodes: [
+            { id: 'step_a', type: 'teammate_agent', config: { prompt: 'A', contextMode: 'share_run_session' } },
+            { id: 'step_b', type: 'teammate_agent', config: { prompt: 'B', contextMode: 'share_run_session' } },
+          ],
+          edges: [{ from: 'step_a', to: 'step_b' }],
+        },
+      });
+      const sharedRun = await svc.startRun(ctx, { slugOrId: 'shared-ctx-sop' });
+      expect(sharedRun.run.status).toBe('succeeded');
+      expect(seenResumeIds).toEqual([
+        { nodeId: 'step_a' },
+        { nodeId: 'step_b', resumeSessionId: 'ses_live_step_a' },
+      ]);
+
+      // 2. Live onSessionBound + cancelRun interrupts active session & prevents cancelled step from flipping to succeeded
+      await svc.saveWorkflow(ctx, {
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'cancel-live-sop', name: '取消实测 SOP', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 300, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 10 },
+          inputs: {},
+          nodes: [{ id: 'slow_step', type: 'teammate_agent', config: { prompt: 'Slow work' } }],
+          edges: [],
+        },
+      });
+      const asyncStarted = await svc.startRun(ctx, { slugOrId: 'cancel-live-sop', async: true });
+      await new Promise((r) => setTimeout(r, 30));
+      // Session was bound immediately while still running!
+      expect(stepUpdates.some((u) => u.nodeId === 'slow_step' && u.status === 'running' && u.sessionId === 'ses_live_slow_step')).toBe(true);
+
+      await svc.cancelRun(ctx, { runId: asyncStarted.run.id, reason: 'Stop now' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(interrupted).toEqual(['ses_live_slow_step']);
+      const finalDetail = await svc.getRun(ctx, { runId: asyncStarted.run.id });
+      expect(finalDetail.run.status).toBe('cancelled');
+      expect(finalDetail.steps[0]?.status).toBe('cancelled');
+    } finally {
+      repo.close();
+    }
+  });
 });
