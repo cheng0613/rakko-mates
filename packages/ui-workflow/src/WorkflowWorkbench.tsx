@@ -1520,7 +1520,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
           : '';
       const assetLine =
         archivedAssetUris.length > 0
-          ? `[已同步归档至项目 L1 raw/ 资产：${archivedAssetUris.join(', ')}]\n`
+          ? `[已同步归档至项目 raw/ 不可变原典：${archivedAssetUris.join(', ')}]\n`
           : '';
       const effectivePrompt = prompt || '请结合上传的原型/流程图设计对应的可执行 SOP 工作流 DAG。';
       const wrappedPrompt = `[当前画布 DSL 快照]\n${currentDslSummary}\n${focusLine}${assetLine}\n[用户指令]\n${effectivePrompt}`;
@@ -3054,7 +3054,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                     />
                     <div className="rk-approval-head">
                       <div className="rk-capsules">
-                        <label className="rk-btn-ghost-sm" style={{ cursor: 'pointer' }} title="上传原型图、架构图或流程图截图（同步归档 L1 raw/）">
+                        <label className="rk-btn-ghost-sm" style={{ cursor: 'pointer' }} title="上传原型图、架构图或流程图截图（同步归档 raw/ 原典）">
                           + 附图
                           <input
                             type="file"

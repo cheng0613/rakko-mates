@@ -24,6 +24,7 @@ import {
   type ContextSnapshotDiff,
   type ContextSnapshotDiffItem,
   type ContextSnapshotRecord,
+  type CrossProjectSearchHit,
   type ExternalWikiRef,
   type KbDocumentRecord,
   type KbOwnerKind,
@@ -59,6 +60,7 @@ import {
   type WikiArchiveResult,
   type WikiDiffResult,
   type WikiIndexPromptBlock,
+  type WikiIngestResult,
   type WikiLintIssue,
   type WikiLintReport,
   type WikiLogEntry,
@@ -161,6 +163,11 @@ export interface KnowledgeMemoryServiceOptions {
     schedule: ScheduleRecord,
     payload: { fireKey: string; triggerSource: 'timer' | 'webhook' | 'event' | 'manual'; webhookPayload?: unknown },
   ) => Promise<string | void>;
+  /** Optional L4-injected fast LLM summarizer for mainstream LLM Wiki Ingest compilation (falls back to deterministic). */
+  fastSummarize?: (
+    ctx: RequestContext,
+    input: { systemPrompt: string; userPrompt: string; maxTokens?: number },
+  ) => Promise<string>;
 }
 
 export interface KnowledgeMemoryService {
@@ -437,6 +444,23 @@ export interface KnowledgeMemoryService {
     ctx: RequestContext,
     input: { projectId: string; targetDir: string },
   ): Promise<{ exportRoot: string; pagesWritten: number; assetsManifestCount: number }>;
+  wikiIngestRaw(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      assetUriOrId: string;
+      autoUpdateIndex?: boolean | undefined;
+      teammateSlug?: string | undefined;
+    },
+  ): Promise<WikiIngestResult>;
+  wikiSearchAcrossProjects(
+    ctx: RequestContext,
+    input: {
+      query: string;
+      projectIds?: string[] | undefined;
+      limit?: number | undefined;
+    },
+  ): Promise<CrossProjectSearchHit[]>;
   wikiReadCrossProject(
     ctx: RequestContext,
     input: { refs: ExternalWikiRef[]; maxChars?: number | undefined },
@@ -1463,7 +1487,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         sizeBytes: rawBuf.length,
         sha256,
         ...(blobPath ? { blobPath } : {}),
-        ...(!blobPath && decodedText !== undefined ? { inlineText: decodedText } : {}),
+        ...(decodedText !== undefined ? { inlineText: decodedText.slice(0, 65_536) } : {}),
         ...(!blobPath && decodedText === undefined ? { inlineBase64: rawBuf.toString('base64') } : {}),
         textIndexed: shouldIndex,
         ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
@@ -1676,7 +1700,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       return repository.searchProjectContextEntries(ctx.workspaceId, input.projectId, input.query, input.limit ?? 15);
     },
 
-    // --- B2.5: Project LLM Wiki (raw/ + wiki/ + log.md) ---
+    // --- B2.5 / B2.8: Mainstream 3-Layer Project LLM Wiki (SCHEMA.md + raw/ + wiki/) ---
 
     async wikiEnsureIndex(ctx, input) {
       const projectId = input.projectId.trim();
@@ -1684,76 +1708,120 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
       }
       const existing = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/index.md');
-      if (existing) return existing;
+      if (existing) {
+        // Ensure SCHEMA.md exists for pre-B2.8 projects without overwriting existing content
+        if (!repository.getWikiPage(ctx.workspaceId, projectId, 'SCHEMA.md')) {
+          const now = getNowMs();
+          const projTitle = input.projectName?.trim() || projectId;
+          const schemaContent = [
+            `# ${projTitle} · LLM Wiki Schema (SCHEMA.md)`,
+            '',
+            '本知识库遵循主流 3 层 **LLM Wiki** 规范：',
+            '1. **`raw/` 原典层（不可变）**：所有原始需求、会议纪要、对话记录、文档与图片只追加保存在 `raw/`（`asset://`），Agent 只读绝不修改。',
+            '2. **`wiki/` 知识层（持续编译）**：维护互链 Markdown 页面，目录划分：`wiki/sources/`（原典摘要）、`wiki/concepts/`（需求/架构/规格）、`wiki/entities/`（模块/接口/伙伴）、`wiki/outputs/`（运行总结与归档）。',
+            '3. **`index.md` 与 `log.md`**：查询前先读 `wiki/index.md` 再按需下钻；每次 Ingest / 更新同步登记目录并追加 `wiki/log.md`。',
+            '',
+            '## 标准三动作',
+            '- **Ingest**：新资料进入 `raw/` 后编译摘要至 `wiki/sources/<slug>.md`（附 `asset://` 溯源），更新相关主题页及 `wiki/index.md`、`wiki/log.md`。',
+            '- **Query**：先读 `wiki/index.md` 定位相关页面，再按需读正文或只读下钻 `raw/` 原典；有价值结论沉淀回 `wiki/`。',
+            '- **Lint**：定期巡检未编译 `raw/` 原典、断链与孤立页。',
+          ].join('\n');
+          repository.upsertWikiPage({
+            workspaceId: ctx.workspaceId,
+            projectId,
+            path: 'SCHEMA.md',
+            title: 'SCHEMA.md · 知识库公约',
+            summary: '主流 3 层 LLM Wiki 约定：raw/ 只读原典、wiki/ 互链知识页与 Ingest/Query/Lint 规则',
+            content: schemaContent,
+            links: extractWikiLinks(schemaContent),
+            sourceAssetUris: [],
+            tags: ['schema'],
+            updatedBy: ctx.actorUserId,
+            nowMs: now,
+          });
+        }
+        return existing;
+      }
       const now = getNowMs();
+      const dateStr = new Date(now).toISOString().slice(0, 10);
       const projTitle = input.projectName?.trim() || projectId;
       const starterPages: Array<{ path: string; title: string; summary: string; tags: string[]; content: string }> = [
         {
-          path: 'wiki/index.md',
-          title: `${projTitle} · 知识库总览 (L0)`,
-          summary: 'L0 索引地图：项目宪法与 L0–L5 六层活知识库总导航',
-          tags: ['index', 'L0'],
+          path: 'SCHEMA.md',
+          title: 'SCHEMA.md · 知识库公约',
+          summary: '主流 3 层 LLM Wiki 约定：raw/ 只读原典、wiki/ 互链知识页与 Ingest/Query/Lint 规则',
+          tags: ['schema'],
           content: [
-            `# ${projTitle} · 项目 LLM Wiki（6 层结构）`,
+            `# ${projTitle} · LLM Wiki Schema (SCHEMA.md)`,
             '',
-            '本项目所有伙伴、SOP 节点与协作者共用此活知识库。默认仅注入本索引层，按需下钻阅读。',
+            '本知识库遵循主流 3 层 **LLM Wiki** 规范：',
+            '1. **`raw/` 原典层（不可变）**：所有原始需求、会议纪要、对话记录、文档与图片只追加保存在 `raw/`（`asset://`），Agent 只读绝不修改。',
+            '2. **`wiki/` 知识层（持续编译）**：维护互链 Markdown 页面，目录划分：`wiki/sources/`（原典摘要）、`wiki/concepts/`（需求/架构/规格）、`wiki/entities/`（模块/接口/伙伴）、`wiki/outputs/`（运行总结与归档）。',
+            '3. **`index.md` 与 `log.md`**：查询前先读 `wiki/index.md` 再按需下钻；每次 Ingest / 更新同步登记目录并追加 `wiki/log.md`。',
             '',
-            '## L0 · 索引与地图',
-            '- [[overview]] — 项目背景、目标与核心约束',
-            '',
-            '## L1 · 原始资产（raw/）',
-            '原型图、需求文档、截图与节点产物统一以 `asset://` 只追加保存在项目资产库，不在原件上覆盖修改。',
-            '',
-            '## L2 · 领域规格与架构',
-            '- [[specs/requirements]] — 需求拆解与验收标准',
-            '- [[architecture]] — 系统架构设计与关键契约',
-            '',
-            '## L3 · 编排与经验沉淀',
-            '- [[workflows/bindings]] — 关联 SOP 流程（独立 ID）与伙伴分工',
-            '- [[lessons/rework-log]] — 人工审批打回与返工教训台账',
-            '',
-            '## L4 · 对话与运行轨迹',
-            '每次 SOP 运行终态摘要自动沉淀至 `wiki/runs/`，关键对话结论沉淀至 `wiki/sessions/`，全量操作记录见 `wiki/log.md`。',
-            '',
-            '## L5 · 快照与归档',
-            '交付里程碑与结项归档自动生成 `wiki/archive/` 总结并固化不可变 Context Snapshot，可供其他项目只读引用。',
+            '## 标准三动作',
+            '- **Ingest**：新资料进入 `raw/` 后编译摘要至 `wiki/sources/<slug>.md`（附 `asset://` 溯源），更新相关主题页及 `wiki/index.md`、`wiki/log.md`。',
+            '- **Query**：先读 `wiki/index.md` 定位相关页面，再按需读正文或只读下钻 `raw/` 原典；有价值结论沉淀回 `wiki/`。',
+            '- **Lint**：定期巡检未编译 `raw/` 原典、断链与孤立页。',
           ].join('\n'),
         },
         {
-          path: 'wiki/overview.md',
+          path: 'wiki/index.md',
+          title: `${projTitle} · 总目录 (index.md)`,
+          summary: 'LLM Wiki 主目录：按 Sources / Concepts / Entities / Outputs 索引全项目页面',
+          tags: ['index'],
+          content: [
+            `# ${projTitle} · LLM Wiki 总目录`,
+            '',
+            '遵循 [[SCHEMA]] 公约：查询前先读本目录按需下钻；原典资料保存在不可变 `raw/` 区，操作记录见 [[log]]。',
+            '',
+            '## Sources (原典摘要)',
+            '*(投入 `raw/` 并执行 Ingest 编译后的原典摘要页将自动登记于此)*',
+            '',
+            '## Concepts (主题与规格)',
+            '- [[concepts/overview]] — 项目背景、目标与核心约束',
+            '- [[architecture]] — 系统架构设计与关键契约',
+            '',
+            '## Entities (实体与分工)',
+            '- [[entities/workflows]] — 关联 SOP 流程与伙伴职责分工',
+            '',
+            '## Outputs (产出与归档)',
+            '*(高价值问答结论、SOP 运行摘要与结项归档报告沉淀于此)*',
+          ].join('\n'),
+        },
+        {
+          path: 'wiki/log.md',
+          title: '操作日志 (log.md)',
+          summary: '只追加时间线日志：记录每次 Ingest / Query / Lint 与重要更新',
+          tags: ['log'],
+          content: [
+            `# ${projTitle} · Wiki Log`,
+            '',
+            `## [${dateStr}] ingest | 初始化项目 LLM Wiki`,
+            `- 创建标准 3 层结构：\`SCHEMA.md\`、\`wiki/index.md\`、\`wiki/log.md\` 与 \`raw/\` 原典区。`,
+          ].join('\n'),
+        },
+        {
+          path: 'wiki/concepts/overview.md',
           title: `${projTitle} · 项目概览`,
-          summary: 'L0 项目背景、目标范围、运行环境与关键约束',
-          tags: ['overview', 'L0'],
+          summary: '项目背景、目标范围与核心约束',
+          tags: ['concepts', 'overview'],
           content: [
             `# ${projTitle} · 项目概览`,
             '',
             '## 目标与背景',
-            '- 待补充：通过项目主控会话与 @伙伴 或 @流程 对话自动完善。',
+            '- 待补充：在 `raw/` 投入原始需求后执行 Ingest，或通过对话 @伙伴 / @流程 自动完善。',
             '',
             '## 关键约束',
-            '- 遵循项目边界与审批策略；所有静态资料归档在 `raw/` 资产区。',
+            '- 原始资料统一保留在只读 `raw/`，变更与结论沉淀至 `wiki/`。',
           ].join('\n'),
         },
         {
-          path: 'wiki/specs/requirements.md',
-          title: '需求拆解与规格约定',
-          summary: 'L2 领域规格：需求说明、验收口径与原型图资产引用',
-          tags: ['specs', 'L2'],
-          content: ['# 需求拆解与规格约定', '', '- 在此维护需求条目、接口契约与关联的 `asset://` 原型资料。'].join('\n'),
-        },
-        {
-          path: 'wiki/workflows/bindings.md',
-          title: '绑定 SOP 流程与伙伴分工',
-          summary: 'L3 编排契约：项目关联的独立 SOP 流程 ID 与伙伴职责边界',
-          tags: ['workflows', 'L3'],
-          content: ['# 绑定 SOP 流程与伙伴分工', '', '- 项目绑定或派生的 SOP 流程与伙伴职责边界将在此同步维护。'].join('\n'),
-        },
-        {
-          path: 'wiki/lessons/rework-log.md',
-          title: '审批打回与返工教训台账',
-          summary: 'L3 返工经验：人工关卡打回意见自动沉淀，后续节点执行自动注入避坑',
-          tags: ['lessons', 'rework', 'L3'],
-          content: ['# 审批打回与返工教训台账', '', '*(当人工审批节点选择打回返工时，打回原因将自动追加记录于此。)*'].join('\n'),
+          path: 'wiki/entities/workflows.md',
+          title: '关联 SOP 流程与伙伴分工',
+          summary: '项目绑定的 SOP 流程独立 ID、伙伴边界与审批返工记录',
+          tags: ['entities', 'workflows'],
+          content: ['# 关联 SOP 流程与伙伴分工', '', '- 在此维护项目绑定的 SOP 流程、AI/真人伙伴职责与协作边界。'].join('\n'),
         },
       ];
 
@@ -1784,7 +1852,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         projectId,
         action: 'create',
         pagePath: 'wiki/index.md',
-        summary: `初始化项目「${projTitle}」6 层 LLM Wiki 骨架（L0–L5）`,
+        summary: `初始化项目「${projTitle}」主流 3 层 LLM Wiki (SCHEMA.md + wiki/ + raw/)`,
         actor: ctx.actorUserId,
         nowMs: now,
       });
@@ -1935,6 +2003,14 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       const referencedAssets = new Set<string>();
       const issues: WikiLintIssue[] = [];
 
+      if (!pageMap.has('schema.md')) {
+        issues.push({
+          kind: 'missing_schema',
+          pagePath: 'SCHEMA.md',
+          message: '缺少知识库公约文件 SCHEMA.md，建议初始化以规范各 Agent 的 Ingest / Query / Lint 行为。',
+        });
+      }
+
       if (!pageMap.has('wiki/index.md')) {
         issues.push({
           kind: 'missing_index',
@@ -1962,7 +2038,12 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
       for (const page of pages) {
         const lower = page.path.toLowerCase();
-        if (lower !== 'wiki/index.md' && (inboundCount.get(lower) ?? 0) === 0) {
+        if (
+          lower !== 'wiki/index.md' &&
+          lower !== 'schema.md' &&
+          lower !== 'wiki/log.md' &&
+          (inboundCount.get(lower) ?? 0) === 0
+        ) {
           issues.push({
             kind: 'orphan_page',
             pagePath: page.path,
@@ -1977,7 +2058,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
             kind: 'unreferenced_asset',
             pagePath: `raw/${asset.name}`,
             target: asset.uri,
-            message: `静态资源「${asset.name}」(${asset.uri}) 尚未在任何 Wiki 页面中被引用。`,
+            message: `raw/ 原典「${asset.name}」(${asset.uri}) 尚未 Ingest 编译进 wiki/sources/。`,
           });
         }
       }
@@ -2007,7 +2088,12 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
       const pages = repository.listWikiPages(ctx.workspaceId, projectId);
       const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
-      return buildWikiPromptBlock(projectId, pages, assets.length, input.maxBytes ?? 3072);
+      const referencedAssets = new Set<string>();
+      for (const p of pages) {
+        for (const uri of p.sourceAssetUris) referencedAssets.add(uri);
+      }
+      const pendingRawCount = assets.filter((a) => !referencedAssets.has(a.uri)).length;
+      return buildWikiPromptBlock(projectId, pages, assets.length, input.maxBytes ?? 3584, pendingRawCount);
     },
 
     async wikiExportToDir(ctx, input) {
@@ -2029,11 +2115,11 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       const logMd = [
         '# Project LLM Wiki Log',
         '',
-        ...logs.map(
-          (l) =>
-            `- [${new Date(l.createdAtMs).toISOString()}] (${l.action}) \`${l.pagePath}\`${l.teammateSlug ? ` [@${l.teammateSlug}]` : ''}: ${l.summary}`,
-        ),
-        '',
+        ...logs.flatMap((l) => [
+          `## [${new Date(l.createdAtMs).toISOString().slice(0, 10)}] ${l.action} | ${l.pagePath}`,
+          `- ${l.summary}${l.teammateSlug ? ` (@${l.teammateSlug})` : ''}`,
+          '',
+        ]),
       ].join('\n');
       fs.writeFileSync(path.join(exportRoot, 'log.md'), logMd, 'utf8');
 
@@ -2072,6 +2158,214 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         pagesWritten: pages.length,
         assetsManifestCount: assets.length,
       };
+    },
+
+    async wikiIngestRaw(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      await service.wikiEnsureIndex(ctx, { projectId });
+      const assetContent = await service.assetGet(ctx, {
+        uriOrId: input.assetUriOrId.trim(),
+        includeContent: true,
+      });
+      const asset = assetContent.asset;
+      if (asset.projectId !== projectId) {
+        throw new RakkoError('FORBIDDEN', `Raw source "${asset.uri}" does not belong to project "${projectId}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      const rawSlug = asset.name
+        .replace(/\.[^.]+$/, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fa5-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      const slug = rawSlug && /[a-z0-9]/.test(rawSlug) ? rawSlug : `source-${asset.id.slice(-8).toLowerCase()}`;
+      const sourcePagePath = `wiki/sources/${slug}.md`;
+      const now = getNowMs();
+      const dateStr = new Date(now).toISOString().slice(0, 10);
+      const rawText = (assetContent.textContent ?? '').replace(/\r\n/g, '\n').trim();
+
+      let compiledBy: 'llm_fast' | 'deterministic' = 'deterministic';
+      let bodyMd = '';
+      let oneLineSummary = '';
+
+      if (rawText && opts.fastSummarize) {
+        try {
+          const schemaPage = repository.getWikiPage(ctx.workspaceId, projectId, 'SCHEMA.md');
+          const indexPage = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/index.md');
+          const llmOut = await opts.fastSummarize(ctx, {
+            systemPrompt: [
+              'You are compiling an immutable raw/ source into a concise, accurate Markdown summary page for a mainstream LLM Wiki (Karpathy style).',
+              'Rules: preserve concrete names, numbers, requirements, API paths, and constraints verbatim; cite the source asset URI; add relevant [[wikilinks]]; do NOT invent facts.',
+              schemaPage ? `[SCHEMA.md]\n${schemaPage.content.slice(0, 1000)}` : '',
+              indexPage ? `[Current wiki/index.md]\n${indexPage.content.slice(0, 1200)}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+            userPrompt: `Raw source: raw/${asset.name} (${asset.uri})\n\n${rawText.slice(0, 16_000)}\n\nOutput clean Markdown starting with "## 核心摘要", "## 关键要点与约束", and "## 关联页面" (using [[...]] links).`,
+            maxTokens: 900,
+          });
+          if (llmOut.trim().length > 40) {
+            bodyMd = llmOut.trim();
+            compiledBy = 'llm_fast';
+            oneLineSummary = inferWikiSummary(bodyMd);
+          }
+        } catch {
+          // Smooth fallback to deterministic structured summary
+        }
+      }
+
+      if (!bodyMd) {
+        if (rawText) {
+          const lines = rawText
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const headings = lines.filter((l) => l.startsWith('#')).slice(0, 8);
+          const highlights = lines
+            .filter((l) => !l.startsWith('#'))
+            .slice(0, 8)
+            .map((l) => `- ${l.replace(/^[-*•]\s*/, '').slice(0, 200)}`);
+          oneLineSummary = (lines.find((l) => !l.startsWith('#')) ?? asset.name).slice(0, 120);
+          bodyMd = [
+            '## 核心摘要',
+            oneLineSummary,
+            ...(headings.length > 0 ? ['', '## 原文结构', ...headings.map((h) => `- ${h.replace(/^#+\s*/, '')}`)] : []),
+            ...(highlights.length > 0 ? ['', '## 关键摘录', ...highlights] : []),
+            '',
+            '## 关联页面',
+            '- [[concepts/overview]]',
+          ].join('\n');
+        } else {
+          oneLineSummary = `二进制/图片原典 ${asset.name} (${asset.mimeType}, ${asset.sizeBytes} bytes)`;
+          bodyMd = [
+            '## 核心摘要',
+            oneLineSummary,
+            '',
+            '## 关联页面',
+            '- [[concepts/overview]]',
+          ].join('\n');
+        }
+      }
+
+      const fullContent = [
+        `# 原典摘要 · ${asset.name}`,
+        '',
+        `- 原典来源：\`${asset.uri}\`（不可变 \`raw/${asset.name}\`）`,
+        `- 媒体类型：\`${asset.mimeType}\` · 大小：${asset.sizeBytes} B · 编译方式：\`${compiledBy}\` · 日期：${dateStr}`,
+        '',
+        bodyMd,
+      ].join('\n');
+
+      const { page } = await service.wikiWrite(ctx, {
+        projectId,
+        path: sourcePagePath,
+        title: `原典摘要 · ${asset.name}`,
+        summary: oneLineSummary || `原典 ${asset.name} 编译摘要`,
+        content: fullContent,
+        tags: ['source', compiledBy, ...asset.tags.slice(0, 3)],
+        ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+        logSummary: `Ingest 编译原典 raw/${asset.name} → ${sourcePagePath} (${compiledBy})`,
+      });
+
+      let updatedIndex = false;
+      if (input.autoUpdateIndex !== false) {
+        const idxPage = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/index.md');
+        const linkToken = `[[sources/${slug}]]`;
+        if (idxPage && !idxPage.content.includes(linkToken)) {
+          const entryLine = `- ${linkToken} — ${oneLineSummary.slice(0, 90)} (\`${asset.uri}\`)`;
+          const marker = '## Sources (原典摘要)';
+          const nextIdxContent = idxPage.content.includes(marker)
+            ? idxPage.content.replace(marker, `${marker}\n${entryLine}`)
+            : `${idxPage.content.trimEnd()}\n\n${marker}\n${entryLine}\n`;
+          await service.wikiWrite(ctx, {
+            projectId,
+            path: 'wiki/index.md',
+            title: idxPage.title,
+            summary: idxPage.summary,
+            content: nextIdxContent,
+            tags: idxPage.tags,
+            logSummary: `在 wiki/index.md 登记原典摘要 ${linkToken}`,
+          });
+          updatedIndex = true;
+        }
+      }
+
+      // Append standard Karpathy timeline entry to wiki/log.md
+      const logPage = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/log.md');
+      const logBlock = [
+        `## [${dateStr}] ingest | ${asset.name}`,
+        `- 编译原典 \`${asset.uri}\` → [[sources/${slug}]] (${compiledBy})`,
+      ].join('\n');
+      const nextLogContent = logPage
+        ? `${logPage.content.trimEnd()}\n\n${logBlock}\n`
+        : `# Wiki Log\n\n${logBlock}\n`;
+      await service.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/log.md',
+        title: '操作日志 (log.md)',
+        summary: `记录 Ingest 编译 ${asset.name}`,
+        content: nextLogContent,
+        tags: ['log'],
+        logSummary: `追加 wiki/log.md Ingest 记录`,
+      });
+      repository.appendWikiLog({
+        workspaceId: ctx.workspaceId,
+        projectId,
+        action: 'ingest',
+        pagePath: sourcePagePath,
+        summary: `Ingest 编译原典 raw/${asset.name} (${compiledBy})`,
+        actor: ctx.actorUserId,
+        ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+        nowMs: now,
+      });
+
+      return {
+        projectId,
+        assetId: asset.id,
+        assetUri: asset.uri,
+        sourcePagePath,
+        sourcePageVersion: page.version,
+        updatedIndex,
+        compiledBy,
+        summary: oneLineSummary,
+      };
+    },
+
+    async wikiSearchAcrossProjects(ctx, input) {
+      const q = input.query.trim();
+      if (!q) return [];
+      const limit = input.limit ?? 30;
+      const filterOpts = {
+        ...(input.projectIds && input.projectIds.length > 0 ? { projectIds: input.projectIds } : {}),
+        limit,
+      };
+      const wikiHits = repository.searchWikiAcrossWorkspace(ctx.workspaceId, q, filterOpts);
+      const rawHits = repository.searchRawAssetsAcrossWorkspace(ctx.workspaceId, q, filterOpts);
+      const combined: CrossProjectSearchHit[] = [
+        ...wikiHits.map((w) => ({
+          projectId: w.projectId,
+          source: 'wiki' as const,
+          path: w.path,
+          title: w.title,
+          snippet: w.snippet,
+          version: w.version,
+          updatedAtMs: w.updatedAtMs,
+        })),
+        ...rawHits.map((r) => ({
+          projectId: r.projectId,
+          source: 'raw_source' as const,
+          path: `raw/${r.name}`,
+          title: r.name,
+          snippet: r.snippet,
+          assetUri: r.uri,
+          updatedAtMs: r.updatedAtMs,
+        })),
+      ];
+      combined.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      return combined.slice(0, limit);
     },
 
     // --- B2.6-C: Immutable Wiki Revisions, Context Snapshots & Unified L0/L1/L2 Locator ---
@@ -3372,6 +3666,29 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
   registry.register('knowledge-memory', 'wikiExportToDir', (ctx, raw) => {
     const input = z.object({ projectId: z.string().min(1), targetDir: z.string().min(1) }).parse(raw);
     return service.wikiExportToDir(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiIngestRaw', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        assetUriOrId: z.string().min(1),
+        autoUpdateIndex: z.boolean().optional(),
+        teammateSlug: z.string().optional(),
+      })
+      .parse(raw);
+    return service.wikiIngestRaw(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiSearchAcrossProjects', (ctx, raw) => {
+    const input = z
+      .object({
+        query: z.string().min(1),
+        projectIds: z.array(z.string().min(1)).optional(),
+        limit: z.number().int().positive().max(100).optional(),
+      })
+      .parse(raw);
+    return service.wikiSearchAcrossProjects(ctx, input);
   });
 
   registry.register('knowledge-memory', 'wikiReadCrossProject', (ctx, raw) => {

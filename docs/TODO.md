@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.4` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
-> **v2.4 修订说明**：增设 **B2.7（端到端项目全链路闭环、6 层 Project LLM Wiki 架构、跨项目只读知识库挂载、一级菜单独立拆分、多模态编排助手与信息台/归档闭环）**，完整打通从新建项目到交付归档的一体化体验。
+> **文档版本**：`v2.5` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.1`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + `specs/01..12`  
+> **v2.5 修订说明**：增设 **B2.8（对齐主流 3 层 LLM Wiki 规范 `SCHEMA.md + raw/ + wiki/`、落地标准 `Ingest / Query / Lint` 闭环、自动留存原始上下文并独立「知识库」一级菜单）**。
 
 ---
 
@@ -96,7 +96,7 @@
 - [x] **B2.6-B · 节点能力 Overlay、`{{`/`@` 变量选择器与微应用桥接补齐**：节点级 `capabilityOverlay`（可视化多选叠加 Skills / External MCP / Hosted Apps Plugins，运行期含返工续接生效，支持回写伙伴或另存新伙伴）；接实 `app-sandbox-server` 中 `kb/search`、`workflow/run`、`mcp/call` 三个槽位；Prompt `{{` / `@` 智能变量选择器；Copilot 新增子流程/能力发现、选中节点定向改图与变更高亮
 - [x] **B2.6-C · 版本化项目上下文工程（L0/L1/L2）**：`km_wiki_revisions` 页级不可变快照（Diff + 一键回滚）+ `km_context_snapshots` Run/项目里程碑（支持 `pin_on_run_start` 锁版）；L0 路由索引升级 + 统一跨源定位 `project_context_locate` + `wiki_history/diff/read(version)`；SOP/节点级上下文策略配置 UI 与主聊天框 `@sop-slug` 轻触发入口
 
-### B2.7 · 项目全链路闭环、6 层 Project LLM Wiki 与跨项目上下文编排 *(当前聚焦)*
+### B2.7 · 项目全链路闭环、Project LLM Wiki 与跨项目上下文编排
 > 详见 [docs/plans/stage-b2-7-project-lifecycle-and-layered-wiki.md](./plans/stage-b2-7-project-lifecycle-and-layered-wiki.md)。
 - [x] **B2.7-0 · 一级菜单独立拆分与设置收口**：`伙伴` / `流程`（列表 CRUD → 全宽 Canvas，关闭全局右侧栏） / `定时任务` 独立为与应用托管同级的一级菜单；落地模型供应商设置视图与全量门禁验真
 - [x] **B2.7-1 · 6 层 Project LLM Wiki（L0–L5）与跨项目只读引用**：初始化 L0 索引地图 / L1 `raw/` 原始资产 / L2 领域规格 / L3 编排经验 / L4 对话轨迹 / L5 快照归档六层骨架；SOP 完成与审批打回自动蒸馏沉淀；支持节点/伙伴通过 `externalWikiRefs` 只读挂载其他项目知识库（`SEC-08` 标签隔离）
@@ -104,6 +104,13 @@
 - [x] **B2.7-3 · 对话优先「新建项目」、底部「本机/远端」切换与统一 `@` 提及**：点「新建项目」直接进入项目对话页，底部右侧切换本机/远端运行位置；输入框 `@` 分组补全 `@流程` / `@伙伴` / `@项目Wiki` / `@文件`，支持 `@伙伴` 直接介入分析需求或 `@流程` 触发执行
 - [x] **B2.7-4 · Flow Copilot 多模态传图编排、缺失伙伴引导创建与跨项目知识库选择器**：编排助手支持上传/粘贴图片（同步归档 L1 `raw/`）生成 DAG；外部伙伴缺失时展示结构化草案卡引导一键新建或改选已有伙伴；画布节点与伙伴属性抽屉支持跨项目选页微调
 - [x] **B2.7-5 · 信息台节点完成度回执、审批提醒与结项一键归档**：信息台聚合 SOP 节点完成度进度回执与人工审批提醒；任务/项目完成归档前自动生成 L5 归档总结与不可变 Context Snapshot
+
+### B2.8 · 主流 3 层 LLM Wiki 对齐、`Ingest/Query/Lint` 与独立「知识库」一级菜单 *(已完成)*
+> 详见 [docs/plans/stage-b2-8-mainstream-llm-wiki-and-knowledge-hub.md](./plans/stage-b2-8-mainstream-llm-wiki-and-knowledge-hub.md)。
+- [x] **B2.8-1 · 回归主流 3 层 LLM Wiki 与 `raw/` 原始上下文留存**：统一为 `SCHEMA.md` + `raw/`（不可变原典、LLM 硬只读）+ `wiki/`（`index.md` / `log.md` / `sources/` / `concepts/` / `entities/` / `outputs/`）；对话与 SOP 完整原文自动归档 `raw/`
+- [x] **B2.8-2 · 标准 `Ingest / Query / Lint` 闭环**：落地 `wikiIngestRaw`（编译 `raw/` 原典为 `wiki/sources/*.md` 并同步更新 `index.md` 与 `log.md`，支持 `fast` 模型与确定性降级）、`Query` 默认注入 `SCHEMA.md` + `index.md` 按需下钻原文、`Lint` 标出未编译 `raw/` 与跨项目全局搜索
+- [x] **B2.8-3 · 独立一级菜单「知识库」（全局跨项目上下文中心）**：新增同级一级菜单「知识库」（全宽无右侧栏），统一浏览活跃/已归档项目与跨项目全局检索，支持一键粘贴原始上下文与一键 Ingest 编译
+- [x] **B2.8-4 · 自动化测试与全量门禁验收**：补齐 `raw/` 只读防篡改、Ingest/Lint、跨项目检索与租户隔离单测及真浏览器端到端验收
 
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 > 详见 [docs/plans/stage-b3-browser-cdp-and-standalone-shell.md](./plans/stage-b3-browser-cdp-and-standalone-shell.md)。
@@ -142,6 +149,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.5` | `2026-12-30` | 增设 **B2.8（对齐主流 3 层 LLM Wiki `SCHEMA.md + raw/ + wiki/`、标准 `Ingest/Query/Lint` 闭环与独立「知识库」一级菜单）** |
 | `v2.4` | `2026-12-30` | 增设 **B2.7（项目全链路闭环、6 层 Project LLM Wiki、跨项目只读上下文挂载、一级菜单拆分、多模态编排助手与信息台/归档闭环）** |
 | `v2.3` | `2026-12-29` | 增设 **B2.6（`sub_workflow` 子流程、节点能力叠加、画布内联追踪与审批证据、版本化上下文工程 L0/L1/L2）** |
 | `v2.2` | `2026-12-29` | 增设 **B2.5（项目三要素空间 + Project LLM Wiki + AI/真人统一伙伴 + 画布右侧 Flow Copilot）**，置于 B2 之后、B3 之前优先收口核心研发编排体验 |

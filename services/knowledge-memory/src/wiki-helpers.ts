@@ -3,7 +3,7 @@ import { RakkoError, type WikiIndexPromptBlock, type WikiPageRecord } from '@rak
 const WIKI_LINK_RE = /\[\[([^[\]|#]+)(?:#[^[\]|]*)?(?:\|[^[\]]*)?\]\]/g;
 const ASSET_URI_RE = /asset:\/\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+/g;
 
-/** Normalize a project wiki page path to canonical "wiki/...md" form and reject traversal. */
+/** Normalize a project wiki page path to canonical form ("SCHEMA.md" or "wiki/...md"); reject traversal and immutable raw/. */
 export function normalizeWikiPath(raw: string): string {
   let clean = raw.trim().replaceAll('\\', '/').replace(/^\/+/, '').replace(/\/+/g, '/');
   if (!clean) {
@@ -12,6 +12,15 @@ export function normalizeWikiPath(raw: string): string {
   const parts = clean.split('/');
   if (parts.some((seg) => seg === '' || seg === '.' || seg === '..')) {
     throw new RakkoError('INVALID_PARAMS', `Invalid wiki page path "${raw}"`);
+  }
+  if (/^raw(\/|$)/i.test(clean)) {
+    throw new RakkoError(
+      'FORBIDDEN',
+      `Immutable raw/ source "${raw}" cannot be overwritten via wikiWrite; upload new sources to raw/ and compile summaries into wiki/sources/.`,
+    );
+  }
+  if (/^(?:wiki\/)?schema\.md$/i.test(clean) || /^schema$/i.test(clean)) {
+    return 'SCHEMA.md';
   }
   if (!clean.startsWith('wiki/')) {
     clean = `wiki/${clean}`;
@@ -51,16 +60,18 @@ export function extractAssetUris(content: string): string[] {
   return out;
 }
 
-/** Resolve a [[target]] wikilink string to its canonical "wiki/...md" path. */
+/** Resolve a [[target]] wikilink string to its canonical path ("SCHEMA.md" or "wiki/...md"). */
 export function resolveWikiLinkToPath(target: string): string {
   const trimmed = target.trim().replaceAll('\\', '/').replace(/^\/+/, '');
   if (!trimmed) return '';
+  if (/^(?:wiki\/)?schema(?:\.md)?$/i.test(trimmed)) return 'SCHEMA.md';
   const withPrefix = trimmed.startsWith('wiki/') ? trimmed : `wiki/${trimmed}`;
   return withPrefix.toLowerCase().endsWith('.md') ? withPrefix : `${withPrefix}.md`;
 }
 
 /** Match a normalized wiki path against teammate allowed write glob patterns (e.g. "wiki/**", "wiki/api/**"). */
 export function isWikiPathAllowed(pagePath: string, allowedPatterns?: string[]): boolean {
+  if (/^raw(\/|$)/i.test(pagePath.trim().replaceAll('\\', '/'))) return false;
   if (!allowedPatterns || allowedPatterns.length === 0) return true;
   const normalized = pagePath.replaceAll('\\', '/');
   for (const rawPat of allowedPatterns) {
@@ -77,12 +88,13 @@ export function isWikiPathAllowed(pagePath: string, allowedPatterns?: string[]):
   return false;
 }
 
-/** Build a byte-budgeted (default <=3KB) Project LLM Wiki overview for systemAppendix injection. */
+/** Build a byte-budgeted (default <=3.5KB) mainstream LLM Wiki overview (SCHEMA + index.md + raw/ count) for Agent Querying. */
 export function buildWikiPromptBlock(
   projectId: string,
   pages: WikiPageRecord[],
   assetCount: number,
-  maxBytes = 3072,
+  maxBytes = 3584,
+  pendingRawCount = 0,
 ): WikiIndexPromptBlock {
   if (pages.length === 0 && assetCount === 0) {
     return {
@@ -95,26 +107,36 @@ export function buildWikiPromptBlock(
     };
   }
 
+  const schemaPage = pages.find((p) => p.path === 'SCHEMA.md');
   const indexPage = pages.find((p) => p.path === 'wiki/index.md');
   const headerLines = [
-    `[Project LLM Wiki L0 Route Map (${pages.length} pages, ${assetCount} raw/ assets)]`,
-    'Tools: project_context_locate(query, asOfSnapshotId?, includeHistory?) for unified cross-source search; wiki_read(path, version?), wiki_write(path, content, title?), wiki_history(path), wiki_diff(path, fromVersion, toVersion), wiki_lint(). Use [[page]] links and asset:// URIs.',
+    `[Project LLM Wiki (${pages.length} wiki pages, ${assetCount} immutable raw/ sources${pendingRawCount > 0 ? `, ${pendingRawCount} pending ingest` : ''})]`,
+    'Mainstream 3-Layer Protocol: 1) raw/ sources are immutable (read via project_asset_read); 2) Read wiki/index.md first, then drill into relevant wiki/sources/* or wiki/concepts/* pages via wiki_read; 3) Compile new raw/ inputs with wiki_ingest or update wiki/ pages via wiki_write with [[links]] and asset:// citations.',
   ];
 
   const pageLines: string[] = [];
+  if (schemaPage) {
+    const schemaBrief = schemaPage.content
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0)
+      .slice(0, 6)
+      .join('\n');
+    pageLines.push(`### SCHEMA.md (v${schemaPage.version})`, schemaBrief);
+  }
   if (indexPage) {
     const compactIndex = indexPage.content
       .split(/\r?\n/)
       .map((l) => l.trimEnd())
       .filter((l, idx, arr) => l.length > 0 || (idx > 0 && arr[idx - 1] !== ''))
-      .slice(0, 16)
+      .slice(0, 20)
       .join('\n');
     pageLines.push(`### wiki/index.md (v${indexPage.version})`, compactIndex);
   }
 
-  const otherPages = pages.filter((p) => p.path !== 'wiki/index.md');
+  const otherPages = pages.filter((p) => p.path !== 'wiki/index.md' && p.path !== 'SCHEMA.md');
   if (otherPages.length > 0) {
-    pageLines.push('### Pages (path · version · tags · summary)');
+    pageLines.push('### Catalog (path · version · summary)');
     for (const p of otherPages.slice(0, 30)) {
       const desc = p.summary ? ` — ${p.summary.slice(0, 72)}` : '';
       const tagStr = p.tags.length > 0 ? ` [${p.tags.slice(0, 3).map((t) => `#${t}`).join(' ')}]` : '';

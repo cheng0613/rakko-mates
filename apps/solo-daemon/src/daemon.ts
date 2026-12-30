@@ -177,6 +177,7 @@ const CONTAINER_CALLBACK_PATHS = new Set([
   '/api/km/wiki/write',
   '/api/km/wiki/search',
   '/api/km/wiki/lint',
+  '/api/km/wiki/ingest',
   '/api/copilot/teammates/list',
   '/api/copilot/teammates/create',
   '/api/copilot/workflow/get',
@@ -273,6 +274,18 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     ...(opts.dataDir ? { memoryRootDir: path.join(opts.dataDir, 'memory') } : {}),
     ...(opts.dataDir ? { assetsRootDir: path.join(opts.dataDir, 'project-assets') } : {}),
     eventBus,
+    fastSummarize: async (ctx, input) => {
+      const res = await modelGateway.complete(ctx, {
+        modelGroup: 'fast',
+        request: {
+          model: 'fast',
+          system: input.systemPrompt,
+          messages: [{ role: 'user', content: input.userPrompt }],
+          ...(input.maxTokens ? { maxTokens: input.maxTokens } : {}),
+        },
+      });
+      return res.response.text;
+    },
     onScheduleFire: async (ctx, sched, payload) => {
       const cfg = sched.actionConfig;
       if (sched.actionKind === 'run_workflow' && workflowOrchestratorRef) {
@@ -1118,11 +1131,38 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       onDistillRunSummary: async (ctx, { projectId, run, steps }) => {
         const shortId = run.id.slice(-8);
         const dateStr = new Date(run.finishedAtMs ?? Date.now()).toISOString();
+        // B2.8-1: Preserve verbatim SOP raw outputs into immutable raw/ before writing wiki/outputs/ summary
+        const rawTranscript = [
+          `# Raw SOP Output · ${run.workflowSlug} (${run.id})`,
+          `Status: ${run.status} | Version: v${run.workflowVersion} | Finished: ${dateStr}`,
+          '',
+          ...steps.map((s) => {
+            const fullOut =
+              s.output && typeof s.output === 'object' && 'text' in (s.output as Record<string, unknown>)
+                ? String((s.output as Record<string, unknown>).text)
+                : JSON.stringify(s.output ?? {}, null, 2);
+            return `## Step ${s.nodeId} (${s.nodeType} #${s.attempt} · ${s.status})\n${s.error ? `Error: ${s.error}\n` : ''}${fullOut}\n`;
+          }),
+        ].join('\n');
+        const rawAsset = await knowledgeMemory
+          .assetPut(ctx, {
+            projectId,
+            name: `sop-${run.workflowSlug}-${shortId}.md`,
+            kind: 'document',
+            mimeType: 'text/markdown',
+            textContent: rawTranscript.slice(0, 256_000),
+            tags: ['raw_context', 'sop_run', run.workflowSlug],
+            sourceRunId: run.id,
+            indexInKb: true,
+          })
+          .catch(() => null);
+
         const lines = [
           `# SOP 运行摘要 · ${run.workflowSlug} (${shortId})`,
           '',
           `- 状态：\`${run.status}\` · 版本：v${run.workflowVersion} · 花费：$${(run.spentMicros / 1_000_000).toFixed(4)}`,
           `- 时间：${dateStr}`,
+          ...(rawAsset ? [`- 完整原典：\`${rawAsset.uri}\`（\`raw/${rawAsset.name}\`）`] : []),
           ...(run.error ? [`- 错误：${run.error}`] : []),
           '',
           '## 节点执行摘要',
@@ -1138,13 +1178,13 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         ];
         await knowledgeMemory.wikiWrite(ctx, {
           projectId,
-          path: `wiki/runs/run-${shortId}.md`,
+          path: `wiki/outputs/run-${shortId}.md`,
           title: `SOP 运行摘要 · ${run.workflowSlug} (${shortId})`,
           summary: `SOP ${run.workflowSlug} v${run.workflowVersion} ${run.status} (${steps.length} 步)`,
           content: lines.join('\n'),
-          tags: ['run', 'L4', run.status],
+          tags: ['outputs', 'run', run.status],
           sourceRunId: run.id,
-          logSummary: `自动蒸馏 SOP ${run.workflowSlug} 运行摘要 (${run.status})`,
+          logSummary: `蒸馏 SOP ${run.workflowSlug} 运行摘要 (${run.status})`,
         });
       },
       onRecordReworkLesson: async (ctx, { projectId, run, gateNodeId, targetNodeId, reason }) => {
@@ -1313,6 +1353,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         ...(ledger?.conclusions.slice(-3) ?? []),
         ...(ledger?.conclusions.length ? [] : payload.tailText ? [payload.tailText.slice(0, 320)] : []),
       ];
+      const rawTurnTail = (payload.tailText ?? '').trim();
+      let rawSessionAssetUri: string | undefined;
+      if (rawTurnTail.length >= 60) {
+        const storedRaw = await knowledgeMemory
+          .assetPut(ctx, {
+            projectId,
+            name: `session-${session.id.slice(-8)}-turn.md`,
+            kind: 'document',
+            mimeType: 'text/markdown',
+            textContent: `# Raw Session Context · ${session.title}\n\n- Session: ${session.id}\n- Captured: ${new Date().toISOString()}\n\n${rawTurnTail.slice(0, 128_000)}\n`,
+            tags: ['raw_context', 'session'],
+            sourceSessionId: session.id,
+            indexInKb: true,
+          })
+          .catch(() => null);
+        rawSessionAssetUri = storedRaw?.uri;
+      }
       await knowledgeMemory.contextArchive(ctx, {
         projectId,
         kind: 'work_ledger',
@@ -1321,6 +1378,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         summary: summaryParts.join('\n').trim() || `会话 "${session.title}" 已完成一轮执行`,
         filesTouched: ledger?.filesTouched ?? [],
         commandsRun: ledger?.commandsRun ?? [],
+        ...(rawSessionAssetUri ? { assetUris: [rawSessionAssetUri] } : {}),
       });
     } catch {
       // Never block EventBus on best-effort project context archiving
@@ -2065,6 +2123,17 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                 throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
               }
               result = await knowledgeMemory.wikiLint(ctx, { projectId });
+              break;
+            case '/api/km/wiki/ingest':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiIngestRaw(ctx, {
+                projectId,
+                assetUriOrId: String(body.assetUriOrId ?? ''),
+                ...(typeof body.autoUpdateIndex === 'boolean' ? { autoUpdateIndex: body.autoUpdateIndex } : {}),
+                ...(session?.teammateSlug ? { teammateSlug: session.teammateSlug } : {}),
+              });
               break;
             default:
               throw new RakkoError('NOT_FOUND', `Unknown KM endpoint: ${url.pathname}`);

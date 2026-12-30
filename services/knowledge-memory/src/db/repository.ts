@@ -2098,6 +2098,98 @@ export class KnowledgeMemoryRepository {
     return hits;
   }
 
+  searchWikiAcrossWorkspace(
+    workspaceId: string,
+    query: string,
+    opts?: { projectIds?: string[]; limit?: number },
+  ): Array<{
+    projectId: string;
+    path: string;
+    title: string;
+    snippet: string;
+    version: number;
+    updatedAtMs: number;
+  }> {
+    const q = query.trim();
+    if (!q) return [];
+    const limit = opts?.limit ?? 30;
+    const escaped = q.replace(/[\\%_]/g, '\\$&');
+    const like = `%${escaped}%`;
+    const filterSet = opts?.projectIds && opts.projectIds.length > 0 ? new Set(opts.projectIds) : null;
+    const rows = this.db
+      .prepare(
+        `SELECT project_id, path, title, content, version, updated_at_ms FROM km_wiki_pages
+         WHERE workspace_id = ?
+           AND (path LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')
+         ORDER BY updated_at_ms DESC LIMIT ?`,
+      )
+      .all(workspaceId, like, like, like, like, limit * 2) as Array<Record<string, unknown>>;
+    const out: Array<{
+      projectId: string;
+      path: string;
+      title: string;
+      snippet: string;
+      version: number;
+      updatedAtMs: number;
+    }> = [];
+    for (const r of rows) {
+      const pid = String(r.project_id);
+      if (filterSet && !filterSet.has(pid)) continue;
+      out.push({
+        projectId: pid,
+        path: String(r.path),
+        title: String(r.title),
+        snippet: makeSnippet(String(r.content ?? ''), q),
+        version: Number(r.version ?? 1),
+        updatedAtMs: Number(r.updated_at_ms),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  searchRawAssetsAcrossWorkspace(
+    workspaceId: string,
+    query: string,
+    opts?: { projectIds?: string[]; limit?: number },
+  ): Array<{
+    projectId: string;
+    name: string;
+    uri: string;
+    snippet: string;
+    updatedAtMs: number;
+  }> {
+    const q = query.trim();
+    if (!q) return [];
+    const limit = opts?.limit ?? 20;
+    const escaped = q.replace(/[\\%_]/g, '\\$&');
+    const like = `%${escaped}%`;
+    const filterSet = opts?.projectIds && opts.projectIds.length > 0 ? new Set(opts.projectIds) : null;
+    const rows = this.db
+      .prepare(
+        `SELECT id, project_id, name, inline_text, tags_json, updated_at_ms FROM km_project_assets
+         WHERE workspace_id = ?
+           AND (name LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\' OR COALESCE(inline_text, '') LIKE ? ESCAPE '\\')
+         ORDER BY updated_at_ms DESC LIMIT ?`,
+      )
+      .all(workspaceId, like, like, like, limit * 2) as Array<Record<string, unknown>>;
+    const out: Array<{ projectId: string; name: string; uri: string; snippet: string; updatedAtMs: number }> = [];
+    for (const r of rows) {
+      const pid = String(r.project_id);
+      if (filterSet && !filterSet.has(pid)) continue;
+      const rawText = String(r.inline_text ?? '');
+      out.push({
+        projectId: pid,
+        name: String(r.name),
+        uri: `asset://${pid}/${String(r.id)}`,
+        snippet: rawText ? makeSnippet(rawText, q) : `raw/${String(r.name)}`,
+        updatedAtMs: Number(r.updated_at_ms),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
   appendWikiLog(input: {
     workspaceId: string;
     projectId: string;

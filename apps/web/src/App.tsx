@@ -65,7 +65,7 @@ import {
 } from '@rakko/ui-session';
 import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
-import { ProjectWikiPanel } from './components/ProjectWikiPanel.js';
+import { KnowledgeHubView } from './components/KnowledgeHubView.js';
 import {
   SettingsView,
   type SettingsProviderItem,
@@ -250,14 +250,16 @@ export function App() {
   const [showInternalSessions, setShowInternalSessions] = useState<boolean>(false);
 
   const isWorkflowSectionView = mainView === 'mates' || mainView === 'flows' || mainView === 'schedules';
-  const isNoRightPanelView = isWorkflowSectionView;
+  const isNoRightPanelView = isWorkflowSectionView || mainView === 'project_wiki';
 
   useEffect(() => {
     if (isWorkflowSectionView) {
       setWorkflowsMounted(true);
       setRpOpen(false);
+    } else if (mainView === 'project_wiki') {
+      setRpOpen(false);
     }
-  }, [isWorkflowSectionView]);
+  }, [isWorkflowSectionView, mainView]);
   const [waitingWfRuns, setWaitingWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [appWorkbenchTab, setAppWorkbenchTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [sandboxOrigin, setSandboxOrigin] = useState('');
@@ -1673,7 +1675,7 @@ export function App() {
           subscribeToSession(clientRef.current, ctrl.id);
         }
         showToast(
-          `已创建项目「${proj.name}」(${newProjectDeployment === 'cloud_ready' ? '远端就绪' : '本机'}) 并初始化 6 层 LLM Wiki`,
+          `已创建项目「${proj.name}」(${newProjectDeployment === 'cloud_ready' ? '远端就绪' : '本机'}) 并初始化标准 3 层 LLM Wiki`,
         );
       } catch (err) {
         showToast(`创建项目失败：${err instanceof Error ? err.message : String(err)}`);
@@ -2280,8 +2282,8 @@ export function App() {
           ? '定时任务'
           : mainView === 'project_wiki'
             ? activeProject
-              ? `${activeProject.name} · 项目 LLM Wiki`
-              : '项目知识库 (LLM Wiki)'
+              ? `${activeProject.name} · 知识库 (LLM Wiki)`
+              : '知识库 (LLM Wiki)'
             : mainView === 'apps'
               ? '应用托管与 Space 空间'
               : activeSession
@@ -2473,7 +2475,7 @@ export function App() {
               <button
                 type="button"
                 className="rk-sb-row-act-btn"
-                title="归档项目（支持自动沉淀 L5 归档快照）"
+                title="归档项目（支持自动沉淀归档结项总结与只读快照）"
                 aria-label="归档项目"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -2754,6 +2756,18 @@ export function App() {
                 ) : (
                   <span className="rk-sb-nav-pill tabular-nums">{workflowCounts.flows}</span>
                 )}
+              </button>
+              <button
+                type="button"
+                className={`rk-sb-nav-item${mainView === 'project_wiki' ? ' active' : ''}`}
+                onClick={() => setMainView('project_wiki')}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                </svg>
+                <span>知识库</span>
+                <span className="rk-sb-nav-pill tabular-nums">{projects.length}</span>
               </button>
               <button
                 type="button"
@@ -3140,6 +3154,17 @@ export function App() {
               <rect x="15" y="4" width="6" height="6" rx="1.5" />
               <rect x="9" y="15" width="6" height="6" rx="1.5" />
               <path d="M9 7h6M6 10v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`rk-mini-icon-btn${mainView === 'project_wiki' ? ' active' : ''}`}
+            title="知识库 (LLM Wiki)"
+            onClick={() => setMainView('project_wiki')}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
             </svg>
           </button>
           <button
@@ -3541,8 +3566,8 @@ export function App() {
           </div>
         )}
 
-        {/* Unified Project Space Strip: shown only on session / project_wiki so 流程 / 伙伴 / 定时任务 stay pure full-width views */}
-        {activeProject && mainView !== 'apps' && !isWorkflowSectionView && (
+        {/* Unified Project Space Strip: shown only on session so 流程 / 伙伴 / 知识库 / 定时任务 stay pure full-width views */}
+        {activeProject && mainView !== 'apps' && !isNoRightPanelView && (
           <div className="rk-proj-space-bar" role="navigation" aria-label="项目三要素空间">
             <div className="rk-capsules">
               <strong style={{ fontSize: 13 }}>{activeProject.name}</strong>
@@ -3572,14 +3597,14 @@ export function App() {
               </button>
               <button
                 type="button"
-                className={mainView === 'project_wiki' ? 'rk-btn-solid' : 'rk-btn-outline'}
+                className="rk-btn-outline"
                 onClick={() => setMainView('project_wiki')}
               >
                 知识库 (LLM Wiki)
               </button>
               <button
                 type="button"
-                className={mainView === 'session' ? 'rk-btn-solid' : 'rk-btn-outline'}
+                className="rk-btn-solid"
                 onClick={() => void ensureAndOpenProjectControlSession(activeProject)}
               >
                 项目主控 / Orca
@@ -3603,7 +3628,7 @@ export function App() {
               <button
                 type="button"
                 className="rk-btn-ghost-sm"
-                title="完成并归档当前项目（自动生成 L5 结项归档总结与不可变快照）"
+                title="完成并归档当前项目（自动生成结项总结与不可变快照）"
                 onClick={() => {
                   setArchiveProjectTarget(activeProject);
                   setArchiveSummaryNote('');
@@ -3722,20 +3747,14 @@ export function App() {
         )}
 
         {isWorkflowSectionView ? null : mainView === 'project_wiki' ? (
-          activeProject ? (
-            <ProjectWikiPanel
-              connected={wsState === 'connected'}
-              projectId={activeProject.id}
-              projectName={activeProject.name}
-              workingDir={activeProject.rootPath}
-              invokeKmRpc={invokeKmRpc}
-              onNotice={showToast}
-            />
-          ) : (
-            <div className="rk-sb-empty-hint" style={{ padding: 24 }}>
-              请先在左侧新建或选择一个项目，以访问该项目专属的共享 LLM Wiki 与静态资产库。
-            </div>
-          )
+          <KnowledgeHubView
+            connected={wsState === 'connected'}
+            projects={projects}
+            {...(activeProject?.id ? { activeProjectId: activeProject.id } : {})}
+            onSelectProject={(pid) => setActiveProjectId(pid)}
+            invokeKmRpc={invokeKmRpc}
+            onNotice={showToast}
+          />
         ) : mainView === 'apps' ? (
           <AppHostingWorkbench
             connected={wsState === 'connected'}
@@ -5161,6 +5180,17 @@ export function App() {
                 type="button"
                 className="rk-cmd-item"
                 onClick={() => {
+                  setMainView('project_wiki');
+                  setCmdOpen(false);
+                }}
+              >
+                <span>打开知识库（全局 LLM Wiki · 原典 Ingest · 跨项目检索）</span>
+                <span className="font-mono">Wiki</span>
+              </button>
+              <button
+                type="button"
+                className="rk-cmd-item"
+                onClick={() => {
                   setMainView('schedules');
                   setCmdOpen(false);
                 }}
@@ -5720,12 +5750,12 @@ export function App() {
                   checked={archiveCreateL5Snapshot}
                   onChange={(e) => setArchiveCreateL5Snapshot(e.target.checked)}
                 />
-                <span>自动生成 L5 结项总结（wiki/archive/）并固化不可变快照</span>
+                <span>自动生成结项归档总结（wiki/outputs/）并固化不可变快照</span>
               </label>
               <textarea
                 className="rk-field"
                 rows={3}
-                placeholder="结项归档说明（可选，将写入 L5 归档总结页供其他项目跨库查阅）…"
+                placeholder="结项归档说明（可选，将写入结项总结页供其他项目跨库查阅）…"
                 value={archiveSummaryNote}
                 onChange={(e) => setArchiveSummaryNote(e.target.value)}
               />

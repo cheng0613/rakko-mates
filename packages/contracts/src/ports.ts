@@ -98,6 +98,8 @@ export interface KnowledgeMemoryPort {
   wikiLint: PortMethod;
   wikiGetPromptIndex: PortMethod;
   wikiExportToDir: PortMethod;
+  wikiIngestRaw: PortMethod;
+  wikiSearchAcrossProjects: PortMethod;
   wikiReadCrossProject: PortMethod;
   wikiArchiveProject: PortMethod;
   wikiHistory: PortMethod;

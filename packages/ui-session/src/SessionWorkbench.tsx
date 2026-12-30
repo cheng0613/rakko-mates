@@ -2233,7 +2233,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 <div className="rk-approval-head">
                   <div className="rk-capsules">
                     <strong style={{ fontSize: 13 }}>新建项目 · 对话式启动</strong>
-                    <span className="rk-pill">自动初始化 6 层 LLM Wiki</span>
+                    <span className="rk-pill">自动初始化 3 层 LLM Wiki</span>
                   </div>
                   {onCancelNewProjectMode && (
                     <button type="button" className="rk-btn-ghost-sm" onClick={onCancelNewProjectMode}>

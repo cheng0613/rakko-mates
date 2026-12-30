@@ -118,7 +118,7 @@ export function CrossProjectWikiPicker({
                   {ref.snapshotId ? ` · 快照 ${ref.snapshotId.slice(-6)}` : ' · 最新只读'}
                 </div>
                 <div className="font-mono rk-truncate" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-                  {ref.paths.length > 0 ? ref.paths.join(', ') : 'wiki/index.md, wiki/overview.md (L0 默认)'}
+                  {ref.paths.length > 0 ? ref.paths.join(', ') : 'wiki/index.md (默认总目录)'}
                 </div>
               </div>
               <button
@@ -190,11 +190,11 @@ export function CrossProjectWikiPicker({
                   })}
                 </div>
               ) : (
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>目标项目暂未初始化 Wiki，默认挂载 L0 索引。</div>
+                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>目标项目暂未初始化 Wiki，默认挂载 index.md 总目录。</div>
               )}
               <div className="rk-approval-head">
                 <span style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-                  {pickedPaths.length > 0 ? `已选 ${pickedPaths.length} 页` : '不选则默认注入 L0 索引与概览'}
+                  {pickedPaths.length > 0 ? `已选 ${pickedPaths.length} 页` : '不选则默认注入 index.md 总目录'}
                 </span>
                 <button type="button" className="rk-btn-solid" onClick={handleAdd}>
                   确认挂载只读
