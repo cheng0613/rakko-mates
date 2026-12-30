@@ -290,9 +290,21 @@ function allocateNonOverwritingFilePath(dir: string, rawFilename: string): strin
 export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): WorkspaceNodeService {
   const { repository, worktreesRoot, piRuntimeRootResolver } = deps;
   const appDataDir = deps.dataDir ? path.resolve(deps.dataDir) : path.dirname(path.resolve(worktreesRoot));
-  const fallbackProjectsDir = deps.defaultProjectsDir
-    ? path.resolve(deps.defaultProjectsDir)
-    : path.join(os.homedir(), 'RakkoProjects');
+  // Cindy-aligned defaults: new projects land on the user's Desktop (visible, recommended);
+  // dialogue / teammate workspaces are app-managed under <appData>/owners/<workspaceId>/{dialogues,bots}.
+  const resolveDefaultProjectsDir = (): string => {
+    if (deps.defaultProjectsDir) return path.resolve(deps.defaultProjectsDir);
+    const desktop = path.join(os.homedir(), 'Desktop');
+    try {
+      if (fs.statSync(desktop).isDirectory()) return desktop;
+    } catch {
+      // No Desktop folder (headless / Linux server) -> dedicated visible fallback
+    }
+    return path.join(os.homedir(), 'RakkoProjects');
+  };
+  const fallbackProjectsDir = resolveDefaultProjectsDir();
+  const ownerDir = (workspaceId: string): string =>
+    path.join(appDataDir, 'owners', workspaceId.replace(/[^a-zA-Z0-9_-]/g, '_'));
   const cacheRootDir = path.join(appDataDir, 'cache');
   const cacheDirMap: Record<StorageCacheTarget, string> = {
     image_cache: path.join(cacheRootDir, 'images'),
@@ -322,11 +334,11 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       .replaceAll('\\', '/');
     const hasCustomTasks = Boolean(saved.tasksScratchDir?.trim());
     const tasksScratchDir = path
-      .resolve(hasCustomTasks ? saved.tasksScratchDir!.trim() : path.join(defaultProjectsDir, '_tasks'))
+      .resolve(hasCustomTasks ? saved.tasksScratchDir!.trim() : path.join(ownerDir(workspaceId), 'dialogues'))
       .replaceAll('\\', '/');
     const hasCustomTeammates = Boolean(saved.teammatesWorkspaceDir?.trim());
     const teammatesWorkspaceDir = path
-      .resolve(hasCustomTeammates ? saved.teammatesWorkspaceDir!.trim() : path.join(defaultProjectsDir, '_teammates'))
+      .resolve(hasCustomTeammates ? saved.teammatesWorkspaceDir!.trim() : path.join(ownerDir(workspaceId), 'bots'))
       .replaceAll('\\', '/');
     const taskExportDir = saved.taskExportDir?.trim()
       ? path.resolve(saved.taskExportDir.trim()).replaceAll('\\', '/')
@@ -357,6 +369,14 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
   const buildStorageOverview = (workspaceId: string): WorkspaceStorageOverview => {
     const settings = readStorageSettings(workspaceId);
+    // Materialize the three default folders eagerly so "open folder" always works (Cindy parity).
+    for (const dir of [settings.defaultProjectsDir, settings.tasksScratchDir, settings.teammatesWorkspaceDir]) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+      } catch {
+        // Read-only / unavailable custom volume: leave to explicit allocation errors
+      }
+    }
     const dbFiles = [
       path.join(appDataDir, 'solo.sqlite'),
       path.join(appDataDir, 'solo.sqlite-wal'),

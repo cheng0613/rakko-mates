@@ -1860,7 +1860,7 @@ export function App() {
       opts.workspaceDriver ?? effectiveProject?.defaultDriver ?? 'local_worktree';
 
     if (!targetSessionId) {
-      // C2-01: Standalone tasks without an explicit project or custom folder get an isolated scratch workspace under _tasks/
+      // C2-01: Standalone tasks without an explicit project or custom folder get an isolated scratch workspace under the dialogue workspace root
       if (
         !effectiveProject &&
         (!rawEffectiveDir || rawEffectiveDir === '.' || rawEffectiveDir === defaultWorkspaceRoot)
