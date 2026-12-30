@@ -191,6 +191,10 @@ export interface SessionRuntimeService {
   getSession(ctx: RequestContext, input: { sessionId: string }): Promise<SessionRecord>;
   updateSession(ctx: RequestContext, input: UpdateSessionInput): Promise<SessionRecord>;
   deleteSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ deleted: boolean }>;
+  archiveInactiveSessions(
+    ctx: RequestContext,
+    input: { olderThanDays: number },
+  ): Promise<{ archivedCount: number; archivedSessionIds: string[] }>;
   listSessions(ctx: RequestContext, input?: { limit?: number }): Promise<SessionRecord[]>;
   isSessionRunning(sessionId: string): boolean;
   getSessionRunState(ctx: RequestContext, input: { sessionId: string }): Promise<SessionLiveRunState>;
@@ -620,6 +624,30 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         await auditSafe(ctx, { action: 'session.deleted', targetType: 'session', targetId: input.sessionId });
       }
       return { deleted };
+    },
+
+    async archiveInactiveSessions(ctx, input) {
+      const days = Math.floor(Number(input.olderThanDays));
+      if (!Number.isFinite(days) || days <= 0) {
+        return { archivedCount: 0, archivedSessionIds: [] };
+      }
+      const now = Date.now();
+      const cutoffMs = now - days * 24 * 60 * 60 * 1000;
+      const archivedSessionIds = repository.archiveInactiveSessions(
+        ctx.workspaceId,
+        cutoffMs,
+        new Set(activeRuns.keys()),
+        now,
+      );
+      if (archivedSessionIds.length > 0) {
+        await auditSafe(ctx, {
+          action: 'session.auto_archived',
+          targetType: 'workspace',
+          targetId: ctx.workspaceId,
+          metadata: { olderThanDays: days, archivedCount: archivedSessionIds.length },
+        });
+      }
+      return { archivedCount: archivedSessionIds.length, archivedSessionIds };
     },
 
     async listSessions(ctx, input) {
@@ -1563,6 +1591,9 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   registry.register('session-runtime', 'updateSession', (ctx, i) => service.updateSession(ctx, i as UpdateSessionInput));
   registry.register('session-runtime', 'deleteSession', (ctx, i) =>
     service.deleteSession(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'archiveInactiveSessions', (ctx, i) =>
+    service.archiveInactiveSessions(ctx, i as { olderThanDays: number }),
   );
   registry.register('session-runtime', 'listSessions', (ctx, i) =>
     service.listSessions(ctx, i as { limit?: number } | undefined),

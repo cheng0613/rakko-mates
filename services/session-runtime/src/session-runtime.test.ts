@@ -642,4 +642,45 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Stage C2.1 (C2-05): auto-archives only old inactive ordinary sessions while preserving pinned, recent, and project_control sessions', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-sr-autoarch-'));
+    const dbFile = path.join(tmpDir, 'sr.sqlite');
+    const ctx = makeCtx();
+    const repo = new SessionRuntimeRepository(dbFile);
+    const svc = createSessionRuntimeService({ repository: repo, adapters: { pi: new FakeHarnessAdapter({ kind: 'pi' }) } });
+    try {
+      const oldNormal = await svc.createSession(ctx, { title: 'Old Chat', harness: 'pi', workingDir: tmpDir });
+      const oldPinned = await svc.createSession(ctx, { title: 'Old Pinned', harness: 'pi', workingDir: tmpDir });
+      await svc.updateSession(ctx, { sessionId: oldPinned.id, isPinned: true });
+      const oldControl = await svc.createSession(ctx, {
+        title: 'Project Control',
+        harness: 'pi',
+        workingDir: tmpDir,
+        sessionKind: 'project_control',
+      });
+      const recentNormal = await svc.createSession(ctx, { title: 'Fresh Chat', harness: 'pi', workingDir: tmpDir });
+
+      // Backdate the three old sessions by 45 days directly in SQLite to test threshold cleanly
+      const oldTs = Date.now() - 45 * 24 * 60 * 60 * 1000;
+      const stmt = (repo as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db.prepare(
+        'UPDATE sr_sessions SET updated_at_ms = ? WHERE id = ?',
+      );
+      stmt.run(oldTs, oldNormal.id);
+      stmt.run(oldTs, oldPinned.id);
+      stmt.run(oldTs, oldControl.id);
+
+      const res = await svc.archiveInactiveSessions(ctx, { olderThanDays: 30 });
+      expect(res.archivedCount).toBe(1);
+      expect(res.archivedSessionIds).toEqual([oldNormal.id]);
+
+      expect((await svc.getSession(ctx, { sessionId: oldNormal.id })).archivedAtMs).toBeGreaterThan(0);
+      expect((await svc.getSession(ctx, { sessionId: oldPinned.id })).archivedAtMs).toBeUndefined();
+      expect((await svc.getSession(ctx, { sessionId: oldControl.id })).archivedAtMs).toBeUndefined();
+      expect((await svc.getSession(ctx, { sessionId: recentNormal.id })).archivedAtMs).toBeUndefined();
+    } finally {
+      await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

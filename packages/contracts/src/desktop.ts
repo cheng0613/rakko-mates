@@ -110,23 +110,44 @@ export const DesktopBootstrapSchema = z.object({
 });
 export type DesktopBootstrap = z.infer<typeof DesktopBootstrapSchema>;
 
-/** Stage C2 (C2-01..C2-04): Workspace directory, storage overview & project-local Worktree policies. */
+/** Stage C2 / C2.1: Workspace directory, Cindy-aligned storage space & project-local Worktree policies. */
 export const WorktreeLocationModeSchema = z.enum(['project_local', 'app_data']);
 export type WorktreeLocationMode = z.infer<typeof WorktreeLocationModeSchema>;
+
+export const StorageCacheTargetSchema = z.enum(['image_cache', 'attachment_cache', 'remote_image_cache']);
+export type StorageCacheTarget = z.infer<typeof StorageCacheTargetSchema>;
 
 export const WorkspaceStorageBreakdownSchema = z.object({
   dbBytes: z.number().int().nonnegative(),
   assetsBytes: z.number().int().nonnegative(),
+  imageCacheBytes: z.number().int().nonnegative(),
+  attachmentCacheBytes: z.number().int().nonnegative(),
+  remoteImageCacheBytes: z.number().int().nonnegative(),
   worktreesBytes: z.number().int().nonnegative(),
   runtimesBytes: z.number().int().nonnegative(),
   totalBytes: z.number().int().nonnegative(),
 });
 export type WorkspaceStorageBreakdown = z.infer<typeof WorkspaceStorageBreakdownSchema>;
 
+export const WorkspaceStorageCacheDirsSchema = z.object({
+  imageCacheDir: z.string().min(1),
+  attachmentCacheDir: z.string().min(1),
+  remoteImageCacheDir: z.string().min(1),
+});
+export type WorkspaceStorageCacheDirs = z.infer<typeof WorkspaceStorageCacheDirsSchema>;
+
 export const WorkspaceStorageOverviewSchema = z.object({
   defaultProjectsDir: z.string().min(1),
   tasksScratchDir: z.string().min(1),
+  teammatesWorkspaceDir: z.string().min(1),
+  taskExportDir: z.string().nullable(),
+  isDefaultProjectsDirDefault: z.boolean(),
+  isTasksScratchDirDefault: z.boolean(),
+  isTeammatesWorkspaceDirDefault: z.boolean(),
   appDataDir: z.string().min(1),
+  cacheDirs: WorkspaceStorageCacheDirsSchema,
+  dbAlertThresholdBytes: z.number().int().positive(),
+  autoArchiveAfterDays: z.number().int().min(0).max(365),
   worktreeLocationMode: WorktreeLocationModeSchema,
   autoGitInitNewProjects: z.boolean(),
   usage: WorkspaceStorageBreakdownSchema,
@@ -134,11 +155,29 @@ export const WorkspaceStorageOverviewSchema = z.object({
 export type WorkspaceStorageOverview = z.infer<typeof WorkspaceStorageOverviewSchema>;
 
 export const UpdateWorkspaceStorageSettingsInputSchema = z.object({
-  defaultProjectsDir: z.string().min(1).optional(),
+  defaultProjectsDir: z.string().min(1).nullable().optional(),
+  tasksScratchDir: z.string().min(1).nullable().optional(),
+  teammatesWorkspaceDir: z.string().min(1).nullable().optional(),
+  taskExportDir: z.string().min(1).nullable().optional(),
+  autoArchiveAfterDays: z.number().int().min(0).max(365).optional(),
   worktreeLocationMode: WorktreeLocationModeSchema.optional(),
   autoGitInitNewProjects: z.boolean().optional(),
 });
 export type UpdateWorkspaceStorageSettingsInput = z.infer<typeof UpdateWorkspaceStorageSettingsInputSchema>;
+
+export const ClearStorageCacheResultSchema = z.object({
+  target: StorageCacheTargetSchema,
+  freedBytes: z.number().int().nonnegative(),
+  removedEntries: z.number().int().nonnegative(),
+  overview: WorkspaceStorageOverviewSchema,
+});
+export type ClearStorageCacheResult = z.infer<typeof ClearStorageCacheResultSchema>;
+
+export const ExportTaskMarkdownResultSchema = z.object({
+  saved: z.boolean(),
+  filePath: z.string().optional(),
+});
+export type ExportTaskMarkdownResult = z.infer<typeof ExportTaskMarkdownResultSchema>;
 
 export const DesktopRelocateDataDirResultSchema = z.object({
   ok: z.boolean(),
