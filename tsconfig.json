@@ -19,6 +19,7 @@
     { "path": "./services/orca-coordinator" },
     { "path": "./services/workflow-orchestrator" },
     { "path": "./services/app-hosting" },
-    { "path": "./apps/solo-daemon" }
+    { "path": "./apps/solo-daemon" },
+    { "path": "./apps/desktop" }
   ]
 }

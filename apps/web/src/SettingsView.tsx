@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { DesktopBootstrap } from '@rakko/contracts';
+import { DesktopSettingsPanel } from './components/DesktopSettingsPanel.js';
 
 export interface ProviderModelEntry {
   id: string;
@@ -35,6 +37,12 @@ export interface SettingsRouteSummary {
 
 export interface SettingsViewProps {
   connected: boolean;
+  initialSection?: SettingsSectionId;
+  desktopBoot?: DesktopBootstrap | null;
+  wsUrl?: string;
+  wsState?: string;
+  onDesktopBootChange?: (next: DesktopBootstrap) => void;
+  onSwitchControlPlane?: (profileId: string) => Promise<void>;
   providers: SettingsProviderItem[];
   activeEnvProvider?: SettingsProviderItem | null;
   routes: SettingsRouteSummary[];
@@ -56,15 +64,15 @@ type SettingsSectionId =
   | 'about';
 
 const SETTINGS_NAV: ReadonlyArray<{ id: SettingsSectionId; label: string; ready?: boolean }> = [
-  { id: 'general', label: '通用' },
+  { id: 'general', label: '通用', ready: true },
   { id: 'appearance', label: '外观' },
   { id: 'personalize', label: '个性化' },
   { id: 'providers', label: '模型供应商', ready: true },
   { id: 'billing', label: '用量和计费' },
   { id: 'usage', label: '用量历史' },
-  { id: 'shortcuts', label: '键盘快捷键' },
+  { id: 'shortcuts', label: '键盘快捷键', ready: true },
   { id: 'storage', label: '存储空间' },
-  { id: 'about', label: '关于' },
+  { id: 'about', label: '关于', ready: true },
 ];
 
 const PROTOCOL_LABELS: Record<SettingsProviderItem['protocol'], string> = {
@@ -258,6 +266,12 @@ interface ProviderModalDraft {
 
 export function SettingsView({
   connected,
+  initialSection,
+  desktopBoot = null,
+  wsUrl = '',
+  wsState = 'disconnected',
+  onDesktopBootChange,
+  onSwitchControlPlane,
   providers,
   activeEnvProvider,
   routes,
@@ -266,7 +280,10 @@ export function SettingsView({
   invokeRpc,
   showToast,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSectionId>('providers');
+  const [section, setSection] = useState<SettingsSectionId>(initialSection ?? 'providers');
+  useEffect(() => {
+    if (initialSection) setSection(initialSection);
+  }, [initialSection]);
   const [navQuery, setNavQuery] = useState('');
 
   // Merge DB-saved providers + read-only .env.local active provider when not yet persisted
@@ -904,7 +921,19 @@ export function SettingsView({
       {/* Main Content Area */}
       <main className="rk-settings-main">
         <div className="rk-settings-container">
-          {section !== 'providers' ? (
+          {section === 'general' || section === 'shortcuts' || section === 'about' ? (
+            <DesktopSettingsPanel
+              section={section}
+              desktopBoot={desktopBoot}
+              wsUrl={wsUrl}
+              wsState={wsState}
+              onBootstrapChange={(next) => onDesktopBootChange?.(next)}
+              onSwitchProfile={async (profileId) => {
+                if (onSwitchControlPlane) await onSwitchControlPlane(profileId);
+              }}
+              showToast={showToast}
+            />
+          ) : section !== 'providers' ? (
             <div className="rk-settings-placeholder">
               <div className="rk-settings-head">
                 <div>

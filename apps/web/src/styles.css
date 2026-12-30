@@ -960,7 +960,7 @@
 .rk-avatar-popover {
   position: fixed;
   z-index: 95;
-  min-width: 196px;
+  min-width: 236px;
   padding: 6px;
   border-radius: var(--radius-xl);
   background: var(--surface-elevated);

@@ -59,3 +59,4 @@ export interface HostShellBridge {
 }
 
 export * from './ws-client.js';
+export * from './desktop-bridge.js';
