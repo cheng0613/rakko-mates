@@ -95,3 +95,130 @@ export function copyDataDirForMigration(sourceDir: string, targetDir: string): {
   }
   return { copiedEntries };
 }
+
+export function isPathInsideOrEqual(candidate: string, base: string): boolean {
+  const c = normalizeCompare(candidate);
+  const b = normalizeCompare(base);
+  return c === b || c.startsWith(`${b}/`);
+}
+
+export interface RelocateDataDirTransactionOptions<TBoot = unknown> {
+  userDataDir: string;
+  previousDataDir: string;
+  targetDir: unknown;
+  mode: unknown;
+  stopCurrent: () => Promise<void>;
+  activateDir: (dir: string) => Promise<TBoot>;
+  copyFn?: (sourceDir: string, targetDir: string) => { copiedEntries: number };
+}
+
+export interface RelocateDataDirTransactionResult<TBoot = unknown> {
+  ok: boolean;
+  previousDataDir: string;
+  newDataDir: string;
+  mode: 'migrate' | 'switch';
+  bootstrap?: TBoot;
+  error?: string;
+}
+
+/**
+ * Transactional data-dir relocation with strict input validation and rollback:
+ * 1. Validates non-empty targetDir & exact mode ('migrate' | 'switch') BEFORE stopping daemon.
+ * 2. Activates and boots the new data dir BEFORE persisting bootstrap-paths.json.
+ * 3. On any failure after stopping, rolls back by re-activating previousDataDir so the daemon never stays dead.
+ */
+export async function executeRelocateDataDirTransaction<TBoot>(
+  opts: RelocateDataDirTransactionOptions<TBoot>,
+): Promise<RelocateDataDirTransactionResult<TBoot>> {
+  const { userDataDir, previousDataDir, stopCurrent, activateDir } = opts;
+  const copyFn = opts.copyFn ?? copyDataDirForMigration;
+  const safeMode: 'migrate' | 'switch' = opts.mode === 'migrate' ? 'migrate' : 'switch';
+
+  if (opts.mode !== 'migrate' && opts.mode !== 'switch') {
+    return {
+      ok: false,
+      previousDataDir,
+      newDataDir: typeof opts.targetDir === 'string' ? opts.targetDir : '',
+      mode: safeMode,
+      error: `Invalid relocation mode "${String(opts.mode)}"; expected "migrate" or "switch"`,
+    };
+  }
+  const trimmedTarget = typeof opts.targetDir === 'string' ? opts.targetDir.trim() : '';
+  if (!trimmedTarget) {
+    return {
+      ok: false,
+      previousDataDir,
+      newDataDir: '',
+      mode: opts.mode,
+      error: '目标数据目录不能为空',
+    };
+  }
+  const absTarget = path.resolve(trimmedTarget);
+  const absPrev = path.resolve(previousDataDir);
+  if (normalizeCompare(absTarget) === normalizeCompare(absPrev)) {
+    return {
+      ok: false,
+      previousDataDir,
+      newDataDir: absTarget,
+      mode: opts.mode,
+      error: '目标数据目录与当前目录相同',
+    };
+  }
+  if (opts.mode === 'migrate' && isPathInsideOrEqual(absTarget, absPrev)) {
+    return {
+      ok: false,
+      previousDataDir,
+      newDataDir: absTarget,
+      mode: opts.mode,
+      error: '目标数据目录不能位于当前数据目录内部',
+    };
+  }
+
+  let stopped = false;
+  try {
+    await stopCurrent();
+    stopped = true;
+    if (opts.mode === 'migrate') {
+      copyFn(absPrev, absTarget);
+    } else {
+      fs.mkdirSync(absTarget, { recursive: true });
+    }
+    const bootstrap = await activateDir(absTarget);
+    const savedDir = saveDesktopCustomDataDir(userDataDir, absTarget);
+    return {
+      ok: true,
+      previousDataDir,
+      newDataDir: savedDir,
+      mode: opts.mode,
+      bootstrap,
+    };
+  } catch (err) {
+    const primaryMsg = err instanceof Error ? err.message : String(err);
+    if (stopped) {
+      try {
+        await stopCurrent();
+      } catch {
+        // Ignore cleanup failure on aborted candidate
+      }
+      try {
+        await activateDir(absPrev);
+      } catch (rbErr) {
+        const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+        return {
+          ok: false,
+          previousDataDir,
+          newDataDir: absTarget,
+          mode: opts.mode,
+          error: `${primaryMsg}（回滚重启原引擎也失败：${rbMsg}）`,
+        };
+      }
+    }
+    return {
+      ok: false,
+      previousDataDir,
+      newDataDir: absTarget,
+      mode: opts.mode,
+      error: primaryMsg,
+    };
+  }
+}

@@ -30,6 +30,7 @@ import {
 import type { ServiceRegistry } from '@rakko/service-kit';
 import { WorkspaceNodeRepository, type ProjectRecord, type WorktreeRecord } from '../db/repository.js';
 import {
+  assertSafeGitRef,
   createGitWorkspaceSnapshot,
   createGitWorktree,
   ensureGitInfoExclude,
@@ -149,6 +150,7 @@ export interface WorkspaceNodeService {
   listNodes(ctx: RequestContext): Promise<Array<{ nodeId: string; kind: 'local'; ownership: 'personal'; status: 'online' }>>;
   getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
   getStorageOverview(ctx: RequestContext): Promise<WorkspaceStorageOverview>;
+  ensureDefaultStorageDirs(ctx: RequestContext): Promise<void>;
   updateStorageSettings(ctx: RequestContext, input: UpdateWorkspaceStorageSettingsInput): Promise<WorkspaceStorageOverview>;
   clearStorageCache(ctx: RequestContext, input: { target: StorageCacheTarget }): Promise<ClearStorageCacheResult>;
   allocateTaskWorkspace(ctx: RequestContext, input?: { titleHint?: string }): Promise<{ workingDir: string; isolated: true }>;
@@ -226,10 +228,17 @@ function assertNotProtectedHostDir(candidatePath: string, appDataDir: string | u
   if (!appDataDir) return;
   const absCand = path.resolve(candidatePath);
   const absData = path.resolve(appDataDir);
-  if (isSameOrChildPath(absCand, absData) || isSameOrChildPath(absData, absCand)) {
+  if (isSameOrChildPath(absCand, absData)) {
     throw new RakkoError(
       'FORBIDDEN',
-      `Directory "${absCand}" overlaps with Rakko Mates host data directory ("${absData}") and cannot be used as a project workspace.`,
+      `不能将应用数据目录或其子目录（"${absData}"）用作项目工作区`,
+      ...(traceId ? [{ traceId }] : []),
+    );
+  }
+  if (isSameOrChildPath(absData, absCand)) {
+    throw new RakkoError(
+      'FORBIDDEN',
+      `不能选择包含应用数据目录的上级目录（"${absCand}"，例如用户主目录或磁盘根目录）作为项目工作区`,
       ...(traceId ? [{ traceId }] : []),
     );
   }
@@ -395,14 +404,6 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
   const buildStorageOverview = (workspaceId: string): WorkspaceStorageOverview => {
     const settings = readStorageSettings(workspaceId);
-    // Materialize the three default folders eagerly so "open folder" always works (Cindy parity).
-    for (const dir of [settings.defaultProjectsDir, settings.tasksScratchDir, settings.teammatesWorkspaceDir]) {
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-      } catch {
-        // Read-only / unavailable custom volume: leave to explicit allocation errors
-      }
-    }
     const dbFiles = [
       path.join(appDataDir, 'solo.sqlite'),
       path.join(appDataDir, 'solo.sqlite-wal'),
@@ -471,6 +472,17 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
     async getStorageOverview(ctx) {
       return buildStorageOverview(ctx.workspaceId);
+    },
+
+    async ensureDefaultStorageDirs(ctx) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      for (const dir of [settings.defaultProjectsDir, settings.tasksScratchDir, settings.teammatesWorkspaceDir]) {
+        try {
+          fs.mkdirSync(dir, { recursive: true });
+        } catch {
+          // Read-only / unavailable volume: leave to explicit allocation errors
+        }
+      }
     },
 
     async updateStorageSettings(ctx, rawInput) {
@@ -849,7 +861,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
             input.projectOverride === null ? null : WorktreeCreationPolicySchema.parse(input.projectOverride);
         }
         if (input.defaultBaseRef !== undefined) {
-          patch.defaultBaseRef = input.defaultBaseRef ? input.defaultBaseRef.trim() : null;
+          patch.defaultBaseRef = input.defaultBaseRef ? assertSafeGitRef(input.defaultBaseRef) : null;
         }
         const updated =
           Object.keys(patch).length > 0

@@ -3,14 +3,19 @@ import type { DesktopBridge } from '@rakko/ui-host-sdk';
 
 export interface WindowControlsProps {
   bridge: DesktopBridge | null;
+  platform?: string;
 }
 
-/** Custom frameless window caption controls matching Atom One Light/Dark theme. */
-export function WindowControls({ bridge }: WindowControlsProps) {
+/** Custom frameless window caption controls matching Atom One Light/Dark theme (Windows/Linux only; macOS uses native hiddenInset traffic lights). */
+export function WindowControls({ bridge, platform }: WindowControlsProps) {
   const [maximized, setMaximized] = useState(false);
+  const isMac =
+    platform !== undefined
+      ? platform === 'darwin'
+      : typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge || isMac) return;
     let active = true;
     void bridge.windowIsMaximized().then((m) => {
       if (active) setMaximized(m);
@@ -22,9 +27,9 @@ export function WindowControls({ bridge }: WindowControlsProps) {
       active = false;
       unsub();
     };
-  }, [bridge]);
+  }, [bridge, isMac]);
 
-  if (!bridge) return null;
+  if (!bridge || isMac) return null;
 
   return (
     <div className="rk-win-ctrls" role="group" aria-label="窗口控制">

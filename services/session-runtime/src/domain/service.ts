@@ -295,6 +295,12 @@ export interface SessionRuntimeService {
       branch?: string;
     };
   }>;
+  ensureOnDemandWorktreeForApprovedTool(
+    ctx: RequestContext,
+    input: { sessionId: string; toolName: string; toolInput: unknown },
+  ): Promise<
+    { workingDir: string; previousWorkingDir: string; worktreeId?: string; branch?: string } | undefined
+  >;
   waitForApprovalDecision(
     approvalId: string,
     timeoutMs?: number,
@@ -1024,6 +1030,9 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           { role: 'system', error: err instanceof Error ? err.message : String(err), turnId },
           'system',
         );
+        if (pendingHandleRecycleAfterTurn.delete(session.id)) {
+          await releaseHandle(session.id);
+        }
         throw err;
       } finally {
         activeRuns.delete(session.id);
@@ -1031,9 +1040,6 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         if (entry) entry.lastUsedAtMs = Date.now();
         if (handle.nativeSessionId) {
           repository.updateSession(session.id, { nativeSessionId: handle.nativeSessionId });
-        }
-        if (pendingHandleRecycleAfterTurn.delete(session.id)) {
-          await releaseHandle(session.id);
         }
       }
 
@@ -1151,7 +1157,14 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         } catch {
           // Never fail a completed turn due to post-turn ledger/auto-compaction errors
         }
+      }
 
+      // Recycle handle AFTER auto-compaction so stats/compact run against the live handle before switching cwd
+      if (pendingHandleRecycleAfterTurn.delete(session.id)) {
+        await releaseHandle(session.id);
+      }
+
+      if (turnState.outcome === 'ok' && updatedLedgerForAutoCompact) {
         // A3-02: Auto-drain next queued follow-up turn asynchronously after turn settles cleanly
         scheduleQueueDrain(ctx, session.id);
       }
@@ -1452,8 +1465,14 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       });
     },
 
+    async ensureOnDemandWorktreeForApprovedTool(ctx, input) {
+      const session = repository.getSession(input.sessionId);
+      if (!session) return undefined;
+      return materializeSessionWorkspaceOnDemand(ctx, session, input.toolName, input.toolInput);
+    },
+
     async evaluateAndRecordToolCall(ctx, input) {
-      let session = repository.getSession(input.sessionId);
+      const session = repository.getSession(input.sessionId);
       if (!session) throw new RakkoError('NOT_FOUND', `Session "${input.sessionId}" not found`, { traceId: ctx.traceId });
       let allowSet = sessionAllowedTools.get(session.id);
       if (!allowSet) {
@@ -1464,84 +1483,8 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         }
       }
 
-      // On-demand worktree materialization: keep read-only turns zero-cost; materialize isolated worktree on first mutating tool.
-      let materializedWorktree:
-        | { workingDir: string; previousWorkingDir: string; worktreeId?: string; branch?: string }
-        | undefined;
-      if (
-        materializeWorkspace &&
-        session.worktreePolicy === 'on_demand' &&
-        !session.worktreeMaterialized &&
-        !session.worktreeId &&
-        session.permissionMode !== 'read-only' &&
-        isWorkspaceMutatingToolCall(input.toolName, input.toolInput)
-      ) {
-        const preCheck = evaluateToolPermission({
-          permissionMode: session.permissionMode,
-          workingDir: session.workingDir,
-          toolName: input.toolName,
-          input: input.toolInput,
-          isIsolatedSandbox: false,
-          ...(allowSet ? { sessionAllowedTools: allowSet } : {}),
-        });
-        if (preCheck.decision !== 'deny') {
-          const sid = session.id;
-          let inflight = materializingInFlight.get(sid);
-          if (!inflight) {
-            const prevDir = session.workingDir;
-            const projId = session.projectId;
-            const driver = session.workspaceDriver ?? 'local_worktree';
-            const pendingBaseRef = session.pendingWorktreeBaseRef;
-            const harness = session.harness;
-            inflight = (async () => {
-              const mat = await materializeWorkspace(ctx, {
-                sessionId: sid,
-                ...(projId ? { projectId: projId } : {}),
-                workingDir: prevDir,
-                driver,
-                ...(pendingBaseRef ? { baseRef: pendingBaseRef } : {}),
-                workerLabel: harness,
-              });
-              repository.updateSession(sid, {
-                workingDir: mat.workingDir,
-                ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
-                ...(mat.containerId ? { sandboxContainerId: mat.containerId } : {}),
-                ...(mat.containerAgentDir ? { sandboxAgentDir: mat.containerAgentDir } : {}),
-                worktreeMaterialized: true,
-              });
-              pendingHandleRecycleAfterTurn.add(sid);
-              const payload = {
-                sessionId: sid,
-                workingDir: mat.workingDir,
-                previousWorkingDir: prevDir,
-                ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
-                ...(mat.branch ? { branch: mat.branch } : {}),
-                ...(pendingBaseRef ? { baseRef: pendingBaseRef } : {}),
-                triggeredByTool: input.toolName,
-              };
-              await persistEvent(ctx, sid, 'session.workspace_materialized', payload, 'system');
-              await auditSafe(ctx, {
-                action: 'session.worktree_materialized',
-                targetType: 'session',
-                targetId: sid,
-                metadata: payload,
-              });
-              return {
-                workingDir: mat.workingDir,
-                previousWorkingDir: prevDir,
-                ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
-                ...(mat.branch ? { branch: mat.branch } : {}),
-              };
-            })().finally(() => {
-              materializingInFlight.delete(sid);
-            });
-            materializingInFlight.set(sid, inflight);
-          }
-          materializedWorktree = await inflight;
-          session = repository.getSession(input.sessionId) ?? session;
-        }
-      }
-
+      // Evaluate permission strictly against current workingDir BEFORE creating any on-demand worktree.
+      // This prevents creating orphan worktrees for denied/unapproved calls and avoids false-positive escape checks.
       const isIsolatedSandbox = Boolean(session.worktreeId) || session.workspaceDriver === 'docker_sandbox';
       const verdict = evaluateToolPermission({
         permissionMode: session.permissionMode,
@@ -1553,6 +1496,12 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         ...(allowSet ? { sessionAllowedTools: allowSet } : {}),
       });
       if (verdict.decision === 'allow') {
+        const materializedWorktree = await materializeSessionWorkspaceOnDemand(
+          ctx,
+          session,
+          input.toolName,
+          input.toolInput,
+        );
         if (verdict.audit) {
           await auditSafe(ctx, {
             action: 'tool.allowed',
@@ -1605,7 +1554,6 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         allow: false,
         approval,
         reason: verdict.reason,
-        ...(materializedWorktree ? { materializedWorktree } : {}),
       };
     },
 
@@ -1773,6 +1721,87 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         }
       })();
     });
+  }
+
+  async function materializeSessionWorkspaceOnDemand(
+    ctx: RequestContext,
+    session: SessionRecord,
+    toolName: string,
+    toolInput: unknown,
+  ): Promise<
+    { workingDir: string; previousWorkingDir: string; worktreeId?: string; branch?: string } | undefined
+  > {
+    if (
+      !materializeWorkspace ||
+      session.worktreePolicy !== 'on_demand' ||
+      session.worktreeMaterialized ||
+      session.worktreeId ||
+      session.permissionMode === 'read-only' ||
+      !isWorkspaceMutatingToolCall(toolName, toolInput)
+    ) {
+      return undefined;
+    }
+    const sid = session.id;
+    let inflight = materializingInFlight.get(sid);
+    if (!inflight) {
+      const prevDir = session.workingDir;
+      const projId = session.projectId;
+      const driver = session.workspaceDriver ?? 'local_worktree';
+      const pendingBaseRef = session.pendingWorktreeBaseRef;
+      const harness = session.harness;
+      inflight = (async () => {
+        const mat = await materializeWorkspace(ctx, {
+          sessionId: sid,
+          ...(projId ? { projectId: projId } : {}),
+          workingDir: prevDir,
+          driver,
+          ...(pendingBaseRef ? { baseRef: pendingBaseRef } : {}),
+          workerLabel: harness,
+        });
+        const actuallyMaterialized =
+          Boolean(mat.worktreeId) ||
+          Boolean(mat.containerId) ||
+          path.resolve(mat.workingDir) !== path.resolve(prevDir);
+        if (!actuallyMaterialized) {
+          repository.updateSession(sid, { worktreeMaterialized: true });
+          return undefined;
+        }
+        repository.updateSession(sid, {
+          workingDir: mat.workingDir,
+          ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
+          ...(mat.containerId ? { sandboxContainerId: mat.containerId } : {}),
+          ...(mat.containerAgentDir ? { sandboxAgentDir: mat.containerAgentDir } : {}),
+          worktreeMaterialized: true,
+        });
+        pendingHandleRecycleAfterTurn.add(sid);
+        const payload = {
+          sessionId: sid,
+          workingDir: mat.workingDir,
+          previousWorkingDir: prevDir,
+          ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
+          ...(mat.branch ? { branch: mat.branch } : {}),
+          ...(pendingBaseRef ? { baseRef: pendingBaseRef } : {}),
+          triggeredByTool: toolName,
+        };
+        await persistEvent(ctx, sid, 'session.workspace_materialized', payload, 'system');
+        await auditSafe(ctx, {
+          action: 'session.worktree_materialized',
+          targetType: 'session',
+          targetId: sid,
+          metadata: payload,
+        });
+        return {
+          workingDir: mat.workingDir,
+          previousWorkingDir: prevDir,
+          ...(mat.worktreeId ? { worktreeId: mat.worktreeId } : {}),
+          ...(mat.branch ? { branch: mat.branch } : {}),
+        };
+      })().finally(() => {
+        materializingInFlight.delete(sid);
+      });
+      materializingInFlight.set(sid, inflight);
+    }
+    return inflight;
   }
 
   return service;

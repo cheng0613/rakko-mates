@@ -793,15 +793,7 @@ export function App() {
         ];
         for (const ev of evs) {
           const d = (ev.data ?? {}) as Record<string, unknown>;
-          if (ev.topic === 'session.workspace_materialized') {
-        const d = (ev.data ?? {}) as { branch?: string; workingDir?: string };
-        showToast(`已按需创建独立副本 worktree${d.branch ? ` (${d.branch})` : ''}`);
-        void Promise.all([
-          client.rpc<SessionSummary[]>('session-runtime.listSessions', { limit: 40 }).then(setSessions),
-          client.rpc<WorktreeSummary[]>('workspace-node.listWorktrees').then(setWorktrees),
-        ]).catch(() => {});
-      }
-      if (ev.topic === 'session.event.appended') {
+          if (ev.topic === 'session.event.appended') {
             if (d.role === 'user' && typeof d.prompt === 'string') {
               lines.push(`## 用户`, '', d.prompt, '');
             } else if (d.role === 'assistant' && typeof d.text === 'string') {
@@ -3092,8 +3084,12 @@ export function App() {
 
   if (mainView === 'settings') {
     return (
-      <div className="rk-shell" data-desktop={desktopBridge ? 'true' : undefined}>
-        <WindowControls bridge={desktopBridge} />
+      <div
+        className="rk-shell"
+        data-desktop={desktopBridge ? 'true' : undefined}
+        data-desktop-platform={desktopBoot?.runtime.platform}
+      >
+        <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
         <SettingsView
           connected={wsState === 'connected'}
           initialSection={settingsInitialSection}
@@ -3137,9 +3133,10 @@ export function App() {
     <div
       className="rk-shell"
       data-desktop={desktopBridge ? 'true' : undefined}
+      data-desktop-platform={desktopBoot?.runtime.platform}
       data-rp-open={rpOpen && !isNoRightPanelView ? 'true' : undefined}
     >
-      <WindowControls bridge={desktopBridge} />
+      <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
       {/* ================= LEFT SIDEBAR (Resizable 210..380px + 64px Mini Rail) ================= */}
       <aside
         className={`rk-sidebar${sbMini ? ' mini' : ''}${sbResizing ? ' resizing' : ''}`}

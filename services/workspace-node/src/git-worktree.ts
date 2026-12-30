@@ -157,6 +157,26 @@ export function validateGitAskpassUrl(rawUrl: string, allowedHosts: readonly str
   }
 }
 
+/** Strict Git ref guard preventing option injection (leading '-') and invalid ref syntax. */
+export function assertSafeGitRef(rawRef: string): string {
+  const ref = rawRef.trim();
+  if (
+    !ref ||
+    ref.length > 200 ||
+    ref.startsWith('-') ||
+    ref.startsWith('/') ||
+    ref.endsWith('/') ||
+    ref.endsWith('.') ||
+    ref.includes('..') ||
+    ref.includes('@{') ||
+    ref.includes('//') ||
+    !/^[A-Za-z0-9._/@+-]+$/.test(ref)
+  ) {
+    throw new RakkoError('INVALID_PARAMS', `Invalid Git ref "${rawRef}"`);
+  }
+  return ref;
+}
+
 export function createGitWorktree(opts: {
   repoRoot: string;
   worktreePath: string;
@@ -177,8 +197,8 @@ export function createGitWorktree(opts: {
     // Ignore prune noise on fresh repo
   }
 
-  const baseRef = opts.baseRef ?? 'HEAD';
-  const baseCommitSha = runGit(repoRoot, ['rev-parse', baseRef]).trim();
+  const baseRef = opts.baseRef !== undefined ? assertSafeGitRef(opts.baseRef) : 'HEAD';
+  const baseCommitSha = runGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]).trim();
   const targetPath = path.resolve(opts.worktreePath);
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
 

@@ -382,15 +382,20 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
     });
 
     try {
-      // 1. Default storage overview reports project_local worktrees, autoGitInit=true, and non-zero usage
+      // 1. Default storage overview is strictly read-only (no mkdirSync side effect); ensureDefaultStorageDirs materializes the 3 default folders
       const ov0 = await svc.getStorageOverview(ctx);
       expect(ov0.defaultProjectsDir).toBe(path.resolve(projectsRoot1).replaceAll('\\', '/'));
       expect(ov0.tasksScratchDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'dialogues').replaceAll('\\', '/'));
       expect(ov0.teammatesWorkspaceDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'bots').replaceAll('\\', '/'));
-      // Cindy parity: all three default folders physically exist right after first overview read
+      expect(fs.existsSync(ov0.tasksScratchDir)).toBe(false);
+      expect(fs.existsSync(ov0.teammatesWorkspaceDir)).toBe(false);
+
+      await svc.ensureDefaultStorageDirs(ctx);
       expect(fs.existsSync(ov0.defaultProjectsDir)).toBe(true);
       expect(fs.existsSync(ov0.tasksScratchDir)).toBe(true);
       expect(fs.existsSync(ov0.teammatesWorkspaceDir)).toBe(true);
+      // Whitespace-only paths must be rejected by Zod schema (.trim().min(1))
+      await expect(svc.updateStorageSettings(ctx, { defaultProjectsDir: '   ' })).rejects.toThrow();
       expect(ov0.isTasksScratchDirDefault).toBe(true);
       expect(ov0.isTeammatesWorkspaceDirDefault).toBe(true);
       expect(ov0.isDefaultProjectsDirDefault).toBe(true);
@@ -671,6 +676,14 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       const p3 = await svc.setWorktreePolicy(ctx, { projectId: proj.id, projectOverride: null });
       expect(p3.projectOverride).toBeNull();
       expect(p3.effectivePolicy).toBe('eager');
+
+      // Git ref option injection & malformed refs must be rejected cleanly
+      await expect(
+        svc.setWorktreePolicy(ctx, { projectId: proj.id, defaultBaseRef: '--upload-pack=evil' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      await expect(
+        svc.createWorktree(ctx, { repoRoot: localRepo, baseRef: '--all' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
     } finally {
       await svc.close().catch(() => {});
       fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });

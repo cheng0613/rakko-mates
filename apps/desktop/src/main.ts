@@ -8,6 +8,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   safeStorage,
   shell,
@@ -23,9 +24,9 @@ import type {
 } from '@rakko/contracts';
 import type { SaveCloudProfileInput } from '@rakko/ui-host-sdk';
 import {
-  copyDataDirForMigration,
+  executeRelocateDataDirTransaction,
+  isPathInsideOrEqual,
   resolveDesktopDataDir,
-  saveDesktopCustomDataDir,
 } from './bootstrap-paths.js';
 import {
   DesktopProfileStore,
@@ -278,11 +279,16 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('desktop:openPathInExplorer', async (_ev, targetPath: string) => {
-    const trimmed = targetPath?.trim();
+    const trimmed = typeof targetPath === 'string' ? targetPath.trim() : '';
     if (!trimmed) return false;
     const abs = path.resolve(trimmed);
     if (!fs.existsSync(abs)) {
-      fs.mkdirSync(abs, { recursive: true });
+      // Only create missing directories that live strictly inside our own managed appDataDir (e.g. cache/, owners/).
+      if (activeDataDir && isPathInsideOrEqual(abs, activeDataDir)) {
+        fs.mkdirSync(abs, { recursive: true });
+      } else {
+        return false;
+      }
     }
     const err = await shell.openPath(abs);
     return err === '';
@@ -291,51 +297,42 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'desktop:relocateDataDir',
     async (_ev, input: { targetDir: string; mode: 'migrate' | 'switch' }): Promise<DesktopRelocateDataDirResult> => {
-      const previousDataDir = activeDataDir;
-      try {
-        const targetDir = path.resolve(input.targetDir.trim());
-        const paths = resolveWorkspacePaths();
-        await supervisor?.stop();
-        if (input.mode === 'migrate') {
-          copyDataDirForMigration(previousDataDir, targetDir);
-        }
-        const savedDir = saveDesktopCustomDataDir(app.getPath('userData'), targetDir);
-        activeDataDir = savedDir;
-
-        const cryptoBackend = createVaultCryptoBackend(savedDir, safeStorage);
-        vault = new SecureVault(savedDir, cryptoBackend);
-        const localToken = vault.getOrCreateLocalAccessToken(`profile:${LOCAL_SOLO_PROFILE_ID}`);
-        profileStore = new DesktopProfileStore(savedDir, vault);
-        supervisor = new ManagedDaemonSupervisor({
-          appVersion: app.getVersion(),
-          electronVersion: process.versions.electron ?? 'unknown',
-          workspaceRoot: paths.workspaceRoot,
-          dataDir: savedDir,
-          webDistDir: paths.webDistDir,
-          daemonCliPath: paths.daemonCliPath,
-          localAccessToken: localToken,
-          credentialBackend: vault.backendKind,
-          onStatusChange: () => rebuildTrayMenu(),
-        });
-        const rtInfo = await supervisor.start();
-        profileStore.setLocalDaemonPort(rtInfo.daemonPort);
-        rebuildTrayMenu();
-        return {
-          ok: true,
-          previousDataDir,
-          newDataDir: savedDir,
-          mode: input.mode,
-          bootstrap: buildBootstrapPayload(),
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          previousDataDir,
-          newDataDir: input.targetDir,
-          mode: input.mode,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
+      const paths = resolveWorkspacePaths();
+      return executeRelocateDataDirTransaction<DesktopBootstrap>({
+        userDataDir: app.getPath('userData'),
+        previousDataDir: activeDataDir,
+        targetDir: input?.targetDir,
+        mode: input?.mode,
+        stopCurrent: async () => {
+          await supervisor?.stop();
+        },
+        activateDir: async (dir: string) => {
+          const cryptoBackend = createVaultCryptoBackend(dir, safeStorage);
+          const nextVault = new SecureVault(dir, cryptoBackend);
+          const localToken = nextVault.getOrCreateLocalAccessToken(`profile:${LOCAL_SOLO_PROFILE_ID}`);
+          const nextProfileStore = new DesktopProfileStore(dir, nextVault);
+          const nextSupervisor = new ManagedDaemonSupervisor({
+            appVersion: app.getVersion(),
+            electronVersion: process.versions.electron ?? 'unknown',
+            workspaceRoot: paths.workspaceRoot,
+            dataDir: dir,
+            webDistDir: paths.webDistDir,
+            daemonCliPath: paths.daemonCliPath,
+            localAccessToken: localToken,
+            credentialBackend: nextVault.backendKind,
+            onStatusChange: () => rebuildTrayMenu(),
+          });
+          // Assign active references before start() so stopCurrent() can clean up if start() fails
+          activeDataDir = dir;
+          vault = nextVault;
+          profileStore = nextProfileStore;
+          supervisor = nextSupervisor;
+          const rtInfo = await nextSupervisor.start();
+          nextProfileStore.setLocalDaemonPort(rtInfo.daemonPort);
+          rebuildTrayMenu();
+          return buildBootstrapPayload();
+        },
+      });
     },
   );
 
@@ -469,7 +466,7 @@ async function createMainWindow(startUrl: string): Promise<BrowserWindow> {
     frame: process.platform === 'darwin',
     ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
     show: !IS_SMOKE_TEST,
-    backgroundColor: '#FAFAFA',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#282C34' : '#FAFAFA',
     webPreferences: {
       preload: path.join(import.meta.dirname, 'preload.cjs'),
       contextIsolation: true,
