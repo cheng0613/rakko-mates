@@ -597,10 +597,26 @@ export default function (pi: ExtensionAPI) {
     registerKmTool(
       "wiki_lint",
       "Lint Project Wiki",
-      "Check the Project LLM Wiki for missing index, broken [[links]], orphan pages, and unreferenced raw/ static assets.",
-      "wiki_lint(): audit project wiki links and raw/ asset references.",
+      "Check the Project LLM Wiki for missing SCHEMA.md/index.md, broken [[links]], orphan pages, and pending uncompiled raw/ sources.",
+      "wiki_lint(): audit project wiki links and pending raw/ sources.",
       { type: "object", properties: {} },
       "/wiki/lint",
+    );
+
+    registerKmTool(
+      "wiki_ingest",
+      "Ingest Raw Source Into Wiki",
+      "Compile an immutable raw/ source (by asset:// URI or assetId) into wiki/sources/<slug>.md, registering a 1-line summary in wiki/index.md and appending wiki/log.md.",
+      "wiki_ingest(assetUriOrId, autoUpdateIndex?): compile an immutable raw/ source into wiki/sources/.",
+      {
+        type: "object",
+        properties: {
+          assetUriOrId: { type: "string" },
+          autoUpdateIndex: { type: "boolean" },
+        },
+        required: ["assetUriOrId"],
+      },
+      "/wiki/ingest",
     );
   }
 

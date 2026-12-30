@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import {
-  WIKI_LAYER_META,
-  classifyWikiPathLayer,
+  WIKI_SECTION_META,
+  classifyWikiSection,
   type ContextSnapshotDiff,
   type ContextSnapshotRecord,
   type ProjectAssetContent,
@@ -10,11 +10,12 @@ import {
   type ProjectContextLocateHit,
   type ProjectContextLocateResult,
   type WikiDiffResult,
-  type WikiLayerId,
+  type WikiIngestResult,
   type WikiLintReport,
   type WikiLogEntry,
   type WikiPageRecord,
   type WikiRevisionRecord,
+  type WikiSectionId,
 } from '@rakko/contracts';
 
 export interface ProjectWikiPanelProps {
@@ -22,6 +23,9 @@ export interface ProjectWikiPanelProps {
   projectId: string;
   projectName: string;
   workingDir: string;
+  initialSelectedPath?: string | undefined;
+  initialPreviewAssetUri?: string | undefined;
+  defaultHistoryOpen?: boolean | undefined;
   invokeKmRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   onNotice?: (msg: string) => void;
 }
@@ -41,13 +45,16 @@ export function ProjectWikiPanel({
   projectId,
   projectName,
   workingDir,
+  initialSelectedPath,
+  initialPreviewAssetUri,
+  defaultHistoryOpen = true,
   invokeKmRpc,
   onNotice,
 }: ProjectWikiPanelProps) {
   const [pages, setPages] = useState<WikiPageRecord[]>([]);
   const [assets, setAssets] = useState<ProjectAssetRecord[]>([]);
   const [logs, setLogs] = useState<WikiLogEntry[]>([]);
-  const [selectedPath, setSelectedPath] = useState<string>('wiki/index.md');
+  const [selectedPath, setSelectedPath] = useState<string>(initialSelectedPath || 'wiki/index.md');
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftContent, setDraftContent] = useState('');
@@ -57,8 +64,12 @@ export function ProjectWikiPanel({
   const [locateHits, setLocateHits] = useState<ProjectContextLocateHit[] | null>(null);
   const [lintReport, setLintReport] = useState<WikiLintReport | null>(null);
   const [showNewPage, setShowNewPage] = useState(false);
-  const [newPagePath, setNewPagePath] = useState('wiki/architecture.md');
+  const [newPagePath, setNewPagePath] = useState('wiki/concepts/spec.md');
   const [newPageTitle, setNewPageTitle] = useState('');
+  const [showPasteRaw, setShowPasteRaw] = useState(false);
+  const [rawPasteName, setRawPasteName] = useState('');
+  const [rawPasteContent, setRawPasteContent] = useState('');
+  const [ingestingAssetId, setIngestingAssetId] = useState('');
   const [previewAsset, setPreviewAsset] = useState<ProjectAssetContent | null>(null);
   const [revisions, setRevisions] = useState<WikiRevisionRecord[]>([]);
   const [viewingRevision, setViewingRevision] = useState<WikiRevisionRecord | null>(null);
@@ -66,6 +77,7 @@ export function ProjectWikiPanel({
   const [snapshots, setSnapshots] = useState<ContextSnapshotRecord[]>([]);
   const [snapshotDiff, setSnapshotDiff] = useState<ContextSnapshotDiff | null>(null);
   const [rightTab, setRightTab] = useState<'history' | 'snapshots' | 'logs'>('history');
+  const [showHistoryRail, setShowHistoryRail] = useState<boolean>(defaultHistoryOpen);
   const [busy, setBusy] = useState(false);
 
   const refreshAll = useCallback(async () => {
@@ -87,6 +99,89 @@ export function ProjectWikiPanel({
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (initialSelectedPath) setSelectedPath(initialSelectedPath);
+  }, [initialSelectedPath, projectId]);
+
+  useEffect(() => {
+    if (!connected || !initialPreviewAssetUri) return;
+    void invokeKmRpc<ProjectAssetContent>('assetGet', {
+      uriOrId: initialPreviewAssetUri,
+      includeContent: true,
+    })
+      .then((c) => setPreviewAsset(c))
+      .catch(() => {});
+  }, [connected, initialPreviewAssetUri, invokeKmRpc]);
+
+  const ingestedAssetUris = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of pages) {
+      for (const uri of p.sourceAssetUris) set.add(uri);
+    }
+    return set;
+  }, [pages]);
+
+  const handleIngestRawAsset = async (asset: ProjectAssetRecord) => {
+    setIngestingAssetId(asset.id);
+    setBusy(true);
+    try {
+      const res = await invokeKmRpc<WikiIngestResult>('wikiIngestRaw', {
+        projectId,
+        assetUriOrId: asset.uri,
+        autoUpdateIndex: true,
+      });
+      await refreshAll();
+      setSelectedPath(res.sourcePagePath);
+      onNotice?.(
+        `已完成 Ingest 编译（${res.compiledBy === 'llm_fast' ? 'Fast LLM' : '结构摘要'}）→ ${res.sourcePagePath}`,
+      );
+    } catch (err) {
+      onNotice?.(`Ingest 编译失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIngestingAssetId('');
+      setBusy(false);
+    }
+  };
+
+  const handleSavePastedRaw = async (autoIngest: boolean) => {
+    const text = rawPasteContent.trim();
+    if (!text) return;
+    const baseName = rawPasteName.trim() || `raw-note-${new Date().toISOString().slice(0, 10)}.md`;
+    const fileName = /\.[a-z0-9]+$/i.test(baseName) ? baseName : `${baseName}.md`;
+    setBusy(true);
+    try {
+      const asset = await invokeKmRpc<ProjectAssetRecord>('assetPut', {
+        projectId,
+        name: fileName,
+        kind: 'document',
+        mimeType: 'text/markdown',
+        textContent: text,
+        tags: ['raw_context', 'manual'],
+        indexInKb: true,
+      });
+      setRawPasteName('');
+      setRawPasteContent('');
+      setShowPasteRaw(false);
+      if (autoIngest) {
+        const res = await invokeKmRpc<WikiIngestResult>('wikiIngestRaw', {
+          projectId,
+          assetUriOrId: asset.uri,
+          autoUpdateIndex: true,
+        });
+        await refreshAll();
+        setSelectedPath(res.sourcePagePath);
+        onNotice?.(`已保存原典 raw/${asset.name} 并 Ingest 编译至 ${res.sourcePagePath}`);
+      } else {
+        await refreshAll();
+        onNotice?.(`已保存不可变原典 raw/${asset.name}（可随时点击 Ingest 编译）`);
+      }
+    } catch (err) {
+      onNotice?.(`保存原始上下文失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const activePage = pages.find((p) => p.path === selectedPath) ?? null;
 
@@ -324,7 +419,7 @@ export function ProjectWikiPanel({
       {/* Left Navigation: wiki/ pages + raw/ static assets */}
       <aside className="rk-wiki-rail">
         <div className="rk-approval-head">
-          <strong style={{ fontSize: 12.5 }}>6 层 LLM Wiki ({pages.length})</strong>
+          <strong style={{ fontSize: 12.5 }}>LLM Wiki · wiki/ ({pages.length})</strong>
           <button type="button" className="rk-btn-ghost-sm" onClick={() => setShowNewPage((v) => !v)}>
             + 新建页
           </button>
@@ -447,21 +542,19 @@ export function ProjectWikiPanel({
           </div>
         ) : (
           <div className="rk-wf-list">
-            {(['L0_index', 'L2_domain', 'L3_orchestration', 'L4_activity', 'L5_archive'] as WikiLayerId[]).map(
-              (layerId) => {
-                const group = pages.filter((p) => classifyWikiPathLayer(p.path) === layerId);
+            {(['schema', 'navigation', 'sources', 'concepts', 'entities', 'outputs'] as WikiSectionId[]).map(
+              (sectionId) => {
+                const group = pages.filter((p) => classifyWikiSection(p.path) === sectionId);
                 if (group.length === 0) return null;
-                const meta = WIKI_LAYER_META[layerId];
+                const meta = WIKI_SECTION_META[sectionId];
                 return (
-                  <div key={layerId} style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
+                  <div key={sectionId} style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}>
                     <div
                       className="rk-section-label"
                       style={{ margin: '2px 0 0', display: 'flex', justifyContent: 'space-between' }}
                       title={meta.description}
                     >
-                      <span>
-                        {meta.code} · {meta.label}
-                      </span>
+                      <span>{meta.label}</span>
                       <span className="tabular-nums">{group.length}</span>
                     </div>
                     {group.map((p) => (
@@ -487,53 +580,120 @@ export function ProjectWikiPanel({
           </div>
         )}
 
-        {/* L1 raw/ Static Assets */}
+        {/* Immutable raw/ Sources Layer (Mainstream LLM Wiki) */}
         <div className="rk-approval-head" style={{ marginTop: 10 }}>
-          <strong style={{ fontSize: 12.5 }}>L1 · raw/ 原始资产 ({assets.length})</strong>
-          <label className="rk-btn-ghost-sm" style={{ cursor: 'pointer' }}>
-            + 上传
-            <input type="file" hidden onChange={(e) => void handleUploadRawAsset(e)} />
-          </label>
+          <strong style={{ fontSize: 12.5 }}>raw/ 不可变原典 ({assets.length})</strong>
+          <div className="rk-capsules" style={{ gap: 4 }}>
+            <button
+              type="button"
+              className="rk-btn-ghost-sm"
+              title="粘贴原始需求、会议纪要或对话原稿保存到 raw/"
+              onClick={() => setShowPasteRaw((v) => !v)}
+            >
+              + 粘贴原文
+            </button>
+            <label className="rk-btn-ghost-sm" style={{ cursor: 'pointer' }}>
+              + 上传
+              <input type="file" hidden onChange={(e) => void handleUploadRawAsset(e)} />
+            </label>
+          </div>
         </div>
+        {showPasteRaw && (
+          <div className="rk-flat-card rk-rp-stack" style={{ padding: 8, gap: 6, marginBottom: 6 }}>
+            <input
+              className="rk-field font-mono"
+              placeholder="文件名（如 meeting-notes.md）"
+              value={rawPasteName}
+              onChange={(e) => setRawPasteName(e.target.value)}
+            />
+            <textarea
+              className="rk-field"
+              rows={4}
+              placeholder="粘贴原始需求、会议纪要、接口原稿或历史对话（存入不可变 raw/，可一键 Ingest 编译）…"
+              value={rawPasteContent}
+              onChange={(e) => setRawPasteContent(e.target.value)}
+            />
+            <div className="rk-capsules">
+              <button
+                type="button"
+                className="rk-btn-solid"
+                disabled={busy || !rawPasteContent.trim()}
+                onClick={() => void handleSavePastedRaw(true)}
+              >
+                保存并 Ingest 编译
+              </button>
+              <button
+                type="button"
+                className="rk-btn-outline"
+                disabled={busy || !rawPasteContent.trim()}
+                onClick={() => void handleSavePastedRaw(false)}
+              >
+                仅存原典
+              </button>
+            </div>
+          </div>
+        )}
         <div className="rk-wf-list">
           {assets.length === 0 ? (
-            <div className="rk-sb-empty-hint">上传原型、规范文档或图片后，全项目伙伴共享 `asset://` 引用。</div>
+            <div className="rk-sb-empty-hint">
+              放入原始需求、文档、图片或会话原稿后，点「Ingest」即可编译出 `wiki/sources/` 摘要并更新 `index.md`。
+            </div>
           ) : (
-            assets.map((a) => (
-              <div key={a.id} className="rk-wf-list-item">
-                <div className="rk-approval-head">
-                  <button
-                    type="button"
-                    className="rk-btn-ghost-sm rk-truncate"
-                    style={{ padding: 0, textAlign: 'left', fontWeight: 500 }}
-                    onClick={async () => {
-                      const content = await invokeKmRpc<ProjectAssetContent>('assetGet', {
-                        uriOrId: a.id,
-                        includeContent: true,
-                      });
-                      setPreviewAsset(content);
-                    }}
-                  >
-                    {a.name}
-                  </button>
-                  <button
-                    type="button"
-                    className="rk-btn-ghost-sm font-mono"
-                    title="复制 asset:// 引用"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(a.uri);
-                      onNotice?.(`已复制引用 ${a.uri}`);
-                    }}
-                  >
-                    复制URI
-                  </button>
+            assets.map((a) => {
+              const isIngested = ingestedAssetUris.has(a.uri);
+              const isIngesting = ingestingAssetId === a.id;
+              return (
+                <div key={a.id} className="rk-wf-list-item">
+                  <div className="rk-approval-head">
+                    <button
+                      type="button"
+                      className="rk-btn-ghost-sm rk-truncate"
+                      style={{ padding: 0, textAlign: 'left', fontWeight: 500 }}
+                      onClick={async () => {
+                        const content = await invokeKmRpc<ProjectAssetContent>('assetGet', {
+                          uriOrId: a.id,
+                          includeContent: true,
+                        });
+                        setPreviewAsset(content);
+                      }}
+                    >
+                      {a.name}
+                    </button>
+                    <span className={isIngested ? 'rk-pill-ok' : 'rk-pill-warn'} style={{ fontSize: 10 }}>
+                      {isIngested ? '已编译' : '待 Ingest'}
+                    </span>
+                  </div>
+                  <div className="rk-approval-head" style={{ marginTop: 3 }}>
+                    <span className="rk-orca-worker-meta font-mono tabular-nums">
+                      <span>{a.kind}</span>
+                      <span>{formatBytes(a.sizeBytes)}</span>
+                    </span>
+                    <div className="rk-capsules" style={{ gap: 4 }}>
+                      <button
+                        type="button"
+                        className="rk-btn-ghost-sm"
+                        disabled={busy}
+                        title="执行标准 Ingest：编译摘要至 wiki/sources/ 并登记 index.md 与 log.md"
+                        onClick={() => void handleIngestRawAsset(a)}
+                      >
+                        {isIngesting ? '编译中…' : isIngested ? '重编' : 'Ingest'}
+                      </button>
+                      <button
+                        type="button"
+                        className="rk-btn-ghost-sm font-mono"
+                        title="复制 asset:// 引用"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(a.uri);
+                          onNotice?.(`已复制引用 ${a.uri}`);
+                        }}
+                      >
+                        URI
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div className="rk-orca-worker-meta font-mono tabular-nums">
-                  <span>{a.kind}</span>
-                  <span>{formatBytes(a.sizeBytes)}</span>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </aside>
@@ -559,6 +719,13 @@ export function ProjectWikiPanel({
             </button>
             <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleExportToRepo()}>
               导出 .rakko/wiki
+            </button>
+            <button
+              type="button"
+              className={showHistoryRail ? 'rk-btn-solid' : 'rk-btn-outline'}
+              onClick={() => setShowHistoryRail((v) => !v)}
+            >
+              历史与日志 ({revisions.length})
             </button>
             {activePage && !editing && (
               <button type="button" className="rk-btn-solid" onClick={() => setEditing(true)}>
@@ -777,7 +944,8 @@ export function ProjectWikiPanel({
       </main>
 
       {/* Right Rail: Immutable Page Revisions + Context Snapshots + log.md (B2.6-C) */}
-      <aside className="rk-wiki-log-rail" style={{ width: 296 }}>
+      {showHistoryRail && (
+      <aside className="rk-wiki-log-rail">
         <div className="rk-capsules" style={{ marginBottom: 10 }}>
           <button
             type="button"
@@ -919,6 +1087,7 @@ export function ProjectWikiPanel({
           </div>
         )}
       </aside>
+      )}
     </div>
   );
 }

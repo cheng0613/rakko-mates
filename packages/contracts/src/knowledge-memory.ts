@@ -309,7 +309,7 @@ export const WikiPageRecordSchema = z.object({
 });
 export type WikiPageRecord = z.infer<typeof WikiPageRecordSchema>;
 
-export const WikiLogActionSchema = z.enum(['create', 'update', 'delete', 'lint', 'export']);
+export const WikiLogActionSchema = z.enum(['create', 'update', 'delete', 'ingest', 'query', 'lint', 'export']);
 export type WikiLogAction = z.infer<typeof WikiLogActionSchema>;
 
 export const WikiLogEntrySchema = z.object({
@@ -336,7 +336,13 @@ export const WikiSearchHitSchema = z.object({
 });
 export type WikiSearchHit = z.infer<typeof WikiSearchHitSchema>;
 
-export const WikiLintIssueKindSchema = z.enum(['broken_link', 'orphan_page', 'unreferenced_asset', 'missing_index']);
+export const WikiLintIssueKindSchema = z.enum([
+  'broken_link',
+  'orphan_page',
+  'unreferenced_asset',
+  'missing_index',
+  'missing_schema',
+]);
 export type WikiLintIssueKind = z.infer<typeof WikiLintIssueKindSchema>;
 
 export const WikiLintIssueSchema = z.object({
@@ -526,3 +532,63 @@ export const WikiArchiveResultSchema = z.object({
   archivedAtMs: z.number().int(),
 });
 export type WikiArchiveResult = z.infer<typeof WikiArchiveResultSchema>;
+
+/** B2.8: Mainstream 3-layer LLM Wiki (SCHEMA.md + raw/ + wiki/) sections, Ingest & cross-project search contracts. */
+export const WikiSectionIdSchema = z.enum(['schema', 'navigation', 'sources', 'concepts', 'entities', 'outputs']);
+export type WikiSectionId = z.infer<typeof WikiSectionIdSchema>;
+
+export const WIKI_SECTION_META: Record<WikiSectionId, { label: string; folder: string; description: string }> = {
+  schema: { label: '公约 (SCHEMA.md)', folder: 'SCHEMA.md', description: '项目 Wiki 约定、页面模板与 Ingest/Query/Lint 规则' },
+  navigation: { label: '总目录与日志', folder: 'wiki/index.md · log.md', description: '内容总目录与标准只追加时间线日志' },
+  sources: { label: '原典摘要 (sources/)', folder: 'wiki/sources/', description: '由 raw/ 不可变原典 Ingest 编译生成的摘要页' },
+  concepts: { label: '主题与规格 (concepts/)', folder: 'wiki/concepts/', description: '项目概览、需求拆解、架构设计与核心概念' },
+  entities: { label: '实体与分工 (entities/)', folder: 'wiki/entities/', description: '模块、接口、SOP 绑定与伙伴职责' },
+  outputs: { label: '产出与归档 (outputs/)', folder: 'wiki/outputs/', description: '高价值问答沉淀、SOP 运行总结与结项归档' },
+};
+
+export function classifyWikiSection(rawPath: string): WikiSectionId {
+  const p = rawPath.trim().replace(/^\/+/, '').toLowerCase();
+  if (p === 'schema.md' || p === 'wiki/schema.md') return 'schema';
+  if (p === 'wiki/index.md' || p === 'wiki/log.md' || p === 'index.md' || p === 'log.md') return 'navigation';
+  if (p.startsWith('wiki/sources/')) return 'sources';
+  if (
+    p.startsWith('wiki/entities/') ||
+    p.startsWith('wiki/workflows/') ||
+    p.startsWith('wiki/teammates/')
+  ) {
+    return 'entities';
+  }
+  if (
+    p.startsWith('wiki/outputs/') ||
+    p.startsWith('wiki/runs/') ||
+    p.startsWith('wiki/sessions/') ||
+    p.startsWith('wiki/archive/')
+  ) {
+    return 'outputs';
+  }
+  return 'concepts';
+}
+
+export const WikiIngestResultSchema = z.object({
+  projectId: z.string().min(1),
+  assetId: z.string().min(1),
+  assetUri: z.string().min(1),
+  sourcePagePath: z.string().min(1),
+  sourcePageVersion: z.number().int().positive(),
+  updatedIndex: z.boolean(),
+  compiledBy: z.enum(['llm_fast', 'deterministic']),
+  summary: z.string(),
+});
+export type WikiIngestResult = z.infer<typeof WikiIngestResultSchema>;
+
+export const CrossProjectSearchHitSchema = z.object({
+  projectId: z.string().min(1),
+  source: z.enum(['wiki', 'raw_source']),
+  path: z.string().min(1),
+  title: z.string().min(1),
+  snippet: z.string(),
+  assetUri: z.string().optional(),
+  version: z.number().int().positive().optional(),
+  updatedAtMs: z.number().int(),
+});
+export type CrossProjectSearchHit = z.infer<typeof CrossProjectSearchHitSchema>;

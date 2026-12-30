@@ -1018,18 +1018,18 @@ process.stdin.on('data', (chunk) => {
     const otherTenantCtx = makeCtx({ workspaceId: 'ws_other_tenant' });
 
     try {
-      // 1. Initialize 6-layer skeleton in Project A
+      // 1. Initialize mainstream 3-layer LLM Wiki in Project A
       const idxA = await svc.wikiEnsureIndex(ctx, { projectId: 'prj_a', projectName: 'Alpha 底座' });
       expect(idxA.path).toBe('wiki/index.md');
       const pagesA = await svc.wikiList(ctx, { projectId: 'prj_a' });
       const pathsA = pagesA.map((p) => p.path);
       expect(pathsA).toEqual(
         expect.arrayContaining([
+          'SCHEMA.md',
           'wiki/index.md',
-          'wiki/overview.md',
-          'wiki/specs/requirements.md',
-          'wiki/workflows/bindings.md',
-          'wiki/lessons/rework-log.md',
+          'wiki/log.md',
+          'wiki/concepts/overview.md',
+          'wiki/entities/workflows.md',
         ]),
       );
 
@@ -1085,6 +1085,94 @@ process.stdin.on('data', (chunk) => {
       expect(archivePage.content).toContain('阶段全部交付完成，封版归档');
     } finally {
       repo.close();
+    }
+  });
+
+  it('B2.8: enforces immutable raw/ sources, runs mainstream Ingest -> index.md -> log.md (fast LLM + deterministic), Lint, and workspace-isolated cross-project search', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b28-wiki-'));
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const fastCalls: string[] = [];
+    const svc = createKnowledgeMemoryService({
+      repository: repo,
+      assetsRootDir: path.join(tmpDir, 'blobs'),
+      fastSummarize: async (_ctx, input) => {
+        fastCalls.push(input.userPrompt.slice(0, 40));
+        return [
+          '## 核心摘要',
+          '支付网关要求幂等键 Idempotency-Key 保留 24 小时，金额一律采用微美元整数存储。',
+          '',
+          '## 关键要点与约束',
+          '- 所有退款必须先检查账本状态',
+          '',
+          '## 关联页面',
+          '- [[concepts/overview]]',
+        ].join('\n');
+      },
+    });
+    const ctx = makeCtx({ workspaceId: 'ws_b28' });
+    const otherTenantCtx = makeCtx({ workspaceId: 'ws_b28_evil' });
+
+    try {
+      await svc.wikiEnsureIndex(ctx, { projectId: 'prj_pay', projectName: '支付引擎' });
+      await svc.wikiEnsureIndex(ctx, { projectId: 'prj_crm', projectName: 'CRM 平台' });
+
+      // 1. raw/ is strictly immutable via wikiWrite
+      await expect(
+        svc.wikiWrite(ctx, {
+          projectId: 'prj_pay',
+          path: 'raw/spec.md',
+          content: 'Attempt to mutate raw/',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+      // 2. Upload immutable raw/ source -> Lint flags it as pending Ingest
+      const raw = await svc.assetPut(ctx, {
+        projectId: 'prj_pay',
+        name: 'payment-requirements.md',
+        kind: 'document',
+        mimeType: 'text/markdown',
+        textContent: '# 支付原始需求\nIdempotency-Key 必须保留 24h，金额以 micro-USD BIGINT 存储。',
+        tags: ['raw_context', 'requirement'],
+        indexInKb: true,
+      });
+      const lintBefore = await svc.wikiLint(ctx, { projectId: 'prj_pay' });
+      expect(lintBefore.issues.some((i) => i.kind === 'unreferenced_asset' && i.target === raw.uri)).toBe(true);
+
+      // 3. Run mainstream Ingest -> compiles wiki/sources/payment-requirements.md + updates index.md + appends log.md
+      const ingested = await svc.wikiIngestRaw(ctx, {
+        projectId: 'prj_pay',
+        assetUriOrId: raw.uri,
+      });
+      expect(ingested.compiledBy).toBe('llm_fast');
+      expect(ingested.sourcePagePath).toBe('wiki/sources/payment-requirements.md');
+      expect(ingested.updatedIndex).toBe(true);
+      expect(fastCalls).toHaveLength(1);
+
+      const idxAfter = await svc.wikiRead(ctx, { projectId: 'prj_pay', path: 'wiki/index.md' });
+      expect(idxAfter.content).toContain('[[sources/payment-requirements]]');
+      const logAfter = await svc.wikiRead(ctx, { projectId: 'prj_pay', path: 'wiki/log.md' });
+      expect(logAfter.content).toMatch(/## \[\d{4}-\d{2}-\d{2}\] ingest \| payment-requirements\.md/);
+
+      const lintAfter = await svc.wikiLint(ctx, { projectId: 'prj_pay' });
+      expect(lintAfter.issues.some((i) => i.kind === 'unreferenced_asset' && i.target === raw.uri)).toBe(false);
+
+      // 4. Cross-project search finds hits across projects & raw/ sources, strictly isolated by workspace
+      await svc.wikiWrite(ctx, {
+        projectId: 'prj_crm',
+        path: 'wiki/concepts/billing-link.md',
+        title: 'CRM 计费联动',
+        content: 'CRM 调用支付引擎时必须透传 Idempotency-Key。',
+      });
+      const hits = await svc.wikiSearchAcrossProjects(ctx, { query: 'Idempotency-Key' });
+      expect(hits.some((h) => h.projectId === 'prj_pay' && h.source === 'wiki')).toBe(true);
+      expect(hits.some((h) => h.projectId === 'prj_pay' && h.source === 'raw_source')).toBe(true);
+      expect(hits.some((h) => h.projectId === 'prj_crm' && h.source === 'wiki')).toBe(true);
+
+      const crossTenant = await svc.wikiSearchAcrossProjects(otherTenantCtx, { query: 'Idempotency-Key' });
+      expect(crossTenant).toHaveLength(0);
+    } finally {
+      repo.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
