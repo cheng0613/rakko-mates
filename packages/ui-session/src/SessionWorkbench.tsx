@@ -121,6 +121,7 @@ export interface SessionWorkbenchProps {
   newProjectDeployment?: 'local' | 'cloud_ready';
   onNewProjectDeploymentChange?: (target: 'local' | 'cloud_ready') => void;
   onCancelNewProjectMode?: () => void;
+  onPickWorkingDir?: (currentDir?: string) => Promise<string | null>;
   mentionWorkflows?: Array<{ id: string; slug: string; name: string; bindingKind?: string }>;
   mentionTeammates?: Array<{ slug: string; displayName: string; kind: 'ai' | 'human'; roleCategory: string }>;
   mentionWikiPages?: Array<{ path: string; title: string }>;
@@ -600,6 +601,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     newProjectDeployment = 'local',
     onNewProjectDeploymentChange,
     onCancelNewProjectMode,
+    onPickWorkingDir,
     mentionWorkflows = [],
     mentionTeammates = [],
     mentionWikiPages = [],
@@ -2249,13 +2251,28 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     value={newProjectName}
                     onChange={(e) => onNewProjectNameChange?.(e.target.value)}
                   />
-                  <input
-                    className="rk-field font-mono"
-                    style={{ flex: 1 }}
-                    placeholder="本地工作目录（默认 .，GitLab 可后期在项目设置绑定）"
-                    value={workingDir}
-                    onChange={(e) => setWorkingDir(e.target.value)}
-                  />
+                  <div style={{ display: 'flex', flex: 1, gap: 6, minWidth: 0 }}>
+                    <input
+                      className="rk-field font-mono"
+                      style={{ flex: 1, minWidth: 0 }}
+                      placeholder="本地工作目录（默认 .，GitLab 可后期在项目设置绑定）"
+                      value={workingDir}
+                      onChange={(e) => setWorkingDir(e.target.value)}
+                    />
+                    {onPickWorkingDir && (
+                      <button
+                        type="button"
+                        className="rk-btn-outline"
+                        onClick={() => {
+                          void onPickWorkingDir(workingDir).then((picked) => {
+                            if (picked) setWorkingDir(picked);
+                          });
+                        }}
+                      >
+                        浏览…
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
                   先在对话框右下角选择「本机 / 远端」，直接输入项目目标或键入 <code className="font-mono">@</code> 提及已有流程 / 伙伴即可创建并启动。
@@ -2295,15 +2312,29 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   {openPop === 'new-node' && (
                     <div className="rk-new-pill-menu" role="menu">
                       <div className="rk-pop-group-label">工作目录 / 仓库</div>
-                      <div style={{ padding: '2px 6px 6px' }}>
+                      <div style={{ padding: '2px 6px 6px', display: 'flex', gap: 6 }}>
                         <input
                           className="rk-field font-mono"
+                          style={{ flex: 1, minWidth: 0 }}
                           aria-label="工作目录"
                           placeholder="工作目录"
                           value={defaultSourceKind === 'git_repo' && defaultRepoUrl ? defaultRepoUrl : workingDir}
                           readOnly={defaultSourceKind === 'git_repo'}
                           onChange={(e) => setWorkingDir(e.target.value)}
                         />
+                        {onPickWorkingDir && defaultSourceKind !== 'git_repo' && (
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => {
+                              void onPickWorkingDir(workingDir).then((picked) => {
+                                if (picked) setWorkingDir(picked);
+                              });
+                            }}
+                          >
+                            浏览
+                          </button>
+                        )}
                       </div>
                       <div className="rk-pop-group-label">执行节点与隔离模式</div>
                       {defaultSourceKind !== 'git_repo' && (

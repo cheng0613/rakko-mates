@@ -12,3 +12,4 @@ export * from './orca.js';
 export * from './teams.js';
 export * from './scheduler.js';
 export * from './cua.js';
+export * from './desktop.js';

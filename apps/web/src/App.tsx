@@ -12,6 +12,7 @@ import '@xyflow/react/dist/style.css';
 import {
   microsToUsd,
   type AttentionInboxItem,
+  type DesktopBootstrap,
   type HostedAppInstallSummary,
   type OrcaSavedTeamRecord,
   type OrcaTeamRecord,
@@ -39,6 +40,7 @@ import {
 } from '@rakko/contracts';
 import type { ThemeMode } from '@rakko/design-system';
 import {
+  getDesktopBridge,
   RakkoWsClient,
   type HostShellBridge,
   type StreamEventMessage,
@@ -318,7 +320,11 @@ export function App() {
   const [rpActiveTab, setRpActiveTab] = useState<RightPanelTabId>('launcher');
   const [rpOpenTabs, setRpOpenTabs] = useState<OpenRightTab[]>([]);
 
-  // WS & Daemon State
+  // WS, Daemon & Native Desktop Shell State (Stage C)
+  const desktopBridge = useMemo(() => getDesktopBridge(), []);
+  const [desktopBoot, setDesktopBoot] = useState<DesktopBootstrap | null>(null);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<'general' | 'providers' | 'shortcuts' | 'about'>('providers');
+  const seenDesktopNotifIdsRef = useRef<Set<string>>(new Set());
   const [wsUrl, setWsUrl] = useState(DEFAULT_WS_URL);
   const [wsToken, setWsToken] = useState(INITIAL_URL_TOKEN);
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
@@ -1105,14 +1111,16 @@ export function App() {
     }
   };
 
-  const connectWith = (url: string, token: string) => {
+  const connectWith = (url: string, token: string, opts?: { skipSessionStorage?: boolean }) => {
     unsubRef.current?.();
     clientRef.current?.close();
     if (!token.trim()) return;
-    try {
-      sessionStorage.setItem('rakko_solo_token', token.trim());
-    } catch {
-      // Ignore
+    if (!opts?.skipSessionStorage) {
+      try {
+        sessionStorage.setItem('rakko_solo_token', token.trim());
+      } catch {
+        // Ignore
+      }
     }
     const client = new RakkoWsClient({
       url,
@@ -1129,11 +1137,56 @@ export function App() {
       .catch(() => {});
   };
 
+  const handleSwitchDesktopProfile = useCallback(
+    async (profileId: string) => {
+      if (!desktopBridge) return;
+      try {
+        const next = await desktopBridge.switchProfile(profileId);
+        setDesktopBoot(next);
+        setWsUrl(next.activeProfile.wsUrl);
+        setWsToken(next.activeToken);
+        setActiveSessionId('');
+        setActiveProjectId('');
+        setEvents([]);
+        setStreamingText('');
+        setStreamingThinking('');
+        setAvatarMenuPos(null);
+        if (next.activeToken) {
+          connectWith(next.activeProfile.wsUrl, next.activeToken, { skipSessionStorage: true });
+          showToast(`已切换至「${next.activeProfile.name}」(${next.activeProfile.kind === 'local_solo' ? '本机 Solo' : '云端团队'})`);
+        } else {
+          clientRef.current?.close();
+          setWsState('disconnected');
+          showToast(`已切换至「${next.activeProfile.name}」，请先在通用设置中填写团队访问令牌`);
+        }
+      } catch (err) {
+        showToast(`切换失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [desktopBridge],
+  );
+
   useEffect(() => {
-    if (wsToken) {
+    let cancelled = false;
+    if (desktopBridge) {
+      void desktopBridge
+        .getBootstrap()
+        .then((boot) => {
+          if (cancelled) return;
+          setDesktopBoot(boot);
+          setWsUrl(boot.activeProfile.wsUrl);
+          setWsToken(boot.activeToken);
+          if (boot.activeToken) {
+            connectWith(boot.activeProfile.wsUrl, boot.activeToken, { skipSessionStorage: true });
+          }
+        })
+        .catch(() => {});
+    } else if (wsToken) {
       connectWith(wsUrl, wsToken);
     }
     return () => {
+      cancelled = true;
       if (flushEventsRafRef.current !== null) cancelAnimationFrame(flushEventsRafRef.current);
       if (statsRefreshTimerRef.current) clearTimeout(statsRefreshTimerRef.current);
       if (approvalsRefreshTimerRef.current) clearTimeout(approvalsRefreshTimerRef.current);
@@ -2566,14 +2619,75 @@ export function App() {
     );
   };
 
-  const openSettingsPage = useCallback(() => {
-    setAvatarMenuPos(null);
-    setRpOpen(false);
-    if (mainView !== 'settings') {
-      setSettingsReturnView(mainView);
+  const openSettingsPage = useCallback(
+    (initialSec: 'general' | 'providers' | 'shortcuts' | 'about' = 'providers') => {
+      setAvatarMenuPos(null);
+      setRpOpen(false);
+      setSettingsInitialSection(initialSec);
+      if (mainView !== 'settings') {
+        setSettingsReturnView(mainView);
+      }
+      setMainView('settings');
+    },
+    [mainView],
+  );
+
+  // Stage C (C1-02): Desktop Tray badge sync, OS native notifications & click-to-focus deep links
+  useEffect(() => {
+    if (!desktopBridge) return;
+    const statusLabel = wsState === 'connected' ? '已连接' : wsState === 'connecting' ? '连接中' : '未连接';
+    void desktopBridge.setTrayBadge({ attentionCount: inboxItems.length, statusLabel }).catch(() => {});
+  }, [desktopBridge, inboxItems.length, wsState]);
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    const seen = seenDesktopNotifIdsRef.current;
+    for (const item of inboxItems) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (item.priority !== 'P0' && item.priority !== 'P1') continue;
+      if (!document.hidden && document.hasFocus()) continue;
+      const isGate = item.id.startsWith('wf_gate_');
+      const runId = isGate ? item.id.slice('wf_gate_'.length) : undefined;
+      void desktopBridge
+        .notify({
+          id: item.id,
+          title: item.priority === 'P0' ? `高危权限审批 · ${item.title}` : `人工关卡待审 · ${item.title}`,
+          body: item.summary || '点击立即切回 Rakko Mates 处理',
+          urgency: item.priority === 'P0' ? 'critical' : 'normal',
+          target: isGate && runId ? { kind: 'workflow_run', runId } : { kind: 'inbox', approvalId: item.id },
+        })
+        .catch(() => {});
     }
-    setMainView('settings');
-  }, [mainView]);
+  }, [desktopBridge, inboxItems]);
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    return desktopBridge.onDeepLink((target) => {
+      if (target.kind === 'inbox') {
+        setMainView('session');
+        openRightTab('inbox');
+      } else if (target.kind === 'session' && target.sessionId) {
+        handleSelectSession(target.sessionId);
+      } else if (target.kind === 'workflow_run') {
+        if (target.runId) setWorkflowTargetRunId(target.runId);
+        setWorkflowWorkbenchTab('runs');
+        setMainView('flows');
+      } else if (target.kind === 'settings') {
+        const sec =
+          target.section === 'general' || target.section === 'shortcuts' || target.section === 'about'
+            ? target.section
+            : 'providers';
+        openSettingsPage(sec);
+      } else if (target.kind === 'command_palette') {
+        setCmdOpen(true);
+        setCmdQuery('');
+      } else if (target.kind === 'new_task') {
+        handleCreateTask();
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktopBridge, openRightTab, openSettingsPage]);
 
   const toggleAvatarMenu = useCallback((anchorEl: HTMLElement) => {
     setAvatarMenuPos((prev) => {
@@ -2612,6 +2726,19 @@ export function App() {
       <div className="rk-shell">
         <SettingsView
           connected={wsState === 'connected'}
+          initialSection={settingsInitialSection}
+          desktopBoot={desktopBoot}
+          wsUrl={wsUrl}
+          wsState={wsState}
+          onDesktopBootChange={(next) => {
+            setDesktopBoot(next);
+            if (next.activeProfile.wsUrl !== wsUrl && next.activeToken) {
+              setWsUrl(next.activeProfile.wsUrl);
+              setWsToken(next.activeToken);
+              connectWith(next.activeProfile.wsUrl, next.activeToken, { skipSessionStorage: true });
+            }
+          }}
+          onSwitchControlPlane={handleSwitchDesktopProfile}
           providers={savedProviders}
           activeEnvProvider={activeEnvProvider}
           routes={routes as SettingsRouteSummary[]}
@@ -2795,7 +2922,7 @@ export function App() {
                   <rect x="3" y="14" width="7" height="7" rx="1.5" />
                   <rect x="14" y="14" width="7" height="7" rx="1.5" />
                 </svg>
-                <span>应用托管</span>
+                <span>应用</span>
                 <span className="rk-sb-nav-pill tabular-nums">{hostedInstalls.length}</span>
               </button>
               <button
@@ -2832,15 +2959,6 @@ export function App() {
                   <path d="M9 21h6" />
                 </svg>
                 <span>记忆 · Skills · MCP</span>
-              </button>
-              <button type="button" className="rk-sb-nav-item" onClick={() => openRightTab('gateway')}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <circle cx="5" cy="12" r="1.5" />
-                  <circle cx="12" cy="12" r="1.5" />
-                  <circle cx="19" cy="12" r="1.5" />
-                </svg>
-                <span>模型与编排</span>
-                <span className="rk-sb-nav-meta tabular-nums">${totalCostUsd.toFixed(3)}</span>
               </button>
             </nav>
 
@@ -3077,11 +3195,20 @@ export function App() {
                 title="账号与设置"
                 onClick={(e) => toggleAvatarMenu(e.currentTarget.closest('.rk-sb-user-pill') as HTMLElement ?? e.currentTarget)}
               >
-                <div className="rk-sb-avatar">RK</div>
+                <div className="rk-sb-avatar">
+                  {desktopBoot?.activeProfile.kind === 'cloud_team' ? 'CL' : 'RK'}
+                </div>
                 <div className="rk-sb-user-meta">
-                  <div className="rk-sb-user-name">Rakko · Solo</div>
+                  <div className="rk-sb-user-name rk-truncate">
+                    {desktopBoot
+                      ? desktopBoot.activeProfile.kind === 'cloud_team'
+                        ? desktopBoot.activeProfile.name
+                        : 'Rakko · Solo'
+                      : 'Rakko · Solo'}
+                  </div>
                   <div className="rk-sb-user-ver tabular-nums">
-                    v0.1.0 · {wsState === 'connected' ? '已连接' : wsState}
+                    {desktopBoot?.activeProfile.kind === 'cloud_team' ? '云端' : 'Solo'} ·{' '}
+                    {wsState === 'connected' ? '已连接' : wsState}
                   </div>
                 </div>
               </button>
@@ -3810,6 +3937,15 @@ export function App() {
                 newProjectDeployment={newProjectDeployment}
                 onNewProjectDeploymentChange={setNewProjectDeployment}
                 onCancelNewProjectMode={() => setNewProjectDraftMode(false)}
+                {...(desktopBridge
+                  ? {
+                      onPickWorkingDir: (currentDir?: string) =>
+                        desktopBridge.pickDirectory({
+                          title: '选择本地项目工作目录',
+                          ...(currentDir && currentDir !== '.' ? { defaultPath: currentDir } : {}),
+                        }),
+                    }
+                  : {})}
                 mentionWorkflows={mentionWorkflows.map((w) => ({
                   id: w.id,
                   slug: w.slug,
@@ -3875,7 +4011,7 @@ export function App() {
                 onSearchFiles={searchFiles}
                 onReadFileExcerpt={readFileExcerpt}
                 onOpenHostedApp={openHostedAppInSidePanel}
-                onOpenModelSettings={openSettingsPage}
+                onOpenModelSettings={() => openSettingsPage('providers')}
                 onSelectSessionRef={handleSelectSession}
                 onNewTask={handleCreateTask}
                 orcaMode={{
@@ -5116,7 +5252,48 @@ export function App() {
           role="menu"
           style={{ left: `${avatarMenuPos.left}px`, bottom: `${avatarMenuPos.bottom}px` }}
         >
-          <button type="button" className="rk-avatar-popover-item" role="menuitem" onClick={openSettingsPage}>
+          {desktopBoot && desktopBoot.profiles.length > 0 && (
+            <>
+              <div className="rk-pop-group-label" style={{ padding: '4px 10px' }}>
+                切换工作区 (Solo ↔ 云端)
+              </div>
+              {desktopBoot.profiles.map((p) => {
+                const isCur = p.id === desktopBoot.activeProfileId;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="rk-avatar-popover-item"
+                    role="menuitemradio"
+                    aria-checked={isCur}
+                    onClick={() => void handleSwitchDesktopProfile(p.id)}
+                  >
+                    <span className="rk-truncate" style={{ flex: 1, textAlign: 'left' }}>
+                      {p.name}
+                    </span>
+                    <span className={isCur ? 'rk-pill-ok' : 'rk-pill'} style={{ fontSize: 10 }}>
+                      {isCur ? '当前' : p.kind === 'local_solo' ? '本机' : '云端'}
+                    </span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className="rk-avatar-popover-item"
+                role="menuitem"
+                onClick={() => openSettingsPage('general')}
+              >
+                <span>管理云端连接与本机节点…</span>
+              </button>
+              <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 6px' }} />
+            </>
+          )}
+          <button
+            type="button"
+            className="rk-avatar-popover-item"
+            role="menuitem"
+            onClick={() => openSettingsPage('providers')}
+          >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
@@ -5387,12 +5564,35 @@ export function App() {
                 {newProjectTab === 'local_dir' && (
                   <label className="rk-wf-field-label">
                     <span>本地项目目录路径（留空默认当前目录 .）</span>
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="例如：C:/Users/.../my-project 或 ."
-                      value={newProjectPath}
-                      onChange={(e) => setNewProjectPath(e.target.value)}
-                    />
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input
+                        className="rk-field font-mono"
+                        style={{ flex: 1 }}
+                        placeholder="例如：C:/Users/.../my-project 或 ."
+                        value={newProjectPath}
+                        onChange={(e) => setNewProjectPath(e.target.value)}
+                      />
+                      {desktopBridge && (
+                        <button
+                          type="button"
+                          className="rk-btn-outline"
+                          onClick={() => {
+                            void desktopBridge
+                              .pickDirectory({
+                                title: '选择本地项目目录',
+                                ...(newProjectPath.trim() && newProjectPath.trim() !== '.'
+                                  ? { defaultPath: newProjectPath.trim() }
+                                  : {}),
+                              })
+                              .then((picked) => {
+                                if (picked) setNewProjectPath(picked);
+                              });
+                          }}
+                        >
+                          浏览目录…
+                        </button>
+                      )}
+                    </div>
                   </label>
                 )}
 
