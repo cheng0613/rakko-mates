@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.6` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
-> **v2.6 修订说明**：完成 **Stage C（`apps/desktop` Electron 薄壳 + DPAPI/Keychain 加密凭据库 + 受管 Node 24/Pi 运行槽 + Local Solo ↔ Cloud Team 双模切换器，`C1-01 ~ C1-03`）**。
+> **文档版本**：`v2.7` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
+> **v2.7 修订说明**：在 Stage C 增设 **C2（默认项目根目录 `~/RakkoProjects`、临时任务隔离空目录、「设置 → 存储空间」数据迁移与一键备份、以及项目内 `.rakko-worktrees/` + `.git/info/exclude` 体验优化）**。
 
 ---
 
@@ -127,6 +127,13 @@
 - [x] **C1-02 · 原生系统集成与安全体验**：OS 原生通知（高危权限审批、Human Gate 点击直达）、Windows DPAPI / macOS Keychain（`safeStorage`）托管本机与云端凭据（零 `?token=` 与零明文落盘）、全局快捷键（默认 `Alt+Shift+R`）、Windows/macOS 打包配置（`electron-builder.yml` + `stage-bundle.mjs`）与 HTTPS SemVer 更新检查器
 - [x] **C1-03 · Local Solo ↔ Cloud Team 双模切换器**：支持在桌面客户端内无缝切换「本机单机工作区」与「公司云端团队工作区」，并在连入云端时一键配置将本机注册为 `personal` / `member_shared`（强锁访客沙箱隔离）执行节点
 
+### C2 · 工作区目录管理、存储空间与项目内 Worktree 体验优化 *(已完成)*
+> 详见 [docs/plans/stage-c2-workspace-storage-and-project-worktrees.md](./plans/stage-c2-workspace-storage-and-project-worktrees.md)。
+- [x] **C2-01 · 默认项目根目录、临时任务隔离空目录与防误选红线**：淘汰 `.` 目录回退；默认项目根目录初始化为 `~/RakkoProjects`，新建无路径项目自动建干净文件夹 + 可选自动 `git init`，临时任务自动分配受管隔离空目录，硬拦截把 `appDataDir` 及其上级目录选作项目根
+- [x] **C2-02 · 「设置 → 存储空间」、数据目录迁移与一键备份**：正式做实设置页「存储空间」分区，展示两类目录与分类磁盘占用，支持资源管理器打开、桌面端安全迁移/切换 `appDataDir` 并重启本机引擎、以及一键 `VACUUM INTO` 备份
+- [x] **C2-03 · 项目内 `.rakko-worktrees/<可读名>` 与 `.git/info/exclude`**：默认在 Git 项目内就近创建可读命名 Worktree 并自动写入私有 `.git/info/exclude`（不污染 `.gitignore`），支持设置页切换集中存放策略
+- [x] **C2-04 · 新建体验与会话顶栏 Worktree 一键合流收口**：升级新建项目/新建任务默认目录引导与会话顶栏 Worktree 一键 Diff / 打开目录 / 合回主分支 / 清理，补齐单测与实机验收
+
 ---
 
 ## Stage D · 云端团队分布式控制面与重型扩展（原 M5 + 按需扩展）
@@ -149,6 +156,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v2.7` | `2026-12-30` | 增设 **Stage C2（默认工作区目录、`~/RakkoProjects`、临时任务空目录、「设置 → 存储空间」数据迁移与项目内 `.rakko-worktrees/` 优化）** |
 | `v2.6` | `2026-12-30` | 完成 **Stage C（`apps/desktop` Electron 薄桌面壳、`C1-01 ~ C1-03`、DPAPI/Keychain 托管、双模切换器与 ADR-0004）** |
 | `v2.5` | `2026-12-30` | 增设 **B2.8（对齐主流 3 层 LLM Wiki `SCHEMA.md + raw/ + wiki/`、标准 `Ingest/Query/Lint` 闭环与独立「知识库」一级菜单）** |
 | `v2.4` | `2026-12-30` | 增设 **B2.7（项目全链路闭环、6 层 Project LLM Wiki、跨项目只读上下文挂载、一级菜单拆分、多模态编排助手与信息台/归档闭环）** |

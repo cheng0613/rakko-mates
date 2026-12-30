@@ -4,6 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  copyDataDirForMigration,
+  resolveDesktopDataDir,
+  saveDesktopCustomDataDir,
+} from './bootstrap-paths.js';
+import {
   DesktopProfileStore,
   LOCAL_SOLO_PROFILE_ID,
   probeControlPlaneHealth,
@@ -226,5 +231,46 @@ describe('@rakko/desktop (Stage C · C1-01..C1-03)', () => {
     expect(res.updateAvailable).toBe(true);
     expect(res.latestVersion).toBe('0.2.0');
     expect(res.downloadUrl).toBe('https://releases.rakko.dev/desktop/rakko-0.2.0-x64.exe');
+  });
+
+  it('C2-02: resolves bootstrap-paths.json custom dataDir and migrates data safely without deleting source or self/child loops', () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-desktop-c2-'));
+    const userDataDir = path.join(sandbox, 'userData');
+    const defaultDataDir = path.join(userDataDir, 'data');
+    const migratedDir = path.join(sandbox, 'D-RakkoData');
+    try {
+      // Default dataDir resolves to <userData>/data, env override wins
+      expect(resolveDesktopDataDir(userDataDir)).toBe(defaultDataDir);
+      expect(resolveDesktopDataDir(userDataDir, path.join(sandbox, 'env-override'))).toBe(
+        path.resolve(sandbox, 'env-override'),
+      );
+
+      // Seed source dataDir with sqlite + assets + ephemeral tmp/shm/wal files
+      fs.mkdirSync(path.join(defaultDataDir, 'project-assets'), { recursive: true });
+      fs.writeFileSync(path.join(defaultDataDir, 'solo.sqlite'), 'SQLITE_BYTES', 'utf8');
+      fs.writeFileSync(path.join(defaultDataDir, 'solo.sqlite-shm'), 'SKIP_SHM', 'utf8');
+      fs.writeFileSync(path.join(defaultDataDir, 'solo.sqlite-wal'), 'SKIP_WAL', 'utf8');
+      fs.writeFileSync(path.join(defaultDataDir, 'partial.tmp'), 'SKIP_TMP', 'utf8');
+      fs.writeFileSync(path.join(defaultDataDir, 'project-assets', 'doc.md'), '# hello', 'utf8');
+
+      // Self and child target dirs must be rejected
+      expect(() => copyDataDirForMigration(defaultDataDir, defaultDataDir)).toThrow();
+      expect(() => copyDataDirForMigration(defaultDataDir, path.join(defaultDataDir, 'sub'))).toThrow();
+
+      // Safe migrate copies persistent entries, skips temp/wal/shm, and preserves source untouched
+      const res = copyDataDirForMigration(defaultDataDir, migratedDir);
+      expect(res.copiedEntries).toBe(2);
+      expect(fs.readFileSync(path.join(migratedDir, 'solo.sqlite'), 'utf8')).toBe('SQLITE_BYTES');
+      expect(fs.readFileSync(path.join(migratedDir, 'project-assets', 'doc.md'), 'utf8')).toBe('# hello');
+      expect(fs.existsSync(path.join(migratedDir, 'solo.sqlite-shm'))).toBe(false);
+      expect(fs.existsSync(path.join(migratedDir, 'partial.tmp'))).toBe(false);
+      expect(fs.existsSync(path.join(defaultDataDir, 'solo.sqlite'))).toBe(true);
+
+      // Saving pointer updates bootstrap-paths.json and resolveDesktopDataDir returns custom path
+      saveDesktopCustomDataDir(userDataDir, migratedDir);
+      expect(resolveDesktopDataDir(userDataDir)).toBe(path.resolve(migratedDir));
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
   });
 });

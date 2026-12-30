@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DesktopBootstrap } from '@rakko/contracts';
+import type { DesktopBootstrap, WorkspaceStorageOverview } from '@rakko/contracts';
 import { DesktopSettingsPanel } from './components/DesktopSettingsPanel.js';
+import { StorageSettingsPanel } from './components/StorageSettingsPanel.js';
 
 export interface ProviderModelEntry {
   id: string;
@@ -39,8 +40,13 @@ export interface SettingsViewProps {
   connected: boolean;
   initialSection?: SettingsSectionId;
   desktopBoot?: DesktopBootstrap | null;
+  storageOverview?: WorkspaceStorageOverview | null;
+  onStorageOverviewChange?: (next: WorkspaceStorageOverview) => void;
   wsUrl?: string;
   wsState?: string;
+  accountName?: string;
+  accountId?: string;
+  onAccountNameChange?: (name: string) => void;
   onDesktopBootChange?: (next: DesktopBootstrap) => void;
   onSwitchControlPlane?: (profileId: string) => Promise<void>;
   providers: SettingsProviderItem[];
@@ -71,7 +77,7 @@ const SETTINGS_NAV: ReadonlyArray<{ id: SettingsSectionId; label: string; ready?
   { id: 'billing', label: '用量和计费' },
   { id: 'usage', label: '用量历史' },
   { id: 'shortcuts', label: '键盘快捷键', ready: true },
-  { id: 'storage', label: '存储空间' },
+  { id: 'storage', label: '存储空间', ready: true },
   { id: 'about', label: '关于', ready: true },
 ];
 
@@ -268,8 +274,13 @@ export function SettingsView({
   connected,
   initialSection,
   desktopBoot = null,
+  storageOverview = null,
+  onStorageOverviewChange,
   wsUrl = '',
   wsState = 'disconnected',
+  accountName,
+  accountId,
+  onAccountNameChange,
   onDesktopBootChange,
   onSwitchControlPlane,
   providers,
@@ -280,7 +291,7 @@ export function SettingsView({
   invokeRpc,
   showToast,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSectionId>(initialSection ?? 'providers');
+  const [section, setSection] = useState<SettingsSectionId>(initialSection ?? 'general');
   useEffect(() => {
     if (initialSection) setSection(initialSection);
   }, [initialSection]);
@@ -921,12 +932,24 @@ export function SettingsView({
       {/* Main Content Area */}
       <main className="rk-settings-main">
         <div className="rk-settings-container">
-          {section === 'general' || section === 'shortcuts' || section === 'about' ? (
+          {section === 'storage' ? (
+            <StorageSettingsPanel
+              connected={connected}
+              storageOverview={storageOverview}
+              invokeRpc={invokeRpc}
+              onStorageOverviewChange={(next) => onStorageOverviewChange?.(next)}
+              {...(onDesktopBootChange ? { onDesktopBootChange } : {})}
+              showToast={showToast}
+            />
+          ) : section === 'general' || section === 'shortcuts' || section === 'about' ? (
             <DesktopSettingsPanel
               section={section}
               desktopBoot={desktopBoot}
               wsUrl={wsUrl}
               wsState={wsState}
+              {...(accountName ? { accountName } : {})}
+              {...(accountId ? { accountId } : {})}
+              {...(onAccountNameChange ? { onAccountNameChange } : {})}
               onBootstrapChange={(next) => onDesktopBootChange?.(next)}
               onSwitchProfile={async (profileId) => {
                 if (onSwitchControlPlane) await onSwitchControlPlane(profileId);
@@ -1265,7 +1288,7 @@ export function SettingsView({
                             aria-checked={Boolean(selectedProvider.allowRemoteCall)}
                             aria-label="允许被远程调用"
                             disabled={busy || Boolean(selectedProvider.isEnvDefault)}
-                            className={`rk-switch accent${selectedProvider.allowRemoteCall ? ' on' : ''}`}
+                            className={`rk-cindy-switch${selectedProvider.allowRemoteCall ? ' on' : ''}`}
                             onClick={() =>
                               void persistProviderUpdate(selectedProvider, {
                                 allowRemoteCall: !selectedProvider.allowRemoteCall,
@@ -1547,7 +1570,7 @@ export function SettingsView({
                                                 aria-checked={m.enabled}
                                                 aria-label={`启用模型 ${m.id}`}
                                                 disabled={busy || Boolean(selectedProvider.isEnvDefault)}
-                                                className={`rk-switch accent${m.enabled ? ' on' : ''}`}
+                                                className={`rk-cindy-switch${m.enabled ? ' on' : ''}`}
                                                 onClick={() => handleToggleModel(m.id)}
                                               />
                                             </div>

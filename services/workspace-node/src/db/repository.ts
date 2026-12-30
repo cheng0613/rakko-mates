@@ -116,6 +116,14 @@ export class WorkspaceNodeRepository {
         attempts INTEGER NOT NULL DEFAULT 0,
         last_error TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS wn_settings (
+        workspace_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, key)
+      );
     `);
 
     const safeAlter = (sql: string) => {
@@ -334,6 +342,30 @@ export class WorkspaceNodeRepository {
       .prepare('DELETE FROM wn_projects WHERE workspace_id = ? AND id = ?')
       .run(workspaceId, projectId);
     return Number(res.changes) > 0;
+  }
+
+  getSetting<T = unknown>(workspaceId: string, key: string): T | null {
+    const row = this.db
+      .prepare('SELECT value_json FROM wn_settings WHERE workspace_id = ? AND key = ?')
+      .get(workspaceId, key) as { value_json?: string } | undefined;
+    if (!row?.value_json) return null;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setSetting(workspaceId: string, key: string, value: unknown): void {
+    this.db
+      .prepare(
+        `INSERT INTO wn_settings (workspace_id, key, value_json, updated_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(workspace_id, key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(workspaceId, key, JSON.stringify(value), Date.now());
   }
 
   private mapProject(r: Record<string, unknown>): ProjectRecord {

@@ -109,3 +109,43 @@ export const DesktopBootstrapSchema = z.object({
   runtime: DesktopRuntimeSlotInfoSchema,
 });
 export type DesktopBootstrap = z.infer<typeof DesktopBootstrapSchema>;
+
+/** Stage C2 (C2-01..C2-04): Workspace directory, storage overview & project-local Worktree policies. */
+export const WorktreeLocationModeSchema = z.enum(['project_local', 'app_data']);
+export type WorktreeLocationMode = z.infer<typeof WorktreeLocationModeSchema>;
+
+export const WorkspaceStorageBreakdownSchema = z.object({
+  dbBytes: z.number().int().nonnegative(),
+  assetsBytes: z.number().int().nonnegative(),
+  worktreesBytes: z.number().int().nonnegative(),
+  runtimesBytes: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+});
+export type WorkspaceStorageBreakdown = z.infer<typeof WorkspaceStorageBreakdownSchema>;
+
+export const WorkspaceStorageOverviewSchema = z.object({
+  defaultProjectsDir: z.string().min(1),
+  tasksScratchDir: z.string().min(1),
+  appDataDir: z.string().min(1),
+  worktreeLocationMode: WorktreeLocationModeSchema,
+  autoGitInitNewProjects: z.boolean(),
+  usage: WorkspaceStorageBreakdownSchema,
+});
+export type WorkspaceStorageOverview = z.infer<typeof WorkspaceStorageOverviewSchema>;
+
+export const UpdateWorkspaceStorageSettingsInputSchema = z.object({
+  defaultProjectsDir: z.string().min(1).optional(),
+  worktreeLocationMode: WorktreeLocationModeSchema.optional(),
+  autoGitInitNewProjects: z.boolean().optional(),
+});
+export type UpdateWorkspaceStorageSettingsInput = z.infer<typeof UpdateWorkspaceStorageSettingsInputSchema>;
+
+export const DesktopRelocateDataDirResultSchema = z.object({
+  ok: z.boolean(),
+  previousDataDir: z.string(),
+  newDataDir: z.string(),
+  mode: z.enum(['migrate', 'switch']),
+  bootstrap: DesktopBootstrapSchema.optional(),
+  error: z.string().optional(),
+});
+export type DesktopRelocateDataDirResult = z.infer<typeof DesktopRelocateDataDirResultSchema>;

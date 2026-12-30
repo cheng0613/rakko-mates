@@ -18,9 +18,15 @@ import type {
   DesktopDeepLinkTarget,
   DesktopNotificationPayload,
   DesktopPreferences,
+  DesktopRelocateDataDirResult,
   LocalNodeRegistrationConfig,
 } from '@rakko/contracts';
 import type { SaveCloudProfileInput } from '@rakko/ui-host-sdk';
+import {
+  copyDataDirForMigration,
+  resolveDesktopDataDir,
+  saveDesktopCustomDataDir,
+} from './bootstrap-paths.js';
 import {
   DesktopProfileStore,
   LOCAL_SOLO_PROFILE_ID,
@@ -49,6 +55,8 @@ function resolveWorkspacePaths(): {
   webDistDir: string;
   dataDir: string;
 } {
+  const userDataDir = app.getPath('userData');
+  const dataDir = resolveDesktopDataDir(userDataDir, process.env.RAKKO_DATA_DIR);
   const packagedResources = app.isPackaged ? process.resourcesPath : null;
   if (packagedResources) {
     const stageRoot = path.join(packagedResources, 'rakko-runtime');
@@ -56,7 +64,7 @@ function resolveWorkspacePaths(): {
       workspaceRoot: stageRoot,
       daemonCliPath: path.join(stageRoot, 'apps', 'solo-daemon', 'dist', 'cli.js'),
       webDistDir: path.join(stageRoot, 'apps', 'web', 'dist'),
-      dataDir: path.join(app.getPath('userData'), 'data'),
+      dataDir,
     };
   }
   const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..');
@@ -64,11 +72,11 @@ function resolveWorkspacePaths(): {
     workspaceRoot: repoRoot,
     daemonCliPath: path.join(repoRoot, 'apps', 'solo-daemon', 'dist', 'cli.js'),
     webDistDir: path.join(repoRoot, 'apps', 'web', 'dist'),
-    dataDir: process.env.RAKKO_DATA_DIR
-      ? path.resolve(process.env.RAKKO_DATA_DIR)
-      : path.join(app.getPath('userData'), 'data'),
+    dataDir,
   };
 }
+
+let activeDataDir = '';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -269,6 +277,68 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('desktop:openPathInExplorer', async (_ev, targetPath: string) => {
+    const trimmed = targetPath?.trim();
+    if (!trimmed) return false;
+    const abs = path.resolve(trimmed);
+    if (!fs.existsSync(abs)) {
+      fs.mkdirSync(abs, { recursive: true });
+    }
+    const err = await shell.openPath(abs);
+    return err === '';
+  });
+
+  ipcMain.handle(
+    'desktop:relocateDataDir',
+    async (_ev, input: { targetDir: string; mode: 'migrate' | 'switch' }): Promise<DesktopRelocateDataDirResult> => {
+      const previousDataDir = activeDataDir;
+      try {
+        const targetDir = path.resolve(input.targetDir.trim());
+        const paths = resolveWorkspacePaths();
+        await supervisor?.stop();
+        if (input.mode === 'migrate') {
+          copyDataDirForMigration(previousDataDir, targetDir);
+        }
+        const savedDir = saveDesktopCustomDataDir(app.getPath('userData'), targetDir);
+        activeDataDir = savedDir;
+
+        const cryptoBackend = createVaultCryptoBackend(savedDir, safeStorage);
+        vault = new SecureVault(savedDir, cryptoBackend);
+        const localToken = vault.getOrCreateLocalAccessToken(`profile:${LOCAL_SOLO_PROFILE_ID}`);
+        profileStore = new DesktopProfileStore(savedDir, vault);
+        supervisor = new ManagedDaemonSupervisor({
+          appVersion: app.getVersion(),
+          electronVersion: process.versions.electron ?? 'unknown',
+          workspaceRoot: paths.workspaceRoot,
+          dataDir: savedDir,
+          webDistDir: paths.webDistDir,
+          daemonCliPath: paths.daemonCliPath,
+          localAccessToken: localToken,
+          credentialBackend: vault.backendKind,
+          onStatusChange: () => rebuildTrayMenu(),
+        });
+        const rtInfo = await supervisor.start();
+        profileStore.setLocalDaemonPort(rtInfo.daemonPort);
+        rebuildTrayMenu();
+        return {
+          ok: true,
+          previousDataDir,
+          newDataDir: savedDir,
+          mode: input.mode,
+          bootstrap: buildBootstrapPayload(),
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          previousDataDir,
+          newDataDir: input.targetDir,
+          mode: input.mode,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+
   ipcMain.handle('desktop:notify', (_ev, payload: DesktopNotificationPayload) => {
     if (!profileStore?.getPreferences().notificationsEnabled) {
       return { delivered: false };
@@ -445,6 +515,7 @@ if (gotSingleInstanceLock) {
   void app.whenReady().then(async () => {
     try {
       const paths = resolveWorkspacePaths();
+      activeDataDir = paths.dataDir;
       fs.mkdirSync(paths.dataDir, { recursive: true });
 
       const cryptoBackend = createVaultCryptoBackend(paths.dataDir, safeStorage);
@@ -522,11 +593,24 @@ if (gotSingleInstanceLock) {
             const prefRes = await bridge.updatePreferences({ notificationsEnabled: true, minimizeToTrayOnClose: true });
             const probe = await bridge.probeControlPlane('http://127.0.0.1:' + boot.runtime.daemonPort);
 
-            // Click user capsule to verify dual-mode switcher popover opens cleanly
+            // Click user capsule -> open Settings -> open 存储空间 (Stage C2) to verify end-to-end UI wiring
             const userBtn = document.querySelector('[data-avatar-trigger="true"]');
             userBtn?.click();
             await new Promise(r => setTimeout(r, 150));
-            const popoverText = document.querySelector('.rk-avatar-popover')?.textContent ?? '';
+            const popoverEl = document.querySelector('.rk-avatar-popover');
+            const popoverText = popoverEl?.textContent ?? '';
+            const settingsBtn = popoverEl?.querySelector('button');
+            settingsBtn?.click();
+            await new Promise(r => setTimeout(r, 200));
+            const storageTab = Array.from(document.querySelectorAll('button')).find(
+              (b) => b.textContent?.trim() === '存储空间',
+            );
+            storageTab?.click();
+            await new Promise(r => setTimeout(r, 350));
+            const storagePageText = document.body.textContent ?? '';
+            const storagePanelReady =
+              storagePageText.includes('存储空间与工作区目录') &&
+              storagePageText.includes('.rakko-worktrees/');
 
             const ok =
               connected &&
@@ -536,7 +620,8 @@ if (gotSingleInstanceLock) {
               nodeReg.nodeRegistration?.requireGuestSandbox === true &&
               probe.ok === true &&
               prefRes.preferences.notificationsEnabled === true &&
-              popoverText.includes('切换工作区');
+              popoverText.includes('设置') &&
+              storagePanelReady;
 
             return {
               ok,
@@ -550,7 +635,8 @@ if (gotSingleInstanceLock) {
               dualModeRoundTripOk: switchedCloud.activeProfile.kind === 'cloud_team' && switchedBack.activeProfile.kind === 'local_solo',
               memberSharedGuestSandboxLocked: nodeReg.nodeRegistration?.requireGuestSandbox === true,
               probeOk: probe.ok,
-              popoverHasSwitcher: popoverText.includes('切换工作区'),
+              popoverHasSettings: popoverText.includes('设置'),
+              storagePanelReady,
             };
           })()`,
         );
