@@ -6,13 +6,17 @@ import {
   ID_PREFIXES,
   RakkoError,
   SidebarTagColorSchema,
+  StorageCacheTargetSchema,
   UpdateWorkspaceStorageSettingsInputSchema,
   createPrefixedId,
+  type ClearStorageCacheResult,
+  type ExportTaskMarkdownResult,
   type ProjectDeploymentTarget,
   type ProjectPreferredMode,
   type ProjectSourceKind,
   type RequestContext,
   type SidebarTagColor,
+  type StorageCacheTarget,
   type UpdateWorkspaceStorageSettingsInput,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
@@ -138,7 +142,16 @@ export interface WorkspaceNodeService {
   getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
   getStorageOverview(ctx: RequestContext): Promise<WorkspaceStorageOverview>;
   updateStorageSettings(ctx: RequestContext, input: UpdateWorkspaceStorageSettingsInput): Promise<WorkspaceStorageOverview>;
+  clearStorageCache(ctx: RequestContext, input: { target: StorageCacheTarget }): Promise<ClearStorageCacheResult>;
   allocateTaskWorkspace(ctx: RequestContext, input?: { titleHint?: string }): Promise<{ workingDir: string; isolated: true }>;
+  allocateTeammateWorkspace(
+    ctx: RequestContext,
+    input: { teammateSlug: string },
+  ): Promise<{ workingDir: string; isolated: true }>;
+  exportTaskMarkdown(
+    ctx: RequestContext,
+    input: { filename: string; content: string },
+  ): Promise<ExportTaskMarkdownResult>;
   listProjects(ctx: RequestContext): Promise<ProjectRecord[]>;
   registerProject(ctx: RequestContext, input: RegisterProjectInput): Promise<ProjectRecord>;
   updateProject(ctx: RequestContext, input: UpdateProjectInput): Promise<ProjectRecord>;
@@ -248,10 +261,30 @@ function computeDirectoryBytes(rootDir: string, maxDepth = 5): number {
   return total;
 }
 
+const DB_ALERT_THRESHOLD_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+
 interface StoredWorkspaceStoragePrefs {
   defaultProjectsDir?: string;
+  tasksScratchDir?: string;
+  teammatesWorkspaceDir?: string;
+  taskExportDir?: string | null;
+  autoArchiveAfterDays?: number;
   worktreeLocationMode?: WorktreeLocationMode;
   autoGitInitNewProjects?: boolean;
+}
+
+function allocateNonOverwritingFilePath(dir: string, rawFilename: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const baseOnly = path.basename(rawFilename.trim() || 'session.md').replace(/[\\/:*?"<>|]+/g, '-');
+  const ext = path.extname(baseOnly) || '.md';
+  const stem = (ext ? baseOnly.slice(0, -ext.length) : baseOnly).replace(/^\.+$/, '') || 'session';
+  let candidate = path.join(dir, `${stem}${ext}`);
+  let idx = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${stem}-${idx}${ext}`);
+    idx += 1;
+  }
+  return candidate;
 }
 
 export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): WorkspaceNodeService {
@@ -260,6 +293,12 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
   const fallbackProjectsDir = deps.defaultProjectsDir
     ? path.resolve(deps.defaultProjectsDir)
     : path.join(os.homedir(), 'RakkoProjects');
+  const cacheRootDir = path.join(appDataDir, 'cache');
+  const cacheDirMap: Record<StorageCacheTarget, string> = {
+    image_cache: path.join(cacheRootDir, 'images'),
+    attachment_cache: path.join(cacheRootDir, 'attachments'),
+    remote_image_cache: path.join(cacheRootDir, 'remote-images'),
+  };
   const ptyManager = deps.ptyManager ?? new PtyManager();
   const localNodeId = deps.localNodeId ?? createPrefixedId(ID_PREFIXES.node);
   const ephemeralContainers = new Set<string>();
@@ -267,26 +306,64 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
   const readStorageSettings = (workspaceId: string): {
     defaultProjectsDir: string;
     tasksScratchDir: string;
+    teammatesWorkspaceDir: string;
+    taskExportDir: string | null;
+    isDefaultProjectsDirDefault: boolean;
+    isTasksScratchDirDefault: boolean;
+    isTeammatesWorkspaceDirDefault: boolean;
+    autoArchiveAfterDays: number;
     worktreeLocationMode: WorktreeLocationMode;
     autoGitInitNewProjects: boolean;
   } => {
     const saved = repository.getSetting<StoredWorkspaceStoragePrefs>(workspaceId, 'storage_prefs') ?? {};
+    const hasCustomProjects = Boolean(saved.defaultProjectsDir?.trim());
     const defaultProjectsDir = path
-      .resolve(saved.defaultProjectsDir?.trim() || fallbackProjectsDir)
+      .resolve(hasCustomProjects ? saved.defaultProjectsDir!.trim() : fallbackProjectsDir)
       .replaceAll('\\', '/');
-    const tasksScratchDir = path.join(defaultProjectsDir, '_tasks').replaceAll('\\', '/');
+    const hasCustomTasks = Boolean(saved.tasksScratchDir?.trim());
+    const tasksScratchDir = path
+      .resolve(hasCustomTasks ? saved.tasksScratchDir!.trim() : path.join(defaultProjectsDir, '_tasks'))
+      .replaceAll('\\', '/');
+    const hasCustomTeammates = Boolean(saved.teammatesWorkspaceDir?.trim());
+    const teammatesWorkspaceDir = path
+      .resolve(hasCustomTeammates ? saved.teammatesWorkspaceDir!.trim() : path.join(defaultProjectsDir, '_teammates'))
+      .replaceAll('\\', '/');
+    const taskExportDir = saved.taskExportDir?.trim()
+      ? path.resolve(saved.taskExportDir.trim()).replaceAll('\\', '/')
+      : null;
+    const autoArchiveAfterDays =
+      typeof saved.autoArchiveAfterDays === 'number' &&
+      Number.isInteger(saved.autoArchiveAfterDays) &&
+      saved.autoArchiveAfterDays >= 0 &&
+      saved.autoArchiveAfterDays <= 365
+        ? saved.autoArchiveAfterDays
+        : 0;
     const worktreeLocationMode: WorktreeLocationMode =
       saved.worktreeLocationMode === 'app_data' ? 'app_data' : 'project_local';
     const autoGitInitNewProjects = saved.autoGitInitNewProjects !== false;
-    return { defaultProjectsDir, tasksScratchDir, worktreeLocationMode, autoGitInitNewProjects };
+    return {
+      defaultProjectsDir,
+      tasksScratchDir,
+      teammatesWorkspaceDir,
+      taskExportDir,
+      isDefaultProjectsDirDefault: !hasCustomProjects,
+      isTasksScratchDirDefault: !hasCustomTasks,
+      isTeammatesWorkspaceDirDefault: !hasCustomTeammates,
+      autoArchiveAfterDays,
+      worktreeLocationMode,
+      autoGitInitNewProjects,
+    };
   };
 
   const buildStorageOverview = (workspaceId: string): WorkspaceStorageOverview => {
     const settings = readStorageSettings(workspaceId);
-    const dbFile = path.join(appDataDir, 'solo.sqlite');
-    const dbWal = path.join(appDataDir, 'solo.sqlite-wal');
+    const dbFiles = [
+      path.join(appDataDir, 'solo.sqlite'),
+      path.join(appDataDir, 'solo.sqlite-wal'),
+      path.join(appDataDir, 'solo.sqlite-shm'),
+    ];
     let dbBytes = 0;
-    for (const f of [dbFile, dbWal]) {
+    for (const f of dbFiles) {
       if (fs.existsSync(f)) {
         try {
           dbBytes += fs.statSync(f).size;
@@ -296,16 +373,40 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       }
     }
     const assetsBytes = computeDirectoryBytes(path.join(appDataDir, 'project-assets'));
+    const imageCacheBytes = computeDirectoryBytes(cacheDirMap.image_cache);
+    const attachmentCacheBytes = computeDirectoryBytes(cacheDirMap.attachment_cache);
+    const remoteImageCacheBytes = computeDirectoryBytes(cacheDirMap.remote_image_cache);
     const worktreesBytes = computeDirectoryBytes(worktreesRoot);
     const runtimesBytes = computeDirectoryBytes(path.join(appDataDir, 'runtimes'));
-    const totalBytes = dbBytes + assetsBytes + worktreesBytes + runtimesBytes;
+    const totalBytes = dbBytes + assetsBytes + imageCacheBytes + attachmentCacheBytes + remoteImageCacheBytes;
     return {
       defaultProjectsDir: settings.defaultProjectsDir,
       tasksScratchDir: settings.tasksScratchDir,
+      teammatesWorkspaceDir: settings.teammatesWorkspaceDir,
+      taskExportDir: settings.taskExportDir,
+      isDefaultProjectsDirDefault: settings.isDefaultProjectsDirDefault,
+      isTasksScratchDirDefault: settings.isTasksScratchDirDefault,
+      isTeammatesWorkspaceDirDefault: settings.isTeammatesWorkspaceDirDefault,
       appDataDir: appDataDir.replaceAll('\\', '/'),
+      cacheDirs: {
+        imageCacheDir: cacheDirMap.image_cache.replaceAll('\\', '/'),
+        attachmentCacheDir: cacheDirMap.attachment_cache.replaceAll('\\', '/'),
+        remoteImageCacheDir: cacheDirMap.remote_image_cache.replaceAll('\\', '/'),
+      },
+      dbAlertThresholdBytes: DB_ALERT_THRESHOLD_BYTES,
+      autoArchiveAfterDays: settings.autoArchiveAfterDays,
       worktreeLocationMode: settings.worktreeLocationMode,
       autoGitInitNewProjects: settings.autoGitInitNewProjects,
-      usage: { dbBytes, assetsBytes, worktreesBytes, runtimesBytes, totalBytes },
+      usage: {
+        dbBytes,
+        assetsBytes,
+        imageCacheBytes,
+        attachmentCacheBytes,
+        remoteImageCacheBytes,
+        worktreesBytes,
+        runtimesBytes,
+        totalBytes,
+      },
     };
   };
 
@@ -331,10 +432,47 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       const current = repository.getSetting<StoredWorkspaceStoragePrefs>(ctx.workspaceId, 'storage_prefs') ?? {};
       const next: StoredWorkspaceStoragePrefs = { ...current };
       if (input.defaultProjectsDir !== undefined) {
-        const absDir = path.resolve(input.defaultProjectsDir.trim());
-        assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
-        fs.mkdirSync(absDir, { recursive: true });
-        next.defaultProjectsDir = absDir.replaceAll('\\', '/');
+        if (input.defaultProjectsDir === null) {
+          delete next.defaultProjectsDir;
+        } else {
+          const absDir = path.resolve(input.defaultProjectsDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.defaultProjectsDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.tasksScratchDir !== undefined) {
+        if (input.tasksScratchDir === null) {
+          delete next.tasksScratchDir;
+        } else {
+          const absDir = path.resolve(input.tasksScratchDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.tasksScratchDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.teammatesWorkspaceDir !== undefined) {
+        if (input.teammatesWorkspaceDir === null) {
+          delete next.teammatesWorkspaceDir;
+        } else {
+          const absDir = path.resolve(input.teammatesWorkspaceDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.teammatesWorkspaceDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.taskExportDir !== undefined) {
+        if (input.taskExportDir === null) {
+          next.taskExportDir = null;
+        } else {
+          const absDir = path.resolve(input.taskExportDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.taskExportDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.autoArchiveAfterDays !== undefined) {
+        next.autoArchiveAfterDays = input.autoArchiveAfterDays;
       }
       if (input.worktreeLocationMode !== undefined) {
         next.worktreeLocationMode = input.worktreeLocationMode;
@@ -346,11 +484,60 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       return buildStorageOverview(ctx.workspaceId);
     },
 
+    async clearStorageCache(ctx, rawInput) {
+      const target = StorageCacheTargetSchema.parse(rawInput.target);
+      const targetDir = cacheDirMap[target];
+      // Strictly ensure targetDir stays inside appDataDir/cache/ before deleting anything.
+      if (!isSameOrChildPath(targetDir, cacheRootDir)) {
+        throw new RakkoError('FORBIDDEN', 'Invalid cache target path', { traceId: ctx.traceId });
+      }
+      const beforeBytes = computeDirectoryBytes(targetDir);
+      let removedEntries = 0;
+      if (fs.existsSync(targetDir)) {
+        for (const ent of fs.readdirSync(targetDir, { withFileTypes: true })) {
+          const full = path.join(targetDir, ent.name);
+          try {
+            fs.rmSync(full, { recursive: true, force: true });
+            removedEntries += 1;
+          } catch {
+            // Skip locked transient files
+          }
+        }
+      }
+      const afterBytes = computeDirectoryBytes(targetDir);
+      const freedBytes = Math.max(0, beforeBytes - afterBytes);
+      return {
+        target,
+        freedBytes,
+        removedEntries,
+        overview: buildStorageOverview(ctx.workspaceId),
+      };
+    },
+
     async allocateTaskWorkspace(ctx, input) {
       const settings = readStorageSettings(ctx.workspaceId);
       const slug = slugifyFolderName(input?.titleHint, 'task');
       const dir = allocateUniqueSubdir(settings.tasksScratchDir, `${slug}-${crypto.randomBytes(2).toString('hex')}`);
       return { workingDir: dir.replaceAll('\\', '/'), isolated: true };
+    },
+
+    async allocateTeammateWorkspace(ctx, input) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      const slug = slugifyFolderName(input.teammateSlug, 'teammate');
+      const dir = path.join(settings.teammatesWorkspaceDir, slug);
+      fs.mkdirSync(dir, { recursive: true });
+      return { workingDir: dir.replaceAll('\\', '/'), isolated: true };
+    },
+
+    async exportTaskMarkdown(ctx, input) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      if (!settings.taskExportDir) {
+        return { saved: false };
+      }
+      const destPath = allocateNonOverwritingFilePath(settings.taskExportDir, input.filename);
+      const normalized = input.content.replace(/\r\n/g, '\n');
+      fs.writeFileSync(destPath, normalized, 'utf8');
+      return { saved: true, filePath: destPath.replaceAll('\\', '/') };
     },
 
     async listProjects(ctx) {
@@ -767,8 +954,17 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   registry.register('workspace-node', 'updateStorageSettings', (ctx, i) =>
     service.updateStorageSettings(ctx, i as UpdateWorkspaceStorageSettingsInput),
   );
+  registry.register('workspace-node', 'clearStorageCache', (ctx, i) =>
+    service.clearStorageCache(ctx, i as { target: StorageCacheTarget }),
+  );
   registry.register('workspace-node', 'allocateTaskWorkspace', (ctx, i) =>
     service.allocateTaskWorkspace(ctx, i as { titleHint?: string } | undefined),
+  );
+  registry.register('workspace-node', 'allocateTeammateWorkspace', (ctx, i) =>
+    service.allocateTeammateWorkspace(ctx, i as { teammateSlug: string }),
+  );
+  registry.register('workspace-node', 'exportTaskMarkdown', (ctx, i) =>
+    service.exportTaskMarkdown(ctx, i as { filename: string; content: string }),
   );
   registry.register('workspace-node', 'listProjects', (ctx) => service.listProjects(ctx));
   registry.register('workspace-node', 'registerProject', (ctx, i) =>

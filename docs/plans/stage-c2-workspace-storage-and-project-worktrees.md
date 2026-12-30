@@ -1,6 +1,6 @@
 # Stage C2 实施计划：工作区目录管理、存储空间设置与项目内 Worktree 体验优化
 
-> **文档版本**：`v1.0` · **日期**：`2026-12-30` · **主待办**：[TODO.md](../TODO.md) · **关联**：[Stage C 桌面客户端计划](./stage-c-desktop-client.md)
+> **文档版本**：`v1.1` · **日期**：`2026-12-30` · **主待办**：[TODO.md](../TODO.md) · **关联**：[Stage C 桌面客户端计划](./stage-c-desktop-client.md)
 
 ## 目标与问题背景
 
@@ -24,6 +24,11 @@
 - **C2-04 · 「设置 → 存储空间」、新建项目/任务体验与会话顶栏 Worktree 合流**
   - `apps/web/src/components/StorageSettingsPanel.tsx` + `SettingsView.tsx`：正式开放「存储空间」分区。
   - `apps/web/src/App.tsx` + `packages/ui-session/src/SessionWorkbench.tsx`：清除 `.` 默认回退；新建项目默认自动建子目录并可切换绑定已有目录；会话顶栏 Worktree 胶囊提供一键「Diff / 打开目录 / 合回主分支 / 清理」。
+- **C2-05 · 存储空间与 Cindy 1:1 对齐升级**
+  - **本地存储空间总览卡片**：4 色分段容量占比条 + 10G 数据库提醒阈值提示 + 刷新按钮 + 4 列明细（数据库 / 媒体文件 / 图片缓存目录 / 消息附件缓存目录）。
+  - **媒体文件独立缓存管理**：`workspace-node.clearStorageCache` 支持对图片缓存、消息附件缓存、远程图片缓存分别打开目录与二次确认清理（严禁误伤 `project-assets/` 与数据库）。
+  - **4 类独立存储位置**：拆分「对话工作区（`tasksScratchDir`）」「伙伴工作区（`teammatesWorkspaceDir` + `allocateTeammateWorkspace`）」「新项目存放位置（`defaultProjectsDir`）」「任务导出位置（`taskExportDir` + 无弹窗防覆盖 `exportTaskMarkdown`）」，均支持默认/自定义切换与恢复默认。
+  - **自动归档**：`autoArchiveAfterDays` 策略配置 + `session-runtime.archiveInactiveSessions`（跳过置顶与项目主控会话）+ `solo-daemon` 定时巡检与设置页「立即归档」。
 
 ## 验收标准
 
