@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   ID_PREFIXES,
   createPrefixedId,
+  type ProjectDeploymentTarget,
+  type ProjectPreferredMode,
   type ProjectSourceKind,
   type SidebarTagColor,
   type WorkspaceDriverKind,
@@ -36,6 +38,9 @@ export interface ProjectRecord {
   repoUrl?: string;
   gitProviderId?: string;
   defaultDriver: WorkspaceDriverKind;
+  preferredMode?: ProjectPreferredMode;
+  defaultWorkflowSlug?: string;
+  deploymentTarget?: ProjectDeploymentTarget;
   isGit: boolean;
   defaultBranch?: string;
   isPinned?: boolean;
@@ -111,6 +116,14 @@ export class WorkspaceNodeRepository {
         attempts INTEGER NOT NULL DEFAULT 0,
         last_error TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS wn_settings (
+        workspace_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, key)
+      );
     `);
 
     const safeAlter = (sql: string) => {
@@ -133,6 +146,9 @@ export class WorkspaceNodeRepository {
     safeAlter('ALTER TABLE wn_projects ADD COLUMN is_unread INTEGER NOT NULL DEFAULT 0');
     safeAlter('ALTER TABLE wn_projects ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0');
     safeAlter('ALTER TABLE wn_projects ADD COLUMN tag_color TEXT');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN preferred_mode TEXT');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN default_workflow_slug TEXT');
+    safeAlter("ALTER TABLE wn_projects ADD COLUMN deployment_target TEXT NOT NULL DEFAULT 'local'");
   }
 
   findWorktreeByReqId(reqId: string): WorktreeRecord | undefined {
@@ -206,13 +222,15 @@ export class WorkspaceNodeRepository {
     const sourceKind: ProjectSourceKind = input.sourceKind ?? 'local_dir';
     const nodeId = input.nodeId ?? 'local';
     const defaultDriver: WorkspaceDriverKind = input.defaultDriver ?? 'local_worktree';
+    const deploymentTarget: ProjectDeploymentTarget = input.deploymentTarget ?? 'local';
     this.db
       .prepare(
         `INSERT INTO wn_projects(
            id, workspace_id, name, source_kind, node_id, root_path, repo_url, git_provider_id,
-           default_driver, is_git, default_branch, created_at_ms, updated_at_ms
+           default_driver, preferred_mode, default_workflow_slug, deployment_target,
+           is_git, default_branch, created_at_ms, updated_at_ms
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id, root_path) DO UPDATE SET
            name = excluded.name,
            source_kind = excluded.source_kind,
@@ -220,6 +238,9 @@ export class WorkspaceNodeRepository {
            repo_url = excluded.repo_url,
            git_provider_id = excluded.git_provider_id,
            default_driver = excluded.default_driver,
+           preferred_mode = COALESCE(excluded.preferred_mode, wn_projects.preferred_mode),
+           default_workflow_slug = COALESCE(excluded.default_workflow_slug, wn_projects.default_workflow_slug),
+           deployment_target = excluded.deployment_target,
            is_git = excluded.is_git,
            default_branch = excluded.default_branch,
            updated_at_ms = excluded.updated_at_ms`,
@@ -234,6 +255,9 @@ export class WorkspaceNodeRepository {
         input.repoUrl ?? null,
         input.gitProviderId ?? null,
         defaultDriver,
+        input.preferredMode ?? null,
+        input.defaultWorkflowSlug ?? null,
+        deploymentTarget,
         input.isGit ? 1 : 0,
         input.defaultBranch ?? null,
         now,
@@ -261,7 +285,11 @@ export class WorkspaceNodeRepository {
     projectId: string,
     patch: {
       name?: string;
+      repoUrl?: string | null;
       defaultDriver?: WorkspaceDriverKind;
+      preferredMode?: ProjectPreferredMode | null;
+      defaultWorkflowSlug?: string | null;
+      deploymentTarget?: ProjectDeploymentTarget;
       defaultBranch?: string | null;
       isPinned?: boolean;
       archivedAtMs?: number | null;
@@ -273,18 +301,29 @@ export class WorkspaceNodeRepository {
     const cur = this.getProject(workspaceId, projectId);
     if (!cur) return undefined;
     const touchesSubstantive =
-      patch.name !== undefined || patch.defaultDriver !== undefined || patch.defaultBranch !== undefined;
+      patch.name !== undefined ||
+      patch.repoUrl !== undefined ||
+      patch.defaultDriver !== undefined ||
+      patch.preferredMode !== undefined ||
+      patch.defaultWorkflowSlug !== undefined ||
+      patch.deploymentTarget !== undefined ||
+      patch.defaultBranch !== undefined;
     this.db
       .prepare(
         `UPDATE wn_projects
-         SET name = ?, default_driver = ?, default_branch = ?,
+         SET name = ?, repo_url = ?, default_driver = ?, preferred_mode = ?, default_workflow_slug = ?,
+             deployment_target = ?, default_branch = ?,
              is_pinned = ?, archived_at_ms = ?, is_unread = ?, is_muted = ?, tag_color = ?,
              updated_at_ms = ?
          WHERE workspace_id = ? AND id = ?`,
       )
       .run(
         patch.name ?? cur.name,
+        patch.repoUrl !== undefined ? patch.repoUrl : (cur.repoUrl ?? null),
         patch.defaultDriver ?? cur.defaultDriver,
+        patch.preferredMode !== undefined ? patch.preferredMode : (cur.preferredMode ?? null),
+        patch.defaultWorkflowSlug !== undefined ? patch.defaultWorkflowSlug : (cur.defaultWorkflowSlug ?? null),
+        patch.deploymentTarget ?? cur.deploymentTarget ?? 'local',
         patch.defaultBranch !== undefined ? patch.defaultBranch : (cur.defaultBranch ?? null),
         patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : (cur.isPinned ? 1 : 0),
         patch.archivedAtMs !== undefined ? patch.archivedAtMs : (cur.archivedAtMs ?? null),
@@ -305,6 +344,30 @@ export class WorkspaceNodeRepository {
     return Number(res.changes) > 0;
   }
 
+  getSetting<T = unknown>(workspaceId: string, key: string): T | null {
+    const row = this.db
+      .prepare('SELECT value_json FROM wn_settings WHERE workspace_id = ? AND key = ?')
+      .get(workspaceId, key) as { value_json?: string } | undefined;
+    if (!row?.value_json) return null;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setSetting(workspaceId: string, key: string, value: unknown): void {
+    this.db
+      .prepare(
+        `INSERT INTO wn_settings (workspace_id, key, value_json, updated_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(workspace_id, key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(workspaceId, key, JSON.stringify(value), Date.now());
+  }
+
   private mapProject(r: Record<string, unknown>): ProjectRecord {
     return {
       id: String(r.id),
@@ -316,6 +379,9 @@ export class WorkspaceNodeRepository {
       ...(r.repo_url ? { repoUrl: String(r.repo_url) } : {}),
       ...(r.git_provider_id ? { gitProviderId: String(r.git_provider_id) } : {}),
       defaultDriver: (r.default_driver as WorkspaceDriverKind | undefined) ?? 'local_worktree',
+      ...(r.preferred_mode ? { preferredMode: r.preferred_mode as ProjectPreferredMode } : {}),
+      ...(r.default_workflow_slug ? { defaultWorkflowSlug: String(r.default_workflow_slug) } : {}),
+      deploymentTarget: (r.deployment_target as ProjectDeploymentTarget | undefined) ?? 'local',
       isGit: Number(r.is_git) === 1,
       ...(r.default_branch ? { defaultBranch: String(r.default_branch) } : {}),
       ...(Number(r.is_pinned) === 1 ? { isPinned: true } : {}),

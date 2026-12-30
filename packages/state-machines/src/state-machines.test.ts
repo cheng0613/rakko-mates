@@ -2,20 +2,33 @@ import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { WorkflowDslV1Schema, type AppCapabilities } from '@rakko/contracts';
 import {
+  CapturedTextBuffer,
   acceptWorkerDispatch,
   archiveWorker,
+  buildScheduleFireKey,
   cancelQueuedMessage,
   completeTaskAndUnlock,
+  computeAutoLayoutPositions,
+  computeDownstreamNodes,
+  computeLineDiff,
+  computeNextCronTimestamp,
+  computeUpstreamAncestors,
   createInitialTaskBoard,
   createInitialWorkerState,
   dequeueNextPending,
+  detectSubWorkflowCycle,
   diffAppCapabilities,
+  evaluateEdgeCondition,
+  evaluateSafeTemplate,
   guardNestedCall,
   hibernateWorker,
+  holdQueuedMessage,
   markWorkerReady,
+  mergeCapabilityOverlay,
   mergeQueuedMessages,
   moveQueuedMessage,
   recordWorkerReport,
+  releaseQueuedMessage,
   settleWorkerTurn,
   updateQueuedMessage,
   validateTaskDag,
@@ -146,6 +159,28 @@ describe('@rakko/state-machines', () => {
     expect(popped.remainingQueueNote).toContain('q1');
 
     expect(() => cancelQueuedMessage(popped.state, 'q3')).toThrow(/already dispatched/);
+
+    // B1 Cindy hold/release: hold h1 so h2 bypasses it, then release h1 in place
+    let hq: OrcaQueueState = {
+      version: 1,
+      items: [
+        { id: 'h1', direction: 'lead_to_worker', content: 'hold me', status: 'pending', priority: 0 },
+        { id: 'h2', direction: 'lead_to_worker', content: 'run me', status: 'pending', priority: 0 },
+      ],
+    };
+    hq = holdQueuedMessage(hq, 'h1', 1);
+    const bypass = dequeueNextPending(hq);
+    expect(bypass.dispatched?.id).toBe('h2');
+    expect(bypass.remainingQueueNote).toContain('h1');
+    const released = releaseQueuedMessage(bypass.state, 'h1');
+    expect(dequeueNextPending(released).dispatched?.id).toBe('h1');
+
+    // CapturedTextBuffer preserves UTF-16 surrogate pairs on truncation
+    const cap = new CapturedTextBuffer(5);
+    cap.append('A🚀B🚀C');
+    expect(cap.wasTruncated()).toBe(true);
+    expect(cap.getText().length).toBeLessThanOrEqual(5);
+    expect(cap.getText().charCodeAt(0) < 0xdc00 || cap.getText().charCodeAt(0) > 0xdfff).toBe(true);
   });
 
   it('guards workflow graph cycles, call depth <= 3 and budget caps (WT-05)', () => {
@@ -225,5 +260,138 @@ describe('@rakko/state-machines', () => {
       'mcpTools',
       'networkDomains',
     ]);
+  });
+
+  it('evaluates safe workflow templates, conditions, upstream/downstream subgraphs, and 5-field cron schedules (WT-01 / WT-04 / KM-06)', () => {
+    const scope = {
+      inputs: { repo: 'rakko-mates', retries: 2 },
+      nodes: { plan: { output: { summary: 'Auth Spec', tasks: ['api', 'ui'] } } },
+      secrets: { API_KEY: 'top-secret' },
+    };
+    expect(evaluateSafeTemplate('Build {{ inputs.repo }}: {{ nodes.plan.output.summary }}', scope)).toBe(
+      'Build rakko-mates: Auth Spec',
+    );
+    expect(evaluateSafeTemplate('{{ nodes.plan.output.tasks[1] }}', scope)).toBe('ui');
+    // Secrets are redacted unless explicitly allowed at execution sink
+    expect(evaluateSafeTemplate('{{ secrets.API_KEY }}', scope)).toBe('[REDACTED_SECRET]');
+    expect(evaluateSafeTemplate('{{ secrets.API_KEY }}', scope, { allowSecrets: true })).toBe('top-secret');
+    // Code injection and prototype traversal blocked
+    expect(() => evaluateSafeTemplate('{{ process.exit(1) }}', scope)).toThrow();
+    expect(() => evaluateSafeTemplate('{{ inputs.__proto__ }}', scope)).toThrow();
+
+    expect(evaluateEdgeCondition("status == 'succeeded' && output.exitCode == 0", { status: 'succeeded', output: { exitCode: 0 } })).toBe(true);
+    expect(evaluateEdgeCondition("decision == 'approved'", { status: 'succeeded', decision: 'rejected' })).toBe(false);
+
+    const dsl = WorkflowDslV1Schema.parse({
+      apiVersion: 'rakko.dev/v1',
+      kind: 'Workflow',
+      metadata: { slug: 'diamond-flow' },
+      nodes: [
+        { id: 'plan', type: 'teammate_agent' },
+        { id: 'backend', type: 'orca_team' },
+        { id: 'frontend', type: 'teammate_agent' },
+        { id: 'test', type: 'deterministic' },
+        { id: 'gate', type: 'human_gate' },
+      ],
+      edges: [
+        { from: 'plan', to: 'backend' },
+        { from: 'plan', to: 'frontend' },
+        { from: 'backend', to: 'test' },
+        { from: 'frontend', to: 'test' },
+        { from: 'test', to: 'gate' },
+        { from: 'gate', to: 'backend', condition: 'loop:rework' },
+      ],
+    });
+    expect([...computeUpstreamAncestors(dsl, 'test')].sort()).toEqual(['backend', 'frontend', 'plan']);
+    // Reworking from backend touches backend -> test -> gate, leaving frontend untouched!
+    expect([...computeDownstreamNodes(dsl, 'backend')].sort()).toEqual(['backend', 'gate', 'test']);
+
+    // 5-field cron next match + deterministic fire key
+    const base = Date.UTC(2026, 11, 29, 8, 59, 10);
+    const next = computeNextCronTimestamp('0 9 * * *', base);
+    expect(next).toBe(Date.UTC(2026, 11, 29, 9, 0, 0));
+    expect(buildScheduleFireKey('sch_1', next)).toBe(`sch_1:${Math.floor(next / 1000)}`);
+  });
+
+  it('validates B2.6 sub_workflow cycles/depth, capability overlays, auto-layout, and line diffs', () => {
+    const mkFlow = (slug: string, childSlug?: string) =>
+      WorkflowDslV1Schema.parse({
+        apiVersion: 'rakko.dev/v1',
+        kind: 'Workflow',
+        metadata: { slug },
+        nodes: childSlug
+          ? [
+              { id: 'start', type: 'deterministic', config: { kind: 'script', command: 'echo ok' } },
+              { id: 'sub', type: 'sub_workflow', config: { workflowSlug: childSlug } },
+            ]
+          : [{ id: 'leaf', type: 'deterministic', config: { kind: 'script', command: 'echo leaf' } }],
+        edges: childSlug ? [{ from: 'start', to: 'sub' }] : [],
+      });
+
+    // Valid 3-level nesting succeeds (depth 0 -> 1 -> 2 -> 3)
+    const validMap = new Map([
+      ['root-flow', mkFlow('root-flow', 'mid-flow')],
+      ['mid-flow', mkFlow('mid-flow', 'inner-flow')],
+      ['inner-flow', mkFlow('inner-flow', 'leaf-flow')],
+      ['leaf-flow', mkFlow('leaf-flow')],
+    ]);
+    expect(detectSubWorkflowCycle('root-flow', validMap).maxDepthReached).toBe(3);
+
+    // Depth 4 exceeds MAX_ALLOWED_CALL_DEPTH (3)
+    const tooDeepMap = new Map([
+      ...validMap,
+      ['leaf-flow', mkFlow('leaf-flow', 'too-deep')],
+      ['too-deep', mkFlow('too-deep')],
+    ]);
+    expect(() => detectSubWorkflowCycle('root-flow', tooDeepMap)).toThrow(/exceeds hard cap 3/);
+
+    // Direct or indirect cycle rejected with DAG_CYCLE_DETECTED
+    const cyclicMap = new Map([
+      ['flow-a', mkFlow('flow-a', 'flow-b')],
+      ['flow-b', mkFlow('flow-b', 'flow-a')],
+    ]);
+    expect(() => detectSubWorkflowCycle('flow-a', cyclicMap)).toThrow(/Sub-workflow cycle detected/);
+
+    // Capability overlay merges extra skills/MCP/plugins while honoring disabledSkills
+    const merged = mergeCapabilityOverlay(
+      {
+        boundSkills: ['vue', 'legacy-skill'],
+        allowedMcpTools: ['github.search'],
+        boundPlugins: ['app_a'],
+        permissionMode: 'workspace-write',
+        worktreeMode: 'isolated_worktree',
+        primaryRoute: 'standard',
+      },
+      {
+        extraSkills: ['unslop', 'vue'],
+        disabledSkills: ['legacy-skill'],
+        extraMcpTools: ['jira.create'],
+        extraPlugins: ['app_b'],
+        modelGroup: 'reasoning',
+        promptAppendix: 'Keep diff minimal.',
+      },
+    );
+    expect(merged.effectiveSkills).toEqual(['vue', 'unslop']);
+    expect(merged.effectiveMcpTools).toEqual(['github.search', 'jira.create']);
+    expect(merged.effectivePlugins).toEqual(['app_a', 'app_b']);
+    expect(merged.effectiveModelGroup).toBe('reasoning');
+    expect(merged.promptAppendix).toBe('Keep diff minimal.');
+
+    // Auto-layout assigns strictly increasing x across topological layers
+    const pos = computeAutoLayoutPositions(validMap.get('root-flow')!);
+    expect(pos.sub!.x).toBeGreaterThan(pos.start!.x);
+
+    // Strict JS === / !== edge conditions work alongside == / !=
+    expect(evaluateEdgeCondition("status === 'succeeded'", { status: 'succeeded' })).toBe(true);
+    expect(evaluateEdgeCondition("status !== 'failed'", { status: 'succeeded' })).toBe(true);
+    expect(evaluateEdgeCondition("status === 'failed'", { status: 'succeeded' })).toBe(false);
+
+    // Deterministic line diff
+    const diff = computeLineDiff('alpha\nbeta\ngamma', 'alpha\nbeta2\ngamma\ndelta');
+    expect(diff.addedLines).toBe(2);
+    expect(diff.removedLines).toBe(1);
+    expect(diff.unifiedText).toContain('-beta');
+    expect(diff.unifiedText).toContain('+beta2');
+    expect(diff.unifiedText).toContain('+delta');
   });
 });

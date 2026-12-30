@@ -8,13 +8,18 @@
     { "path": "./packages/ui-host-sdk" },
     { "path": "./packages/ui-session" },
     { "path": "./packages/ui-app-hosting" },
+    { "path": "./packages/ui-orca" },
+    { "path": "./packages/ui-workflow" },
     { "path": "./packages/app-sdk" },
     { "path": "./services/identity-team" },
     { "path": "./services/model-gateway" },
     { "path": "./services/knowledge-memory" },
     { "path": "./services/workspace-node" },
     { "path": "./services/session-runtime" },
+    { "path": "./services/orca-coordinator" },
+    { "path": "./services/workflow-orchestrator" },
     { "path": "./services/app-hosting" },
-    { "path": "./apps/solo-daemon" }
+    { "path": "./apps/solo-daemon" },
+    { "path": "./apps/desktop" }
   ]
 }

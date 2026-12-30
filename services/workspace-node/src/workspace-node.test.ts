@@ -361,4 +361,243 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Stage C2 (C2-01..C2-03): manages defaultProjectsDir, isolated _tasks, host dataDir guard, auto git init, and project-local .rakko-worktrees', async () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-c2-sandbox-'));
+    const dataDir = path.join(sandbox, 'app-data');
+    const projectsRoot1 = path.join(sandbox, 'RakkoProjects');
+    const projectsRoot2 = path.join(sandbox, 'CustomProjects');
+    const wtRoot = path.join(dataDir, 'worktrees');
+    const dbFile = path.join(dataDir, 'solo.sqlite');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'project-assets'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'project-assets', 'sample.txt'), 'hello-assets', 'utf8');
+
+    const ctx = makeCtx();
+    const svc = createWorkspaceNodeService({
+      repository: new WorkspaceNodeRepository(dbFile),
+      worktreesRoot: wtRoot,
+      dataDir,
+      defaultProjectsDir: projectsRoot1,
+    });
+
+    try {
+      // 1. Default storage overview reports project_local worktrees, autoGitInit=true, and non-zero usage
+      const ov0 = await svc.getStorageOverview(ctx);
+      expect(ov0.defaultProjectsDir).toBe(path.resolve(projectsRoot1).replaceAll('\\', '/'));
+      expect(ov0.tasksScratchDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'dialogues').replaceAll('\\', '/'));
+      expect(ov0.teammatesWorkspaceDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'bots').replaceAll('\\', '/'));
+      // Cindy parity: all three default folders physically exist right after first overview read
+      expect(fs.existsSync(ov0.defaultProjectsDir)).toBe(true);
+      expect(fs.existsSync(ov0.tasksScratchDir)).toBe(true);
+      expect(fs.existsSync(ov0.teammatesWorkspaceDir)).toBe(true);
+      expect(ov0.isTasksScratchDirDefault).toBe(true);
+      expect(ov0.isTeammatesWorkspaceDirDefault).toBe(true);
+      expect(ov0.isDefaultProjectsDirDefault).toBe(true);
+      expect(ov0.appDataDir).toBe(path.resolve(dataDir).replaceAll('\\', '/'));
+      expect(ov0.worktreeLocationMode).toBe('project_local');
+      expect(ov0.autoGitInitNewProjects).toBe(true);
+      expect(ov0.usage.assetsBytes).toBeGreaterThan(0);
+
+      // 2. Hard guard blocks appDataDir, its parent (sandbox), and its children with FORBIDDEN
+      await expect(svc.registerProject(ctx, { rootPath: dataDir, name: 'bad-self' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      await expect(svc.registerProject(ctx, { rootPath: sandbox, name: 'bad-parent' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      await expect(
+        svc.registerProject(ctx, { rootPath: path.join(dataDir, 'nested'), name: 'bad-child' }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(svc.updateStorageSettings(ctx, { defaultProjectsDir: dataDir })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+
+      // 3. Auto-creating projects without rootPath or with '.' allocates unique subdirs + git init (with initial commit)
+      const p1 = await svc.registerProject(ctx, { name: 'Demo App', sourceKind: 'local_dir' });
+      const p2 = await svc.registerProject(ctx, { name: 'Demo App', sourceKind: 'local_dir', rootPath: '.' });
+      expect(p1.rootPath.startsWith(ov0.defaultProjectsDir + '/')).toBe(true);
+      expect(p2.rootPath.startsWith(ov0.defaultProjectsDir + '/')).toBe(true);
+      expect(p2.rootPath).not.toBe(p1.rootPath);
+      expect(p1.isGit).toBe(true);
+      expect(p2.isGit).toBe(true);
+      expect(execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: p1.rootPath, encoding: 'utf8' }).trim()).toMatch(
+        /^[0-9a-f]{40}$/,
+      );
+
+      // 4. Standalone tasks allocate isolated scratch folders under _tasks/
+      const t1 = await svc.allocateTaskWorkspace(ctx, { titleHint: 'Analyze Sales CSV' });
+      const t2 = await svc.allocateTaskWorkspace(ctx, { titleHint: 'Analyze Sales CSV' });
+      expect(t1.isolated).toBe(true);
+      expect(t1.workingDir.startsWith(ov0.tasksScratchDir + '/')).toBe(true);
+      expect(t2.workingDir).not.toBe(t1.workingDir);
+      expect(fs.existsSync(t1.workingDir)).toBe(true);
+
+      // 5. Default project_local worktree lives under <project>/.rakko-worktrees/<readable> & hides via .git/info/exclude
+      const wtLocal = await svc.createWorktree(ctx, { repoRoot: p1.rootPath, workerLabel: 'frontend' });
+      expect(wtLocal.path).toContain('/.rakko-worktrees/');
+      expect(wtLocal.branch).toMatch(/^rakko\//);
+      expect(fs.existsSync(wtLocal.path)).toBe(true);
+      const excludeText = fs.readFileSync(path.join(p1.rootPath, '.git', 'info', 'exclude'), 'utf8');
+      expect(excludeText).toContain('.rakko-worktrees/');
+      // Main repo git status must remain completely clean (no .gitignore pollution, no untracked .rakko-worktrees)
+      const mainStatus = execFileSync('git', ['status', '--porcelain'], { cwd: p1.rootPath, encoding: 'utf8' }).trim();
+      expect(mainStatus).toBe('');
+      await svc.removeWorktree(ctx, { worktreeId: wtLocal.id, deleteBranch: true });
+
+      // 6. Switching to app_data mode + custom defaultProjectsDir persists across service restart
+      const ov1 = await svc.updateStorageSettings(ctx, {
+        defaultProjectsDir: projectsRoot2,
+        worktreeLocationMode: 'app_data',
+        autoGitInitNewProjects: false,
+      });
+      expect(ov1.defaultProjectsDir).toBe(path.resolve(projectsRoot2).replaceAll('\\', '/'));
+      expect(ov1.worktreeLocationMode).toBe('app_data');
+      expect(ov1.autoGitInitNewProjects).toBe(false);
+      await svc.close();
+
+      const svc2 = createWorkspaceNodeService({
+        repository: new WorkspaceNodeRepository(dbFile),
+        worktreesRoot: wtRoot,
+        dataDir,
+        defaultProjectsDir: projectsRoot1,
+      });
+      try {
+        const ovReloaded = await svc2.getStorageOverview(ctx);
+        expect(ovReloaded.defaultProjectsDir).toBe(path.resolve(projectsRoot2).replaceAll('\\', '/'));
+        expect(ovReloaded.worktreeLocationMode).toBe('app_data');
+        expect(ovReloaded.autoGitInitNewProjects).toBe(false);
+
+        const wtAppData = await svc2.createWorktree(ctx, { repoRoot: p1.rootPath, workerLabel: 'backend' });
+        expect(wtAppData.path.startsWith(path.resolve(wtRoot).replaceAll('\\', '/') + '/')).toBe(true);
+        await svc2.removeWorktree(ctx, { worktreeId: wtAppData.id, deleteBranch: true });
+
+        // With autoGitInitNewProjects=false, new auto-created project stays non-Git unless autoGitInit=true
+        const plainProj = await svc2.registerProject(ctx, { name: 'Notes Folder', createUnderDefaultRoot: true });
+        expect(plainProj.rootPath.startsWith(ovReloaded.defaultProjectsDir + '/')).toBe(true);
+        expect(plainProj.isGit).toBe(false);
+      } finally {
+        await svc2.close();
+      }
+    } finally {
+      await svc.close().catch(() => {});
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('Stage C2.1 (C2-05): supports Cindy-parity cache clearing, 4 independent storage locations, teammate workspaces, and collision-free task exports', async () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-c21-storage-'));
+    const dataDir = path.join(sandbox, 'app-data');
+    const projectsRoot = path.join(sandbox, 'RakkoProjects');
+    const customDialogues = path.join(sandbox, 'CustomDialogues');
+    const customTeammates = path.join(sandbox, 'CustomBots');
+    const customExports = path.join(sandbox, 'Exports');
+    const wtRoot = path.join(dataDir, 'worktrees');
+    const dbFile = path.join(dataDir, 'solo.sqlite');
+    fs.mkdirSync(path.join(dataDir, 'project-assets'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'project-assets', 'raw-keep.md'), '# keep me\n', 'utf8');
+    fs.mkdirSync(path.join(dataDir, 'cache', 'images'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'cache', 'images', 'shot.png'), Buffer.alloc(4096, 1));
+    fs.mkdirSync(path.join(dataDir, 'cache', 'attachments'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'cache', 'attachments', 'spec.pdf'), Buffer.alloc(2048, 2));
+    fs.mkdirSync(path.join(dataDir, 'cache', 'remote-images'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'cache', 'remote-images', 'avatar.webp'), Buffer.alloc(1024, 3));
+
+    const ctx = makeCtx();
+    const svc = createWorkspaceNodeService({
+      repository: new WorkspaceNodeRepository(dbFile),
+      worktreesRoot: wtRoot,
+      dataDir,
+      defaultProjectsDir: projectsRoot,
+    });
+
+    try {
+      const ov0 = await svc.getStorageOverview(ctx);
+      expect(ov0.usage.imageCacheBytes).toBe(4096);
+      expect(ov0.usage.attachmentCacheBytes).toBe(2048);
+      expect(ov0.usage.remoteImageCacheBytes).toBe(1024);
+      expect(ov0.dbAlertThresholdBytes).toBe(10 * 1024 * 1024 * 1024);
+      expect(ov0.taskExportDir).toBeNull();
+      expect(ov0.autoArchiveAfterDays).toBe(0);
+      expect(ov0.isTasksScratchDirDefault).toBe(true);
+      expect(ov0.isTeammatesWorkspaceDirDefault).toBe(true);
+
+      // Exporting before taskExportDir is set reports saved=false so UI prompts user
+      expect(await svc.exportTaskMarkdown(ctx, { filename: 'note.md', content: '# hi' })).toEqual({ saved: false });
+
+      // Clear ONLY image_cache -> leaves attachment_cache, remote_image_cache, and project-assets intact
+      const cleared = await svc.clearStorageCache(ctx, { target: 'image_cache' });
+      expect(cleared.freedBytes).toBe(4096);
+      expect(cleared.removedEntries).toBe(1);
+      expect(cleared.overview.usage.imageCacheBytes).toBe(0);
+      expect(cleared.overview.usage.attachmentCacheBytes).toBe(2048);
+      expect(cleared.overview.usage.remoteImageCacheBytes).toBe(1024);
+      expect(fs.existsSync(path.join(dataDir, 'project-assets', 'raw-keep.md'))).toBe(true);
+
+      // Customizing all 3 independent paths + autoArchiveAfterDays (while blocking appDataDir)
+      await expect(svc.updateStorageSettings(ctx, { taskExportDir: dataDir })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      const ov1 = await svc.updateStorageSettings(ctx, {
+        tasksScratchDir: customDialogues,
+        teammatesWorkspaceDir: customTeammates,
+        taskExportDir: customExports,
+        autoArchiveAfterDays: 30,
+      });
+      expect(ov1.tasksScratchDir).toBe(path.resolve(customDialogues).replaceAll('\\', '/'));
+      expect(ov1.teammatesWorkspaceDir).toBe(path.resolve(customTeammates).replaceAll('\\', '/'));
+      expect(ov1.taskExportDir).toBe(path.resolve(customExports).replaceAll('\\', '/'));
+      expect(ov1.isTasksScratchDirDefault).toBe(false);
+      expect(ov1.isTeammatesWorkspaceDirDefault).toBe(false);
+      expect(ov1.autoArchiveAfterDays).toBe(30);
+
+      // Cindy parity: with no injected defaultProjectsDir, new projects default to the user's Desktop (when present)
+      const bareSvc = createWorkspaceNodeService({
+        repository: new WorkspaceNodeRepository(':memory:'),
+        worktreesRoot: path.join(sandbox, 'bare-data', 'worktrees'),
+        dataDir: path.join(sandbox, 'bare-data'),
+      });
+      try {
+        const desktop = path.join(os.homedir(), 'Desktop');
+        const expectedDefault = fs.existsSync(desktop) ? desktop : path.join(os.homedir(), 'RakkoProjects');
+        const bareOv = await bareSvc.getStorageOverview(ctx);
+        expect(bareOv.defaultProjectsDir).toBe(path.resolve(expectedDefault).replaceAll('\\', '/'));
+        expect(bareOv.isDefaultProjectsDirDefault).toBe(true);
+        expect(bareOv.tasksScratchDir.endsWith(`/owners/${ctx.workspaceId}/dialogues`)).toBe(true);
+        expect(bareOv.teammatesWorkspaceDir.endsWith(`/owners/${ctx.workspaceId}/bots`)).toBe(true);
+      } finally {
+        await bareSvc.close();
+      }
+
+      // Allocate dialogue & teammate workspaces inside their custom roots
+      const dlg = await svc.allocateTaskWorkspace(ctx, { titleHint: 'Weekly Plan' });
+      expect(dlg.workingDir.startsWith(ov1.tasksScratchDir + '/')).toBe(true);
+      const tmWs = await svc.allocateTeammateWorkspace(ctx, { teammateSlug: 'code-reviewer' });
+      expect(tmWs.workingDir).toBe(`${ov1.teammatesWorkspaceDir}/code-reviewer`);
+      expect(fs.existsSync(tmWs.workingDir)).toBe(true);
+
+      // Non-overwriting Markdown export into taskExportDir
+      const exp1 = await svc.exportTaskMarkdown(ctx, { filename: 'weekly.md', content: '# V1\r\n' });
+      const exp2 = await svc.exportTaskMarkdown(ctx, { filename: 'weekly.md', content: '# V2\n' });
+      expect(exp1.saved).toBe(true);
+      expect(exp2.saved).toBe(true);
+      expect(exp1.filePath).toMatch(/\/weekly\.md$/);
+      expect(exp2.filePath).toMatch(/\/weekly-2\.md$/);
+      expect(fs.readFileSync(exp1.filePath!, 'utf8')).toBe('# V1\n');
+      expect(fs.readFileSync(exp2.filePath!, 'utf8')).toBe('# V2\n');
+
+      // Reset overrides cleanly back to defaults
+      const ovReset = await svc.updateStorageSettings(ctx, {
+        tasksScratchDir: null,
+        teammatesWorkspaceDir: null,
+        taskExportDir: null,
+      });
+      expect(ovReset.isTasksScratchDirDefault).toBe(true);
+      expect(ovReset.isTeammatesWorkspaceDirDefault).toBe(true);
+      expect(ovReset.taskExportDir).toBeNull();
+    } finally {
+      await svc.close().catch(() => {});
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
 });

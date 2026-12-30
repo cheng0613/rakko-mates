@@ -12,10 +12,12 @@ import {
   type RequestContext,
   type RuntimeKind,
   type SessionCheckpointRecord,
+  type SessionKind,
   type SessionSearchHit,
   type SessionWorkLedger,
   type SidebarTagColor,
   type TurnImageAttachment,
+  type WorkflowCapabilityOverlay,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
 import type { EventBus, ServiceRegistry } from '@rakko/service-kit';
@@ -88,6 +90,9 @@ export interface RuntimeSessionBindings {
   forgeEndpointUrl?: string;
   questionEndpointUrl?: string;
   kmEndpointUrl?: string;
+  orcaEndpointUrl?: string;
+  orcaRole?: 'lead' | 'worker';
+  copilotEndpointUrl?: string;
   dockerSandbox?: DockerSandboxExecConfig;
 }
 
@@ -137,6 +142,10 @@ export interface CreateSessionInput {
   workingDir: string;
   worktreeId?: string;
   projectId?: string;
+  sessionKind?: SessionKind;
+  teammateSlug?: string;
+  capabilityOverlay?: WorkflowCapabilityOverlay;
+  contextSnapshotId?: string;
   permissionMode?: PermissionMode;
 }
 
@@ -182,7 +191,12 @@ export interface SessionRuntimeService {
   getSession(ctx: RequestContext, input: { sessionId: string }): Promise<SessionRecord>;
   updateSession(ctx: RequestContext, input: UpdateSessionInput): Promise<SessionRecord>;
   deleteSession(ctx: RequestContext, input: { sessionId: string }): Promise<{ deleted: boolean }>;
+  archiveInactiveSessions(
+    ctx: RequestContext,
+    input: { olderThanDays: number },
+  ): Promise<{ archivedCount: number; archivedSessionIds: string[] }>;
   listSessions(ctx: RequestContext, input?: { limit?: number }): Promise<SessionRecord[]>;
+  isSessionRunning(sessionId: string): boolean;
   getSessionRunState(ctx: RequestContext, input: { sessionId: string }): Promise<SessionLiveRunState>;
   getSessionStats(ctx: RequestContext, input: { sessionId: string }): Promise<AdapterSessionStats>;
   getWorkLedger(ctx: RequestContext, input: { sessionId: string }): Promise<SessionWorkLedger>;
@@ -433,6 +447,9 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(bindings.forgeEndpointUrl ? { forgeEndpointUrl: bindings.forgeEndpointUrl } : {}),
       ...(bindings.questionEndpointUrl ? { questionEndpointUrl: bindings.questionEndpointUrl } : {}),
       ...(bindings.kmEndpointUrl ? { kmEndpointUrl: bindings.kmEndpointUrl } : {}),
+      ...(bindings.orcaEndpointUrl ? { orcaEndpointUrl: bindings.orcaEndpointUrl } : {}),
+      ...(bindings.orcaRole ? { orcaRole: bindings.orcaRole } : {}),
+      ...(bindings.copilotEndpointUrl ? { copilotEndpointUrl: bindings.copilotEndpointUrl } : {}),
       ...(bindings.dockerSandbox ? { dockerSandbox: bindings.dockerSandbox } : {}),
     });
     activeHandles.set(session.id, {
@@ -509,6 +526,10 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         workingDir: input.workingDir,
         ...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
         ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
+        ...(input.teammateSlug ? { teammateSlug: input.teammateSlug } : {}),
+        ...(input.capabilityOverlay ? { capabilityOverlay: input.capabilityOverlay } : {}),
+        ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
         permissionMode: input.permissionMode ?? 'workspace-write',
         status: 'idle',
       });
@@ -605,8 +626,36 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       return { deleted };
     },
 
+    async archiveInactiveSessions(ctx, input) {
+      const days = Math.floor(Number(input.olderThanDays));
+      if (!Number.isFinite(days) || days <= 0) {
+        return { archivedCount: 0, archivedSessionIds: [] };
+      }
+      const now = Date.now();
+      const cutoffMs = now - days * 24 * 60 * 60 * 1000;
+      const archivedSessionIds = repository.archiveInactiveSessions(
+        ctx.workspaceId,
+        cutoffMs,
+        new Set(activeRuns.keys()),
+        now,
+      );
+      if (archivedSessionIds.length > 0) {
+        await auditSafe(ctx, {
+          action: 'session.auto_archived',
+          targetType: 'workspace',
+          targetId: ctx.workspaceId,
+          metadata: { olderThanDays: days, archivedCount: archivedSessionIds.length },
+        });
+      }
+      return { archivedCount: archivedSessionIds.length, archivedSessionIds };
+    },
+
     async listSessions(ctx, input) {
       return repository.listSessions(ctx.workspaceId, input?.limit ?? 50);
+    },
+
+    isSessionRunning(sessionId) {
+      return activeRuns.has(sessionId);
     },
 
     async getSessionRunState(_ctx, input) {
@@ -934,6 +983,21 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         'assistant',
       );
 
+      // A3-01: Update persisted Work Ledger from this turn BEFORE emitting session.turn.settled so subscribers see fresh state
+      let updatedLedgerForAutoCompact: SessionWorkLedger | null = null;
+      if (turnState.outcome === 'ok') {
+        try {
+          const prevLedger = repository.getWorkLedger(session.id);
+          const turnEvents = repository.listEventsAfter(session.id, preTurnSeq);
+          updatedLedgerForAutoCompact = buildWorkLedger(session.id, turnEvents, {
+            ...(prevLedger ? { existing: prevLedger } : {}),
+          });
+          repository.upsertWorkLedger(updatedLedgerForAutoCompact);
+        } catch {
+          // Never fail a completed turn due to ledger maintenance
+        }
+      }
+
       if (eventBus) {
         await eventBus.publish({
           eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
@@ -946,6 +1010,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           occurredAt: Date.now(),
           payload: {
             sessionId: session.id,
+            ...(session.projectId ? { projectId: session.projectId } : {}),
             turnId,
             ...(input.dispatchEpoch !== undefined ? { dispatchEpoch: input.dispatchEpoch } : {}),
             outcome: turnState.outcome,
@@ -954,16 +1019,10 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
         });
       }
 
-      // A3-01: Update persisted Work Ledger from this turn & trigger Auto-Compaction when near context limit
-      if (turnState.outcome === 'ok') {
+      // A3-01: Trigger Auto-Compaction when near context limit
+      if (turnState.outcome === 'ok' && updatedLedgerForAutoCompact) {
         try {
-          const prevLedger = repository.getWorkLedger(session.id);
-          const turnEvents = repository.listEventsAfter(session.id, preTurnSeq);
-          const updatedLedger = buildWorkLedger(session.id, turnEvents, {
-            ...(prevLedger ? { existing: prevLedger } : {}),
-          });
-          repository.upsertWorkLedger(updatedLedger);
-
+          const updatedLedger = updatedLedgerForAutoCompact;
           if (autoCompactThresholdRatio > 0 && handle.compact && handle.getStats) {
             const stats = await handle.getStats().catch(() => null);
             if (stats && stats.contextWindow > 0 && stats.contextTokens / stats.contextWindow >= autoCompactThresholdRatio) {
@@ -1532,6 +1591,9 @@ export function registerSessionRuntimeEndpoints(registry: ServiceRegistry, servi
   registry.register('session-runtime', 'updateSession', (ctx, i) => service.updateSession(ctx, i as UpdateSessionInput));
   registry.register('session-runtime', 'deleteSession', (ctx, i) =>
     service.deleteSession(ctx, i as { sessionId: string }),
+  );
+  registry.register('session-runtime', 'archiveInactiveSessions', (ctx, i) =>
+    service.archiveInactiveSessions(ctx, i as { olderThanDays: number }),
   );
   registry.register('session-runtime', 'listSessions', (ctx, i) =>
     service.listSessions(ctx, i as { limit?: number } | undefined),

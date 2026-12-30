@@ -444,7 +444,7 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
 
       const { sessionToken } = await svc2.issueSessionToken(ctx, {
         sessionId: 'ses_proxy_1',
-        allowedGroups: ['standard', 'expert'],
+        allowedGroups: ['fast', 'standard', 'expert'],
       });
       const resolvedStd = svc2.resolveRouteForProxy(sessionToken, 'standard');
       expect(resolvedStd.route.apiKey).toBe('sk-super-secret-encrypted-key');
@@ -452,6 +452,19 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       const resolvedExp = svc2.resolveRouteForProxy(sessionToken, 'expert');
       expect(resolvedExp.route.modelId).toBe('claude-opus-4');
       expect(resolvedExp.route.protocol).toBe('anthropic-messages');
+
+      // Review #4: Updating global 'all' provider later must NEVER hijack group-specific 'expert' override!
+      await svc2.saveProviderConfig(ctx, {
+        providerId: 'global-fallback',
+        modelGroup: 'all',
+        protocol: 'openai-chat',
+        baseUrl: 'http://127.0.0.1:9997/v1',
+        apiKey: 'sk-global-key',
+        modelId: 'gpt-4o-global',
+      });
+      expect(svc2.resolveRouteForProxy(sessionToken, 'expert').route.modelId).toBe('claude-opus-4');
+      expect(svc2.resolveRouteForProxy(sessionToken, 'fast').route.modelId).toBe('gpt-4o-global');
+      await svc2.deleteProviderConfig(ctx, { providerId: 'global-fallback' });
 
       await svc2.deleteProviderConfig(ctx, { providerId: 'expert-claude' });
       expect(await svc2.listProviderConfigs(ctx)).toHaveLength(1);
@@ -495,5 +508,83 @@ describe('@rakko/service-model-gateway (M1-03 · RT-03 / RT-04 / RT-05 / SVC-05 
       { fileData: { fileUri: 'https://example.com/ui.png' } },
     ]);
     expect((gemini.generationConfig as { maxOutputTokens?: number }).maxOutputTokens).toBe(12000);
+  });
+
+  it('persists multi-model provider metadata, disables routing on disconnect, and discovers /models safely', async () => {
+    const repo = new ModelGatewayRepository(':memory:');
+    const cipher = {
+      encrypt: (plain: string) => `enc:${Buffer.from(plain, 'utf8').toString('base64')}`,
+      decrypt: (blob: string) => Buffer.from(blob.slice(4), 'base64').toString('utf8'),
+    };
+    const ctx = makeCtx();
+    const mockServer = http.createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: 'deepseek-v4.1-flash', context_length: 1_048_576 },
+              { id: 'minimax-m3', context_length: 500_000 },
+              { id: 'text-embedding-3-large', context_length: 8192 },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+    try {
+      const svc = createModelGatewayService({ repository: repo, secretCipher: cipher });
+      const fetched = await svc.fetchProviderModels(ctx, {
+        protocol: 'openai-chat',
+        baseUrl,
+        apiKey: 'sk-fetch-secret-123',
+      });
+      expect(fetched.ok).toBe(true);
+      expect(fetched.models).toHaveLength(3);
+      expect(fetched.models[0]?.vendor).toBe('深度求索');
+      expect(fetched.models[0]?.contextWindow).toBe(1_048_576);
+      expect(fetched.models[1]?.vendor).toBe('MINIMAX');
+      expect(fetched.models[2]?.kind).toBe('embedding');
+
+      const saved = await svc.saveProviderConfig(ctx, {
+        providerId: 'juneyao',
+        displayName: 'juneyao',
+        baseUrl,
+        apiKey: 'sk-fetch-secret-123',
+        modelGroup: 'all',
+        allowRemoteCall: true,
+        models: fetched.models.map((m, idx) => ({ ...m, enabled: idx !== 1 })),
+      });
+      expect(saved.displayName).toBe('juneyao');
+      expect(saved.allowRemoteCall).toBe(true);
+      expect(saved.models).toHaveLength(3);
+      expect(saved.models?.[1]?.enabled).toBe(false);
+      expect(JSON.stringify(saved)).not.toContain('sk-fetch-secret-123');
+
+      const { sessionToken } = await svc.issueSessionToken(ctx, {
+        sessionId: 'ses_mp_1',
+        allowedGroups: ['standard'],
+      });
+      expect(svc.resolveRouteForProxy(sessionToken, 'standard').route.providerId).toBe('juneyao');
+
+      // Disabling provider removes it from active routing immediately
+      await svc.saveProviderConfig(ctx, {
+        providerId: 'juneyao',
+        baseUrl,
+        enabled: false,
+      });
+      const listAfter = await svc.listProviderConfigs(ctx);
+      expect(listAfter[0]?.enabled).toBe(false);
+      expect(() => svc.resolveRouteForProxy(sessionToken, 'standard')).toThrow();
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      repo.close();
+    }
   });
 });

@@ -11,6 +11,10 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:build": "node scripts/dev.mjs --build",
+    "desktop": "pnpm --filter @rakko/desktop run start",
+    "desktop:stage": "pnpm --filter @rakko/desktop run stage",
     "typecheck": "tsc -b",
     "test": "vitest run",
     "check:arch": "node scripts/check-arch.mjs",

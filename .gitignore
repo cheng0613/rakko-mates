@@ -9,6 +9,8 @@ node_modules/
 # Build outputs
 dist/
 build/
+apps/desktop/stage/
+apps/desktop/release/
 *.tsbuildinfo
 
 # Test & coverage

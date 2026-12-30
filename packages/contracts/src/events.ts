@@ -63,6 +63,7 @@ export const DomainEventPayloads = {
   }),
   'session.turn.settled': z.object({
     sessionId: z.string().min(1),
+    projectId: z.string().min(1).optional(),
     turnId: z.string().min(1),
     dispatchEpoch: z.number().int().nonnegative().optional(),
     outcome: z.enum(['ok', 'aborted', 'failed']),

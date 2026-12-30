@@ -11,9 +11,11 @@ import {
   type ReasoningEffort,
   type RuntimeKind,
   type SessionCheckpointRecord,
+  type SessionKind,
   type SessionSearchHit,
   type SessionWorkLedger,
   type SidebarTagColor,
+  type WorkflowCapabilityOverlay,
   type WorkspaceDriverKind,
 } from '@rakko/contracts';
 
@@ -37,6 +39,10 @@ export interface SessionRecord {
   workingDir: string;
   worktreeId?: string;
   projectId?: string;
+  sessionKind?: SessionKind;
+  teammateSlug?: string;
+  capabilityOverlay?: WorkflowCapabilityOverlay;
+  contextSnapshotId?: string;
   isPinned?: boolean;
   archivedAtMs?: number;
   isUnread?: boolean;
@@ -296,6 +302,10 @@ export class SessionRuntimeRepository {
       'ALTER TABLE sr_sessions ADD COLUMN is_unread INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE sr_sessions ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE sr_sessions ADD COLUMN tag_color TEXT',
+      "ALTER TABLE sr_sessions ADD COLUMN session_kind TEXT DEFAULT 'chat'",
+      'ALTER TABLE sr_sessions ADD COLUMN teammate_slug TEXT',
+      'ALTER TABLE sr_sessions ADD COLUMN capability_overlay_json TEXT',
+      'ALTER TABLE sr_sessions ADD COLUMN context_snapshot_id TEXT',
     ];
     for (const sql of extraCols) {
       try {
@@ -354,9 +364,9 @@ export class SessionRuntimeRepository {
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
            model_group, reasoning_effort, node_id, workspace_driver, sandbox_container_id, sandbox_agent_dir, working_dir, worktree_id,
-           project_id, is_pinned, archived_at_ms, is_unread, is_muted, tag_color,
+           project_id, session_kind, teammate_slug, capability_overlay_json, context_snapshot_id, is_pinned, archived_at_ms, is_unread, is_muted, tag_color,
            permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -376,6 +386,10 @@ export class SessionRuntimeRepository {
         rec.workingDir,
         rec.worktreeId ?? null,
         rec.projectId ?? null,
+        rec.sessionKind ?? 'chat',
+        rec.teammateSlug ?? null,
+        rec.capabilityOverlay ? JSON.stringify(rec.capabilityOverlay) : null,
+        rec.contextSnapshotId ?? null,
         rec.isPinned ? 1 : 0,
         rec.archivedAtMs ?? null,
         rec.isUnread ? 1 : 0,
@@ -500,6 +514,28 @@ export class SessionRuntimeRepository {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  archiveInactiveSessions(workspaceId: string, cutoffMs: number, excludeIds: Set<string>, nowMs = Date.now()): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM sr_sessions
+         WHERE workspace_id = ?
+           AND archived_at_ms IS NULL
+           AND is_pinned = 0
+           AND status != 'running'
+           AND (session_kind IS NULL OR session_kind NOT IN ('project_control', 'orca_worker', 'workflow_node', 'flow_copilot'))
+           AND updated_at_ms < ?`,
+      )
+      .all(workspaceId, cutoffMs) as Array<{ id: string }>;
+    const archivedIds: string[] = [];
+    const stmt = this.db.prepare('UPDATE sr_sessions SET archived_at_ms = ? WHERE id = ? AND archived_at_ms IS NULL');
+    for (const r of rows) {
+      if (excludeIds.has(r.id)) continue;
+      const res = stmt.run(nowMs, r.id);
+      if (Number(res.changes) > 0) archivedIds.push(r.id);
+    }
+    return archivedIds;
   }
 
   listPendingQuestions(sessionId?: string): AsyncQuestionRecord[] {
@@ -1083,6 +1119,12 @@ export class SessionRuntimeRepository {
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
       ...(row.project_id ? { projectId: String(row.project_id) } : {}),
+      ...(row.session_kind ? { sessionKind: row.session_kind as SessionKind } : {}),
+      ...(row.teammate_slug ? { teammateSlug: String(row.teammate_slug) } : {}),
+      ...(row.capability_overlay_json
+        ? { capabilityOverlay: JSON.parse(String(row.capability_overlay_json)) as WorkflowCapabilityOverlay }
+        : {}),
+      ...(row.context_snapshot_id ? { contextSnapshotId: String(row.context_snapshot_id) } : {}),
       ...(Number(row.is_pinned) === 1 ? { isPinned: true } : {}),
       ...(row.archived_at_ms !== null && row.archived_at_ms !== undefined ? { archivedAtMs: Number(row.archived_at_ms) } : {}),
       ...(Number(row.is_unread) === 1 ? { isUnread: true } : {}),

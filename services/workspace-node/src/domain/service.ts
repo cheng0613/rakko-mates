@@ -1,23 +1,37 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ID_PREFIXES,
   RakkoError,
   SidebarTagColorSchema,
+  StorageCacheTargetSchema,
+  UpdateWorkspaceStorageSettingsInputSchema,
   createPrefixedId,
+  type ClearStorageCacheResult,
+  type ExportTaskMarkdownResult,
+  type ProjectDeploymentTarget,
+  type ProjectPreferredMode,
   type ProjectSourceKind,
   type RequestContext,
   type SidebarTagColor,
+  type StorageCacheTarget,
+  type UpdateWorkspaceStorageSettingsInput,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
+  type WorkspaceStorageOverview,
+  type WorktreeLocationMode,
 } from '@rakko/contracts';
 import type { ServiceRegistry } from '@rakko/service-kit';
 import { WorkspaceNodeRepository, type ProjectRecord, type WorktreeRecord } from '../db/repository.js';
 import {
   createGitWorkspaceSnapshot,
   createGitWorktree,
+  ensureGitInfoExclude,
+  generateReadableWorktreeSlug,
   getGitWorktreeDiff,
+  initLocalGitRepo,
   listWorkspaceDirectory,
   mergeGitWorktree,
   probeGitRepo,
@@ -47,6 +61,8 @@ import {
 export interface WorkspaceNodeServiceDeps {
   repository: WorkspaceNodeRepository;
   worktreesRoot: string;
+  dataDir?: string;
+  defaultProjectsDir?: string;
   piRuntimeRootResolver?: () => string | null;
   localNodeId?: string;
   ptyManager?: PtyManager;
@@ -59,15 +75,24 @@ export interface RegisterProjectInput {
   gitProviderId?: string;
   defaultBranch?: string;
   defaultDriver?: WorkspaceDriverKind;
+  preferredMode?: ProjectPreferredMode;
+  defaultWorkflowSlug?: string;
+  deploymentTarget?: ProjectDeploymentTarget;
   nodeId?: string;
   name?: string;
   cloneNow?: boolean;
+  createUnderDefaultRoot?: boolean;
+  autoGitInit?: boolean;
 }
 
 export interface UpdateProjectInput {
   projectId: string;
   name?: string;
+  repoUrl?: string | null;
   defaultDriver?: WorkspaceDriverKind;
+  preferredMode?: ProjectPreferredMode | null;
+  defaultWorkflowSlug?: string | null;
+  deploymentTarget?: ProjectDeploymentTarget;
   defaultBranch?: string | null;
   isPinned?: boolean;
   archivedAtMs?: number | null;
@@ -115,6 +140,18 @@ export interface WorkspaceNodeService {
   readonly localNodeId: string;
   listNodes(ctx: RequestContext): Promise<Array<{ nodeId: string; kind: 'local'; ownership: 'personal'; status: 'online' }>>;
   getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
+  getStorageOverview(ctx: RequestContext): Promise<WorkspaceStorageOverview>;
+  updateStorageSettings(ctx: RequestContext, input: UpdateWorkspaceStorageSettingsInput): Promise<WorkspaceStorageOverview>;
+  clearStorageCache(ctx: RequestContext, input: { target: StorageCacheTarget }): Promise<ClearStorageCacheResult>;
+  allocateTaskWorkspace(ctx: RequestContext, input?: { titleHint?: string }): Promise<{ workingDir: string; isolated: true }>;
+  allocateTeammateWorkspace(
+    ctx: RequestContext,
+    input: { teammateSlug: string },
+  ): Promise<{ workingDir: string; isolated: true }>;
+  exportTaskMarkdown(
+    ctx: RequestContext,
+    input: { filename: string; content: string },
+  ): Promise<ExportTaskMarkdownResult>;
   listProjects(ctx: RequestContext): Promise<ProjectRecord[]>;
   registerProject(ctx: RequestContext, input: RegisterProjectInput): Promise<ProjectRecord>;
   updateProject(ctx: RequestContext, input: UpdateProjectInput): Promise<ProjectRecord>;
@@ -148,11 +185,250 @@ export interface WorkspaceNodeService {
   close(): Promise<void>;
 }
 
+function normalizeComparePath(p: string): string {
+  const resolved = path.resolve(p).replaceAll('\\', '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrChildPath(candidate: string, base: string): boolean {
+  const c = normalizeComparePath(candidate);
+  const b = normalizeComparePath(base);
+  return c === b || c.startsWith(`${b}/`);
+}
+
+function assertNotProtectedHostDir(candidatePath: string, appDataDir: string | undefined, traceId?: string): void {
+  if (!appDataDir) return;
+  const absCand = path.resolve(candidatePath);
+  const absData = path.resolve(appDataDir);
+  if (isSameOrChildPath(absCand, absData) || isSameOrChildPath(absData, absCand)) {
+    throw new RakkoError(
+      'FORBIDDEN',
+      `Directory "${absCand}" overlaps with Rakko Mates host data directory ("${absData}") and cannot be used as a project workspace.`,
+      ...(traceId ? [{ traceId }] : []),
+    );
+  }
+}
+
+function slugifyFolderName(raw: string | undefined, fallbackPrefix = 'project'): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return cleaned || `${fallbackPrefix}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function allocateUniqueSubdir(parentDir: string, baseSlug: string): string {
+  fs.mkdirSync(parentDir, { recursive: true });
+  let candidate = path.join(parentDir, baseSlug);
+  let idx = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(parentDir, `${baseSlug}-${idx}`);
+    idx += 1;
+  }
+  fs.mkdirSync(candidate, { recursive: true });
+  return candidate;
+}
+
+function computeDirectoryBytes(rootDir: string, maxDepth = 5): number {
+  if (!fs.existsSync(rootDir)) return 0;
+  let total = 0;
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === 'node_modules' || ent.name === '.git') continue;
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        try {
+          total += fs.statSync(full).size;
+        } catch {
+          // Ignore transient locks
+        }
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return total;
+}
+
+const DB_ALERT_THRESHOLD_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+
+interface StoredWorkspaceStoragePrefs {
+  defaultProjectsDir?: string;
+  tasksScratchDir?: string;
+  teammatesWorkspaceDir?: string;
+  taskExportDir?: string | null;
+  autoArchiveAfterDays?: number;
+  worktreeLocationMode?: WorktreeLocationMode;
+  autoGitInitNewProjects?: boolean;
+}
+
+function allocateNonOverwritingFilePath(dir: string, rawFilename: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const baseOnly = path.basename(rawFilename.trim() || 'session.md').replace(/[\\/:*?"<>|]+/g, '-');
+  const ext = path.extname(baseOnly) || '.md';
+  const stem = (ext ? baseOnly.slice(0, -ext.length) : baseOnly).replace(/^\.+$/, '') || 'session';
+  let candidate = path.join(dir, `${stem}${ext}`);
+  let idx = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${stem}-${idx}${ext}`);
+    idx += 1;
+  }
+  return candidate;
+}
+
 export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): WorkspaceNodeService {
   const { repository, worktreesRoot, piRuntimeRootResolver } = deps;
+  const appDataDir = deps.dataDir ? path.resolve(deps.dataDir) : path.dirname(path.resolve(worktreesRoot));
+  // Cindy-aligned defaults: new projects land on the user's Desktop (visible, recommended);
+  // dialogue / teammate workspaces are app-managed under <appData>/owners/<workspaceId>/{dialogues,bots}.
+  const resolveDefaultProjectsDir = (): string => {
+    if (deps.defaultProjectsDir) return path.resolve(deps.defaultProjectsDir);
+    const desktop = path.join(os.homedir(), 'Desktop');
+    try {
+      if (fs.statSync(desktop).isDirectory()) return desktop;
+    } catch {
+      // No Desktop folder (headless / Linux server) -> dedicated visible fallback
+    }
+    return path.join(os.homedir(), 'RakkoProjects');
+  };
+  const fallbackProjectsDir = resolveDefaultProjectsDir();
+  const ownerDir = (workspaceId: string): string =>
+    path.join(appDataDir, 'owners', workspaceId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  const cacheRootDir = path.join(appDataDir, 'cache');
+  const cacheDirMap: Record<StorageCacheTarget, string> = {
+    image_cache: path.join(cacheRootDir, 'images'),
+    attachment_cache: path.join(cacheRootDir, 'attachments'),
+    remote_image_cache: path.join(cacheRootDir, 'remote-images'),
+  };
   const ptyManager = deps.ptyManager ?? new PtyManager();
   const localNodeId = deps.localNodeId ?? createPrefixedId(ID_PREFIXES.node);
   const ephemeralContainers = new Set<string>();
+
+  const readStorageSettings = (workspaceId: string): {
+    defaultProjectsDir: string;
+    tasksScratchDir: string;
+    teammatesWorkspaceDir: string;
+    taskExportDir: string | null;
+    isDefaultProjectsDirDefault: boolean;
+    isTasksScratchDirDefault: boolean;
+    isTeammatesWorkspaceDirDefault: boolean;
+    autoArchiveAfterDays: number;
+    worktreeLocationMode: WorktreeLocationMode;
+    autoGitInitNewProjects: boolean;
+  } => {
+    const saved = repository.getSetting<StoredWorkspaceStoragePrefs>(workspaceId, 'storage_prefs') ?? {};
+    const hasCustomProjects = Boolean(saved.defaultProjectsDir?.trim());
+    const defaultProjectsDir = path
+      .resolve(hasCustomProjects ? saved.defaultProjectsDir!.trim() : fallbackProjectsDir)
+      .replaceAll('\\', '/');
+    const hasCustomTasks = Boolean(saved.tasksScratchDir?.trim());
+    const tasksScratchDir = path
+      .resolve(hasCustomTasks ? saved.tasksScratchDir!.trim() : path.join(ownerDir(workspaceId), 'dialogues'))
+      .replaceAll('\\', '/');
+    const hasCustomTeammates = Boolean(saved.teammatesWorkspaceDir?.trim());
+    const teammatesWorkspaceDir = path
+      .resolve(hasCustomTeammates ? saved.teammatesWorkspaceDir!.trim() : path.join(ownerDir(workspaceId), 'bots'))
+      .replaceAll('\\', '/');
+    const taskExportDir = saved.taskExportDir?.trim()
+      ? path.resolve(saved.taskExportDir.trim()).replaceAll('\\', '/')
+      : null;
+    const autoArchiveAfterDays =
+      typeof saved.autoArchiveAfterDays === 'number' &&
+      Number.isInteger(saved.autoArchiveAfterDays) &&
+      saved.autoArchiveAfterDays >= 0 &&
+      saved.autoArchiveAfterDays <= 365
+        ? saved.autoArchiveAfterDays
+        : 0;
+    const worktreeLocationMode: WorktreeLocationMode =
+      saved.worktreeLocationMode === 'app_data' ? 'app_data' : 'project_local';
+    const autoGitInitNewProjects = saved.autoGitInitNewProjects !== false;
+    return {
+      defaultProjectsDir,
+      tasksScratchDir,
+      teammatesWorkspaceDir,
+      taskExportDir,
+      isDefaultProjectsDirDefault: !hasCustomProjects,
+      isTasksScratchDirDefault: !hasCustomTasks,
+      isTeammatesWorkspaceDirDefault: !hasCustomTeammates,
+      autoArchiveAfterDays,
+      worktreeLocationMode,
+      autoGitInitNewProjects,
+    };
+  };
+
+  const buildStorageOverview = (workspaceId: string): WorkspaceStorageOverview => {
+    const settings = readStorageSettings(workspaceId);
+    // Materialize the three default folders eagerly so "open folder" always works (Cindy parity).
+    for (const dir of [settings.defaultProjectsDir, settings.tasksScratchDir, settings.teammatesWorkspaceDir]) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+      } catch {
+        // Read-only / unavailable custom volume: leave to explicit allocation errors
+      }
+    }
+    const dbFiles = [
+      path.join(appDataDir, 'solo.sqlite'),
+      path.join(appDataDir, 'solo.sqlite-wal'),
+      path.join(appDataDir, 'solo.sqlite-shm'),
+    ];
+    let dbBytes = 0;
+    for (const f of dbFiles) {
+      if (fs.existsSync(f)) {
+        try {
+          dbBytes += fs.statSync(f).size;
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    const assetsBytes = computeDirectoryBytes(path.join(appDataDir, 'project-assets'));
+    const imageCacheBytes = computeDirectoryBytes(cacheDirMap.image_cache);
+    const attachmentCacheBytes = computeDirectoryBytes(cacheDirMap.attachment_cache);
+    const remoteImageCacheBytes = computeDirectoryBytes(cacheDirMap.remote_image_cache);
+    const worktreesBytes = computeDirectoryBytes(worktreesRoot);
+    const runtimesBytes = computeDirectoryBytes(path.join(appDataDir, 'runtimes'));
+    const totalBytes = dbBytes + assetsBytes + imageCacheBytes + attachmentCacheBytes + remoteImageCacheBytes;
+    return {
+      defaultProjectsDir: settings.defaultProjectsDir,
+      tasksScratchDir: settings.tasksScratchDir,
+      teammatesWorkspaceDir: settings.teammatesWorkspaceDir,
+      taskExportDir: settings.taskExportDir,
+      isDefaultProjectsDirDefault: settings.isDefaultProjectsDirDefault,
+      isTasksScratchDirDefault: settings.isTasksScratchDirDefault,
+      isTeammatesWorkspaceDirDefault: settings.isTeammatesWorkspaceDirDefault,
+      appDataDir: appDataDir.replaceAll('\\', '/'),
+      cacheDirs: {
+        imageCacheDir: cacheDirMap.image_cache.replaceAll('\\', '/'),
+        attachmentCacheDir: cacheDirMap.attachment_cache.replaceAll('\\', '/'),
+        remoteImageCacheDir: cacheDirMap.remote_image_cache.replaceAll('\\', '/'),
+      },
+      dbAlertThresholdBytes: DB_ALERT_THRESHOLD_BYTES,
+      autoArchiveAfterDays: settings.autoArchiveAfterDays,
+      worktreeLocationMode: settings.worktreeLocationMode,
+      autoGitInitNewProjects: settings.autoGitInitNewProjects,
+      usage: {
+        dbBytes,
+        assetsBytes,
+        imageCacheBytes,
+        attachmentCacheBytes,
+        remoteImageCacheBytes,
+        worktreesBytes,
+        runtimesBytes,
+        totalBytes,
+      },
+    };
+  };
 
   const service: WorkspaceNodeService = {
     repository,
@@ -167,13 +443,132 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       return listWorkspaceDriverCapabilities(Boolean(input?.forceRefresh));
     },
 
+    async getStorageOverview(ctx) {
+      return buildStorageOverview(ctx.workspaceId);
+    },
+
+    async updateStorageSettings(ctx, rawInput) {
+      const input = UpdateWorkspaceStorageSettingsInputSchema.parse(rawInput);
+      const current = repository.getSetting<StoredWorkspaceStoragePrefs>(ctx.workspaceId, 'storage_prefs') ?? {};
+      const next: StoredWorkspaceStoragePrefs = { ...current };
+      if (input.defaultProjectsDir !== undefined) {
+        if (input.defaultProjectsDir === null) {
+          delete next.defaultProjectsDir;
+        } else {
+          const absDir = path.resolve(input.defaultProjectsDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.defaultProjectsDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.tasksScratchDir !== undefined) {
+        if (input.tasksScratchDir === null) {
+          delete next.tasksScratchDir;
+        } else {
+          const absDir = path.resolve(input.tasksScratchDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.tasksScratchDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.teammatesWorkspaceDir !== undefined) {
+        if (input.teammatesWorkspaceDir === null) {
+          delete next.teammatesWorkspaceDir;
+        } else {
+          const absDir = path.resolve(input.teammatesWorkspaceDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.teammatesWorkspaceDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.taskExportDir !== undefined) {
+        if (input.taskExportDir === null) {
+          next.taskExportDir = null;
+        } else {
+          const absDir = path.resolve(input.taskExportDir.trim());
+          assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+          fs.mkdirSync(absDir, { recursive: true });
+          next.taskExportDir = absDir.replaceAll('\\', '/');
+        }
+      }
+      if (input.autoArchiveAfterDays !== undefined) {
+        next.autoArchiveAfterDays = input.autoArchiveAfterDays;
+      }
+      if (input.worktreeLocationMode !== undefined) {
+        next.worktreeLocationMode = input.worktreeLocationMode;
+      }
+      if (input.autoGitInitNewProjects !== undefined) {
+        next.autoGitInitNewProjects = input.autoGitInitNewProjects;
+      }
+      repository.setSetting(ctx.workspaceId, 'storage_prefs', next);
+      return buildStorageOverview(ctx.workspaceId);
+    },
+
+    async clearStorageCache(ctx, rawInput) {
+      const target = StorageCacheTargetSchema.parse(rawInput.target);
+      const targetDir = cacheDirMap[target];
+      // Strictly ensure targetDir stays inside appDataDir/cache/ before deleting anything.
+      if (!isSameOrChildPath(targetDir, cacheRootDir)) {
+        throw new RakkoError('FORBIDDEN', 'Invalid cache target path', { traceId: ctx.traceId });
+      }
+      const beforeBytes = computeDirectoryBytes(targetDir);
+      let removedEntries = 0;
+      if (fs.existsSync(targetDir)) {
+        for (const ent of fs.readdirSync(targetDir, { withFileTypes: true })) {
+          const full = path.join(targetDir, ent.name);
+          try {
+            fs.rmSync(full, { recursive: true, force: true });
+            removedEntries += 1;
+          } catch {
+            // Skip locked transient files
+          }
+        }
+      }
+      const afterBytes = computeDirectoryBytes(targetDir);
+      const freedBytes = Math.max(0, beforeBytes - afterBytes);
+      return {
+        target,
+        freedBytes,
+        removedEntries,
+        overview: buildStorageOverview(ctx.workspaceId),
+      };
+    },
+
+    async allocateTaskWorkspace(ctx, input) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      const slug = slugifyFolderName(input?.titleHint, 'task');
+      const dir = allocateUniqueSubdir(settings.tasksScratchDir, `${slug}-${crypto.randomBytes(2).toString('hex')}`);
+      return { workingDir: dir.replaceAll('\\', '/'), isolated: true };
+    },
+
+    async allocateTeammateWorkspace(ctx, input) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      const slug = slugifyFolderName(input.teammateSlug, 'teammate');
+      const dir = path.join(settings.teammatesWorkspaceDir, slug);
+      fs.mkdirSync(dir, { recursive: true });
+      return { workingDir: dir.replaceAll('\\', '/'), isolated: true };
+    },
+
+    async exportTaskMarkdown(ctx, input) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      if (!settings.taskExportDir) {
+        return { saved: false };
+      }
+      const destPath = allocateNonOverwritingFilePath(settings.taskExportDir, input.filename);
+      const normalized = input.content.replace(/\r\n/g, '\n');
+      fs.writeFileSync(destPath, normalized, 'utf8');
+      return { saved: true, filePath: destPath.replaceAll('\\', '/') };
+    },
+
     async listProjects(ctx) {
       return repository.listProjects(ctx.workspaceId);
     },
 
     async registerProject(ctx, input) {
-      const sourceKind: ProjectSourceKind = input.sourceKind ?? (input.repoUrl ? 'git_repo' : 'local_dir');
+      const sourceKind: ProjectSourceKind =
+        input.sourceKind ?? (input.repoUrl?.trim() && !input.rootPath?.trim() ? 'git_repo' : 'local_dir');
       const nodeId = input.nodeId ?? localNodeId;
+      const deploymentTarget: ProjectDeploymentTarget = input.deploymentTarget ?? 'local';
 
       if (sourceKind === 'git_repo') {
         const repoUrl = normalizeGitRepoUrl(input.repoUrl ?? '');
@@ -204,26 +599,52 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
           repoUrl,
           ...(input.gitProviderId ? { gitProviderId: input.gitProviderId } : {}),
           defaultDriver: input.defaultDriver ?? 'local_worktree',
+          ...(input.preferredMode ? { preferredMode: input.preferredMode } : {}),
+          ...(input.defaultWorkflowSlug ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
+          deploymentTarget,
           isGit: true,
           defaultBranch,
         });
       }
 
-      if (!input.rootPath?.trim()) {
-        throw new RakkoError('INVALID_PARAMS', 'Local project requires rootPath');
+      const settings = readStorageSettings(ctx.workspaceId);
+      const rawRoot = input.rootPath?.trim() ?? '';
+      const shouldAutoCreate = input.createUnderDefaultRoot === true || !rawRoot || rawRoot === '.';
+      let absRoot: string;
+      let autoInitializedGit = false;
+      if (shouldAutoCreate) {
+        const folderSlug = slugifyFolderName(input.name, 'project');
+        absRoot = allocateUniqueSubdir(settings.defaultProjectsDir, folderSlug);
+        const wantGitInit = input.autoGitInit ?? settings.autoGitInitNewProjects;
+        if (wantGitInit && !probeGitRepo(absRoot).isGit) {
+          initLocalGitRepo(absRoot, input.name?.trim() || folderSlug);
+          autoInitializedGit = true;
+        }
+      } else {
+        absRoot = path.resolve(rawRoot);
+        assertNotProtectedHostDir(absRoot, deps.dataDir, ctx.traceId);
+        if (!fs.existsSync(absRoot)) {
+          fs.mkdirSync(absRoot, { recursive: true });
+        }
       }
-      const absRoot = path.resolve(input.rootPath);
       const probe = probeGitRepo(absRoot);
       const name = input.name?.trim() || path.basename(absRoot) || absRoot;
+      const optionalRepoUrl = input.repoUrl?.trim() ? normalizeGitRepoUrl(input.repoUrl.trim()) : undefined;
+      const defaultBranch = input.defaultBranch?.trim() || probe.defaultBranch || (autoInitializedGit ? 'main' : undefined);
       return repository.upsertProject({
         workspaceId: ctx.workspaceId,
         name,
         sourceKind: 'local_dir',
         nodeId,
         rootPath: absRoot.replaceAll('\\', '/'),
+        ...(optionalRepoUrl ? { repoUrl: optionalRepoUrl } : {}),
+        ...(input.gitProviderId ? { gitProviderId: input.gitProviderId } : {}),
         defaultDriver: input.defaultDriver ?? 'local_worktree',
-        isGit: probe.isGit,
-        ...(probe.defaultBranch ? { defaultBranch: probe.defaultBranch } : {}),
+        ...(input.preferredMode ? { preferredMode: input.preferredMode } : {}),
+        ...(input.defaultWorkflowSlug ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
+        deploymentTarget,
+        isGit: probe.isGit || Boolean(optionalRepoUrl),
+        ...(defaultBranch ? { defaultBranch } : {}),
       });
     },
 
@@ -248,7 +669,11 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       }
       const updated = repository.updateProject(ctx.workspaceId, input.projectId, {
         ...(nextName !== undefined ? { name: nextName } : {}),
+        ...(input.repoUrl !== undefined ? { repoUrl: input.repoUrl } : {}),
         ...(input.defaultDriver !== undefined ? { defaultDriver: input.defaultDriver } : {}),
+        ...(input.preferredMode !== undefined ? { preferredMode: input.preferredMode } : {}),
+        ...(input.defaultWorkflowSlug !== undefined ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
+        ...(input.deploymentTarget !== undefined ? { deploymentTarget: input.deploymentTarget } : {}),
         ...(input.defaultBranch !== undefined ? { defaultBranch: input.defaultBranch } : {}),
         ...(input.isPinned !== undefined ? { isPinned: input.isPinned } : {}),
         ...(input.archivedAtMs !== undefined ? { archivedAtMs: input.archivedAtMs } : {}),
@@ -368,13 +793,22 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       }
 
       const driver: WorkspaceDriverKind = input.driver ?? 'local_worktree';
+      const settings = readStorageSettings(ctx.workspaceId);
       const mainRoot = resolveMainRepoRoot(input.repoRoot);
       const repoHash = crypto.createHash('sha256').update(mainRoot).digest('hex').slice(0, 8);
       const teamShort = (input.teamShortId ?? 'solo').replace(/[^a-zA-Z0-9_-]/g, '');
-      const label = (input.workerLabel ?? 'dev').replace(/[^a-zA-Z0-9_-]/g, '');
-      const suffix = crypto.randomBytes(2).toString('hex');
-      const branch = input.branch ?? `rakko/${teamShort}/${label}-${suffix}`;
-      const wtPath = path.join(worktreesRoot, driver === 'docker_sandbox' ? 'sandboxes' : '', repoHash, teamShort, `${label}-${suffix}`);
+      const readableSlug = generateReadableWorktreeSlug(input.workerLabel);
+      const branch =
+        input.branch ??
+        (teamShort === 'solo' ? `rakko/${readableSlug}` : `rakko/${teamShort}/${readableSlug}`);
+
+      let wtPath: string;
+      if (driver === 'local_worktree' && settings.worktreeLocationMode === 'project_local') {
+        ensureGitInfoExclude(mainRoot, '.rakko-worktrees/');
+        wtPath = path.join(mainRoot, '.rakko-worktrees', readableSlug);
+      } else {
+        wtPath = path.join(worktreesRoot, driver === 'docker_sandbox' ? 'sandboxes' : '', repoHash, teamShort, readableSlug);
+      }
 
       // Docker sandboxes use a self-contained Git clone (no Windows-absolute .gitdir pointer) so git works natively inside Linux containers.
       const created =
@@ -396,7 +830,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       let containerAgentDir: string | undefined;
       if (driver === 'docker_sandbox') {
         containerAgentDir = path
-          .join(worktreesRoot, 'agent-homes', `${repoHash}-${teamShort}-${label}-${suffix}`)
+          .join(worktreesRoot, 'agent-homes', `${repoHash}-${teamShort}-${readableSlug}`)
           .replaceAll('\\', '/');
         const piRoot = piRuntimeRootResolver?.() ?? undefined;
         try {
@@ -404,7 +838,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
             hostWorktreePath: created.worktreePath,
             hostAgentDirPath: containerAgentDir,
             ...(piRoot ? { hostPiRuntimeRoot: piRoot } : {}),
-            label: `${teamShort}-${label}`,
+            label: `${teamShort}-${readableSlug}`,
             orgId: ctx.orgId,
             workspaceId: ctx.workspaceId,
           }).containerId;
@@ -535,6 +969,22 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   registry.register('workspace-node', 'listNodes', (ctx) => service.listNodes(ctx));
   registry.register('workspace-node', 'getDriverCapabilities', (ctx, i) =>
     service.getDriverCapabilities(ctx, i as { forceRefresh?: boolean } | undefined),
+  );
+  registry.register('workspace-node', 'getStorageOverview', (ctx) => service.getStorageOverview(ctx));
+  registry.register('workspace-node', 'updateStorageSettings', (ctx, i) =>
+    service.updateStorageSettings(ctx, i as UpdateWorkspaceStorageSettingsInput),
+  );
+  registry.register('workspace-node', 'clearStorageCache', (ctx, i) =>
+    service.clearStorageCache(ctx, i as { target: StorageCacheTarget }),
+  );
+  registry.register('workspace-node', 'allocateTaskWorkspace', (ctx, i) =>
+    service.allocateTaskWorkspace(ctx, i as { titleHint?: string } | undefined),
+  );
+  registry.register('workspace-node', 'allocateTeammateWorkspace', (ctx, i) =>
+    service.allocateTeammateWorkspace(ctx, i as { teammateSlug: string }),
+  );
+  registry.register('workspace-node', 'exportTaskMarkdown', (ctx, i) =>
+    service.exportTaskMarkdown(ctx, i as { filename: string; content: string }),
   );
   registry.register('workspace-node', 'listProjects', (ctx) => service.listProjects(ctx));
   registry.register('workspace-node', 'registerProject', (ctx, i) =>

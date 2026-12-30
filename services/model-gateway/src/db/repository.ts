@@ -48,14 +48,32 @@ export interface UsageLedgerEntry {
   createdAtMs: number;
 }
 
+export interface ProviderModelEntry {
+  id: string;
+  displayName?: string;
+  vendor?: string;
+  kind?: 'chat' | 'embedding';
+  contextWindow?: number;
+  inputMicrosPer1k?: number;
+  outputMicrosPer1k?: number;
+  reasoningEffort?: '' | 'low' | 'medium' | 'high';
+  enabled: boolean;
+}
+
 export interface StoredProviderConfig {
   id: string;
   workspaceId: string;
   providerId: string;
+  displayName: string;
+  enabled: boolean;
+  sortOrder: number;
+  allowRemoteCall: boolean;
   modelGroup: 'all' | 'fast' | 'standard' | 'expert' | 'vision-cua';
   protocol: 'openai-chat' | 'anthropic-messages' | 'gemini-native';
   baseUrl: string;
   modelId: string;
+  models: ProviderModelEntry[];
+  customHeaders: Record<string, string>;
   encryptedApiKey: string;
   inputMicrosPer1k: number;
   outputMicrosPer1k: number;
@@ -155,10 +173,21 @@ export class ModelGatewayRepository {
         last_error TEXT
       );
     `);
-    try {
-      this.db.exec(`ALTER TABLE mg_providers ADD COLUMN model_group TEXT NOT NULL DEFAULT 'all'`);
-    } catch {
-      // Column already exists
+    const providerCols = [
+      `ALTER TABLE mg_providers ADD COLUMN model_group TEXT NOT NULL DEFAULT 'all'`,
+      `ALTER TABLE mg_providers ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE mg_providers ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE mg_providers ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE mg_providers ADD COLUMN allow_remote_call INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE mg_providers ADD COLUMN models_json TEXT NOT NULL DEFAULT '[]'`,
+      `ALTER TABLE mg_providers ADD COLUMN custom_headers_json TEXT NOT NULL DEFAULT '{}'`,
+    ];
+    for (const sql of providerCols) {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Column already exists
+      }
     }
   }
 
@@ -430,20 +459,42 @@ export class ModelGatewayRepository {
     }));
   }
 
-  upsertProviderConfig(input: Omit<StoredProviderConfig, 'id' | 'updatedAtMs'>): StoredProviderConfig {
+  upsertProviderConfig(
+    input: Omit<StoredProviderConfig, 'id' | 'updatedAtMs' | 'displayName' | 'enabled' | 'sortOrder' | 'allowRemoteCall' | 'models' | 'customHeaders'> & {
+      displayName?: string;
+      enabled?: boolean;
+      sortOrder?: number;
+      allowRemoteCall?: boolean;
+      models?: ProviderModelEntry[];
+      customHeaders?: Record<string, string>;
+    },
+  ): StoredProviderConfig {
     const id = createPrefixedId(ID_PREFIXES.approval);
     const updatedAtMs = Date.now();
+    const displayName = input.displayName?.trim() || input.providerId;
+    const enabledInt = input.enabled === false ? 0 : 1;
+    const sortOrder = input.sortOrder ?? 0;
+    const allowRemoteInt = input.allowRemoteCall ? 1 : 0;
+    const modelsJson = JSON.stringify(input.models ?? []);
+    const customHeadersJson = JSON.stringify(input.customHeaders ?? {});
     this.db
       .prepare(
         `INSERT INTO mg_providers(
-           id, workspace_id, provider_id, model_group, protocol, base_url, model_id, encrypted_api_key,
+           id, workspace_id, provider_id, display_name, enabled, sort_order, allow_remote_call,
+           model_group, protocol, base_url, model_id, models_json, custom_headers_json, encrypted_api_key,
            input_micros_per_1k, output_micros_per_1k, cache_read_micros_per_1k, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id, provider_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           enabled = excluded.enabled,
+           sort_order = excluded.sort_order,
+           allow_remote_call = excluded.allow_remote_call,
            model_group = excluded.model_group,
            protocol = excluded.protocol,
            base_url = excluded.base_url,
            model_id = excluded.model_id,
+           models_json = excluded.models_json,
+           custom_headers_json = excluded.custom_headers_json,
            encrypted_api_key = excluded.encrypted_api_key,
            input_micros_per_1k = excluded.input_micros_per_1k,
            output_micros_per_1k = excluded.output_micros_per_1k,
@@ -454,10 +505,16 @@ export class ModelGatewayRepository {
         id,
         input.workspaceId,
         input.providerId,
+        displayName,
+        enabledInt,
+        sortOrder,
+        allowRemoteInt,
         input.modelGroup,
         input.protocol,
         input.baseUrl,
         input.modelId,
+        modelsJson,
+        customHeadersJson,
         input.encryptedApiKey,
         input.inputMicrosPer1k,
         input.outputMicrosPer1k,
@@ -478,24 +535,54 @@ export class ModelGatewayRepository {
     const rows = (
       workspaceId
         ? this.db
-            .prepare('SELECT * FROM mg_providers WHERE workspace_id = ? ORDER BY updated_at_ms DESC')
+            .prepare(
+              'SELECT * FROM mg_providers WHERE workspace_id = ? ORDER BY sort_order ASC, updated_at_ms DESC, rowid DESC',
+            )
             .all(workspaceId)
-        : this.db.prepare('SELECT * FROM mg_providers ORDER BY updated_at_ms DESC').all()
+        : this.db
+            .prepare('SELECT * FROM mg_providers ORDER BY sort_order ASC, updated_at_ms DESC, rowid DESC')
+            .all()
     ) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      workspaceId: String(r.workspace_id),
-      providerId: String(r.provider_id),
-      modelGroup: (r.model_group as StoredProviderConfig['modelGroup']) ?? 'all',
-      protocol: r.protocol as StoredProviderConfig['protocol'],
-      baseUrl: String(r.base_url),
-      modelId: String(r.model_id),
-      encryptedApiKey: String(r.encrypted_api_key),
-      inputMicrosPer1k: Number(r.input_micros_per_1k),
-      outputMicrosPer1k: Number(r.output_micros_per_1k),
-      cacheReadMicrosPer1k: Number(r.cache_read_micros_per_1k),
-      updatedAtMs: Number(r.updated_at_ms),
-    }));
+    return rows.map((r) => {
+      let models: ProviderModelEntry[] = [];
+      try {
+        const parsed = JSON.parse(String(r.models_json ?? '[]'));
+        if (Array.isArray(parsed)) models = parsed as ProviderModelEntry[];
+      } catch {
+        models = [];
+      }
+      let customHeaders: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(String(r.custom_headers_json ?? '{}'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          customHeaders = parsed as Record<string, string>;
+        }
+      } catch {
+        customHeaders = {};
+      }
+      const providerId = String(r.provider_id);
+      const displayName = String(r.display_name ?? '').trim() || providerId;
+      return {
+        id: String(r.id),
+        workspaceId: String(r.workspace_id),
+        providerId,
+        displayName,
+        enabled: r.enabled === undefined || r.enabled === null ? true : Number(r.enabled) !== 0,
+        sortOrder: Number(r.sort_order ?? 0),
+        allowRemoteCall: Number(r.allow_remote_call ?? 0) !== 0,
+        modelGroup: (r.model_group as StoredProviderConfig['modelGroup']) ?? 'all',
+        protocol: r.protocol as StoredProviderConfig['protocol'],
+        baseUrl: String(r.base_url),
+        modelId: String(r.model_id),
+        models,
+        customHeaders,
+        encryptedApiKey: String(r.encrypted_api_key),
+        inputMicrosPer1k: Number(r.input_micros_per_1k),
+        outputMicrosPer1k: Number(r.output_micros_per_1k),
+        cacheReadMicrosPer1k: Number(r.cache_read_micros_per_1k),
+        updatedAtMs: Number(r.updated_at_ms),
+      };
+    });
   }
 
   close(): void {

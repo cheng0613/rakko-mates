@@ -25,7 +25,19 @@ export interface IdentityTeamPort {
   checkPermission: PortMethod;
   checkNodeAccess: PortMethod;
   crudTeammate: PortMethod;
+  upsertTeammate: PortMethod;
+  listTeammates: PortMethod;
+  searchTeammates: PortMethod;
+  getTeammate: PortMethod;
+  deleteTeammate: PortMethod;
+  bindProjectTeammate: PortMethod;
+  listProjectTeammates: PortMethod;
+  unbindProjectTeammate: PortMethod;
   crudTeamBlueprint: PortMethod;
+  upsertTeamBlueprint: PortMethod;
+  listTeamBlueprints: PortMethod;
+  getTeamBlueprint: PortMethod;
+  deleteTeamBlueprint: PortMethod;
   acquireControlLease: PortMethod;
   renewControlLease: PortMethod;
   releaseControlLease: PortMethod;
@@ -45,6 +57,7 @@ export interface ModelGatewayPort {
   listProviderConfigs: PortMethod;
   deleteProviderConfig: PortMethod;
   testProviderConnection: PortMethod;
+  fetchProviderModels: PortMethod;
   createProviderShare: PortMethod;
   revokeProviderShare: PortMethod;
   listReceivedShares: PortMethod;
@@ -62,10 +75,42 @@ export interface KnowledgeMemoryPort {
   memoryWrite: PortMethod;
   memoryDelete: PortMethod;
   memoryConsolidate: PortMethod;
+  assetPut: PortMethod;
+  assetGet: PortMethod;
+  assetList: PortMethod;
+  assetDelete: PortMethod;
+  contextArchive: PortMethod;
+  contextList: PortMethod;
+  contextSearch: PortMethod;
   kbCreate: PortMethod;
+  kbList: PortMethod;
   kbUploadDoc: PortMethod;
+  kbListDocs: PortMethod;
   kbDeleteDoc: PortMethod;
   kbSearch: PortMethod;
+  wikiEnsureIndex: PortMethod;
+  wikiList: PortMethod;
+  wikiRead: PortMethod;
+  wikiWrite: PortMethod;
+  wikiDelete: PortMethod;
+  wikiSearch: PortMethod;
+  wikiLog: PortMethod;
+  wikiLint: PortMethod;
+  wikiGetPromptIndex: PortMethod;
+  wikiExportToDir: PortMethod;
+  wikiIngestRaw: PortMethod;
+  wikiSearchAcrossProjects: PortMethod;
+  wikiReadCrossProject: PortMethod;
+  wikiArchiveProject: PortMethod;
+  wikiHistory: PortMethod;
+  wikiReadVersion: PortMethod;
+  wikiDiff: PortMethod;
+  wikiRevert: PortMethod;
+  contextSnapshotCreate: PortMethod;
+  contextSnapshotList: PortMethod;
+  contextSnapshotGet: PortMethod;
+  contextSnapshotDiff: PortMethod;
+  projectContextLocate: PortMethod;
   listSkills: PortMethod;
   loadSkill: PortMethod;
   saveWorkspaceSkill: PortMethod;
@@ -81,6 +126,13 @@ export interface KnowledgeMemoryPort {
   mcpCallTool: PortMethod;
   mcpApproveDrift: PortMethod;
   scheduleCrud: PortMethod;
+  scheduleUpsert: PortMethod;
+  scheduleList: PortMethod;
+  scheduleDelete: PortMethod;
+  scheduleToggle: PortMethod;
+  scheduleListRuns: PortMethod;
+  scheduleTriggerManual: PortMethod;
+  scheduleTriggerWebhook: PortMethod;
 }
 
 export interface WorkspaceNodePort {
@@ -159,14 +211,21 @@ export interface SessionRuntimePort {
 
 export interface OrcaCoordinatorPort {
   startTeam: PortMethod;
+  getTeam: PortMethod;
+  getTeamByLeadSession: PortMethod;
+  listTeams: PortMethod;
   endTeam: PortMethod;
   createWorkers: PortMethod;
   listWorkers: PortMethod;
+  switchFocus: PortMethod;
   updateWorker: PortMethod;
+  setWorkerRuntime: PortMethod;
   idleWorker: PortMethod;
   archiveWorker: PortMethod;
   sendToWorker: PortMethod;
+  interruptWorker: PortMethod;
   waitForBatch: PortMethod;
+  readReport: PortMethod;
   sendToLead: PortMethod;
   boardCreateTasks: PortMethod;
   boardUpdateTask: PortMethod;
@@ -176,22 +235,40 @@ export interface OrcaCoordinatorPort {
   queueMerge: PortMethod;
   queueCancel: PortMethod;
   queueMove: PortMethod;
+  queueHold: PortMethod;
+  queueRelease: PortMethod;
   queueSteer: PortMethod;
+  setWorkerQueuePaused: PortMethod;
   recordHumanIntervention: PortMethod;
+  listSavedTeams: PortMethod;
+  saveTeam: PortMethod;
+  deleteSavedTeam: PortMethod;
 }
 
 export interface WorkflowOrchestratorPort {
   registerDifyApp: PortMethod;
   listDifyApps: PortMethod;
   saveWorkflow: PortMethod;
+  listWorkflows: PortMethod;
+  getWorkflow: PortMethod;
+  deleteWorkflow: PortMethod;
   publishWorkflow: PortMethod;
   validateWorkflow: PortMethod;
   setDefaultVersion: PortMethod;
+  listWorkflowVersions: PortMethod;
+  rollbackWorkflowVersion: PortMethod;
+  bindWorkflowToProject: PortMethod;
+  unbindWorkflowFromProject: PortMethod;
+  listProjectWorkflowBindings: PortMethod;
   configureShadowRun: PortMethod;
   startRun: PortMethod;
+  startTestRun: PortMethod;
+  runSingleNode: PortMethod;
   getRun: PortMethod;
+  getGateReviewEvidence: PortMethod;
   listRuns: PortMethod;
   cancelRun: PortMethod;
+  resumeRun: PortMethod;
   resolveHumanGate: PortMethod;
   rejectToNode: PortMethod;
   replayFromNode: PortMethod;

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { ID_PREFIXES, createPrefixedId, type ServerWsFrame } from '@rakko/contracts';
 import type { ProviderRouteSpec } from '@rakko/service-model-gateway';
 import { createSoloDaemon } from './daemon.js';
+import { executeAppBridgeMethod } from './app-sandbox-server.js';
 
 function openWs(url: string, headers?: Record<string, string>): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
@@ -483,6 +485,542 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       await daemon.close();
       await new Promise<void>((r) => server429.close(() => r()));
       await new Promise<void>((r) => serverAnthropic.close(() => r()));
+    }
+  });
+
+  it('Stage B0 (KM-03 / SEC-08): archives project session context via EventBus and isolates /api/km/* project assets by sessionToken', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b0-daemon-'));
+    const projADir = path.join(tmpDir, 'proj-a');
+    const projBDir = path.join(tmpDir, 'proj-b');
+    fs.mkdirSync(projADir, { recursive: true });
+    fs.mkdirSync(projBDir, { recursive: true });
+
+    const daemon = await createSoloDaemon({ dataDir: path.join(tmpDir, 'data'), port: 0, sandboxPort: 0 });
+    const ctx = daemon.db.createRequestContext('tr_b0_e2e');
+    try {
+      const projA = await daemon.workspaceNode.registerProject(ctx, { rootPath: projADir, name: 'Project A' });
+      const projB = await daemon.workspaceNode.registerProject(ctx, { rootPath: projBDir, name: 'Project B' });
+
+      const sesA = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Design Auth API',
+        workingDir: projADir,
+        projectId: projA.id,
+      });
+      const sesB = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Project B Session',
+        workingDir: projBDir,
+        projectId: projB.id,
+      });
+
+      const tokA = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: sesA.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+      const tokB = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: sesB.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      // 1. Project A session puts an indexed document asset via /api/km/assets/put
+      const putResp = await fetch(`${daemon.baseUrl}/api/km/assets/put`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokA },
+        body: JSON.stringify({
+          name: 'auth-contract.md',
+          kind: 'document',
+          content: '# Auth Contract\nUse Ed25519 JWT signing keys.',
+          indexInKb: true,
+        }),
+      });
+      expect(putResp.status).toBe(200);
+      const putJson = (await putResp.json()) as { ok: boolean; result: { id: string; uri: string } };
+      expect(putJson.ok).toBe(true);
+      expect(putJson.result.uri).toContain(`asset://${projA.id}/`);
+
+      // 2. Project A searches KB via /api/km/kb/search -> receives SEC-08 trusted="false" wrapper
+      const kbResp = await fetch(`${daemon.baseUrl}/api/km/kb/search`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokA },
+        body: JSON.stringify({ query: 'Ed25519' }),
+      });
+      const kbJson = (await kbResp.json()) as { ok: boolean; result: { hits: Array<{ wrappedXml: string }>; promptBlock: string } };
+      expect(kbJson.ok).toBe(true);
+      expect(kbJson.result.hits).toHaveLength(1);
+      expect(kbJson.result.promptBlock).toContain('trusted="false"');
+
+      // 3. Host Authority: Project B session MUST NOT read Project A's asset (403 FORBIDDEN)
+      const crossResp = await fetch(`${daemon.baseUrl}/api/km/assets/get`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokB },
+        body: JSON.stringify({ uriOrId: putJson.result.uri }),
+      });
+      expect(crossResp.status).toBe(403);
+
+      // 4. EventBus async archiving: settling a turn on Project A archives work ledger into Project A context timeline
+      await daemon.eventBus.publish({
+        eventId: createPrefixedId(ID_PREFIXES.sessionEvent),
+        topic: 'session.turn.settled',
+        aggregateId: sesA.id,
+        aggregateVersion: 1,
+        orgId: ctx.orgId,
+        workspaceId: ctx.workspaceId,
+        traceId: ctx.traceId,
+        occurredAt: Date.now(),
+        payload: {
+          sessionId: sesA.id,
+          projectId: projA.id,
+          turnId: 'turn_1',
+          outcome: 'ok',
+          tailText: 'Completed Ed25519 signing specification.',
+        },
+      });
+
+      const ctxResp = await fetch(`${daemon.baseUrl}/api/km/context/list`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': tokA },
+        body: JSON.stringify({ query: 'Ed25519' }),
+      });
+      const ctxJson = (await ctxResp.json()) as { ok: boolean; result: Array<{ title: string; summary: string }> };
+      expect(ctxJson.ok).toBe(true);
+      expect(ctxJson.result).toHaveLength(1);
+      expect(ctxJson.result[0]?.title).toBe('Design Auth API');
+      expect(ctxJson.result[0]?.summary).toContain('Ed25519');
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage B1 (CT-01 / CT-02 / CT-10): enforces Host Authority on /api/orca/* endpoints and hard-blocks Orca Worker memory writes via /api/km/*', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b1-daemon-'));
+    const workDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const daemon = await createSoloDaemon({ dataDir: path.join(tmpDir, 'data'), port: 0, sandboxPort: 0 });
+    const ctx = daemon.db.createRequestContext('tr_b1_e2e');
+    try {
+      const leadSes = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Orca Lead Session',
+        harness: 'pi',
+        workingDir: workDir,
+      });
+      const leadTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: leadSes.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      // 1. Lead starts team & creates 1 Pi worker via /api/orca/lead/*
+      const startRes = await fetch(`${daemon.baseUrl}/api/orca/lead/start_team`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': leadTok },
+        body: JSON.stringify({ title: 'Pi Squad' }),
+      });
+      expect(startRes.status).toBe(200);
+      const startJson = (await startRes.json()) as { ok: boolean; result: { team: { id: string } } };
+      expect(startJson.ok).toBe(true);
+      expect(startJson.result.team.id).toMatch(/^tm_/);
+
+      const createRes = await fetch(`${daemon.baseUrl}/api/orca/lead/create_workers`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': leadTok },
+        body: JSON.stringify({
+          workers: [{ role: 'developer', label: 'dev-pi', harness: 'pi', worktreeMode: 'shared_root' }],
+        }),
+      });
+      expect(createRes.status).toBe(200);
+      const createJson = (await createRes.json()) as {
+        ok: boolean;
+        result: { created: Array<{ worker: { id: string; sessionId: string } }> };
+      };
+      const worker = createJson.result.created[0]!.worker;
+
+      const workerTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: worker.sessionId, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      // 2. CT-10: Orca Worker attempting to write long-term memory MUST be hard-blocked with 403 MEMORY_WRITE_FORBIDDEN_FOR_WORKER
+      const memWriteRes = await fetch(`${daemon.baseUrl}/api/km/memory/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({
+          scope: 'project',
+          type: 'project',
+          name: 'worker-attempt',
+          title: 'Illegal Write',
+          description: 'Should be blocked',
+          body: 'Workers are read-only for long-term memory.',
+        }),
+      });
+      expect(memWriteRes.status).toBe(403);
+      const memWriteJson = (await memWriteRes.json()) as { ok: boolean; error: { code: string } };
+      expect(memWriteJson.error.code).toBe('MEMORY_WRITE_FORBIDDEN_FOR_WORKER');
+
+      // Worker CAN still read/search long-term memory
+      const memSearchRes = await fetch(`${daemon.baseUrl}/api/km/memory/search`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ query: 'anything' }),
+      });
+      expect(memSearchRes.status).toBe(200);
+
+      // 3. CT-01: Worker calling Lead-only /api/orca/lead/start_team MUST be rejected with 403
+      const escalatedRes = await fetch(`${daemon.baseUrl}/api/orca/lead/start_team`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ title: 'Rogue Team' }),
+      });
+      expect(escalatedRes.status).toBe(403);
+
+      // 4. CT-01: Worker spoofing workerId on /api/orca/worker/send-to-lead MUST be rejected with 403
+      const spoofRes = await fetch(`${daemon.baseUrl}/api/orca/worker/send-to-lead`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ workerId: 'wrk_spoofed', message: 'Fake report' }),
+      });
+      expect(spoofRes.status).toBe(403);
+
+      // 5. Legitimate Worker report via /api/orca/worker/send-to-lead succeeds and produces rpt_ report
+      const reportRes = await fetch(`${daemon.baseUrl}/api/orca/worker/send-to-lead`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': workerTok },
+        body: JSON.stringify({ message: 'Task completed cleanly.', statusHint: 'in_review' }),
+      });
+      expect(reportRes.status).toBe(200);
+      const reportJson = (await reportRes.json()) as { ok: boolean; result: { reportId: string; reportFulfilled: boolean } };
+      expect(reportJson.ok).toBe(true);
+      expect(reportJson.result.reportId).toMatch(/^rpt_/);
+      expect(reportJson.result.reportFulfilled).toBe(true);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage B2 (WT-01..05 / KM-07): executes LoopForge SOP with Module 2 preview extraction and HMAC-verified /hooks/schedule/:id webhook trigger', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b2-daemon-'));
+    const workDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const daemon = await createSoloDaemon({ dataDir: path.join(tmpDir, 'data'), port: 0, sandboxPort: 0 });
+    const ctx = daemon.db.createRequestContext('tr_b2_e2e');
+    try {
+      const proj = await daemon.workspaceNode.registerProject(ctx, { rootPath: workDir, name: 'B2 Proj' });
+      await daemon.workflowOrchestrator.saveWorkflow(ctx, {
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'preview-sop', name: 'Preview SOP', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 600, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 20 },
+          inputs: {},
+          nodes: [
+            {
+              id: 'gen_preview',
+              type: 'deterministic',
+              label: 'Generate Preview',
+              config: {
+                kind: 'preview_extract',
+                title: 'SOP Landing Preview',
+                htmlContent: '<!doctype html><html><body><h1>LoopForge Preview OK</h1></body></html>',
+              },
+            },
+            { id: 'approve_gate', type: 'human_gate', label: 'Human Review', config: { mode: 'approve_reject' } },
+          ],
+          edges: [{ from: 'gen_preview', to: 'approve_gate' }],
+        },
+      });
+
+      // Trigger SOP via HMAC-signed webhook endpoint /hooks/schedule/:id
+      const secret = 'whsec_b2_daemon_secret';
+      const sched = await daemon.knowledgeMemory.scheduleUpsert(ctx, {
+        name: 'Webhook SOP Trigger',
+        triggerKind: 'webhook',
+        webhookSecret: secret,
+        actionKind: 'run_workflow',
+        actionConfig: { workflowSlug: 'preview-sop', projectId: proj.id, workingDir: workDir },
+      });
+
+      const body = JSON.stringify({ trigger: 'ci' });
+      const tsSec = Math.floor(Date.now() / 1000);
+      const sig = crypto.createHmac('sha256', secret).update(`${tsSec}.${body}`).digest('hex');
+
+      // Bad signature -> 403
+      const badRes = await fetch(`${daemon.baseUrl}/hooks/schedule/${sched.id}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-rakko-timestamp': String(tsSec),
+          'x-rakko-signature': 'deadbeef',
+        },
+        body,
+      });
+      expect(badRes.status).toBe(403);
+
+      // Valid signature -> starts workflow run, extracts preview into Module 2 sandbox, pauses at human_gate!
+      const okRes = await fetch(`${daemon.baseUrl}/hooks/schedule/${sched.id}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-rakko-timestamp': String(tsSec),
+          'x-rakko-signature': `sha256=${sig}`,
+        },
+        body,
+      });
+      expect(okRes.status).toBe(200);
+
+      const runs = await daemon.workflowOrchestrator.listRuns(ctx, { workflowSlug: 'preview-sop' });
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.status).toBe('waiting_human');
+      expect(runs[0]?.previewUrls[0]).toContain(`${daemon.sandboxOrigin}/app/`);
+      expect(runs[0]?.previewAssetUris[0]).toContain(`asset://${proj.id}/`);
+
+      // Approve human_gate -> completes cleanly
+      const done = await daemon.workflowOrchestrator.resolveHumanGate(ctx, {
+        runId: runs[0]!.id,
+        decision: 'approve',
+      });
+      expect(done.run.status).toBe('succeeded');
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage B2.5: enforces Flow Copilot host bridge (/api/copilot/*), Reuse-First teammates, Wiki bridge, and test-run verification', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b25-copilot-'));
+    const dataDir = path.join(tmpDir, 'data');
+    const workDir = path.join(tmpDir, 'proj');
+    fs.mkdirSync(workDir, { recursive: true });
+    const daemon = await createSoloDaemon({ dataDir });
+
+    try {
+      const ctx = daemon.db.createRequestContext('tr_b25_e2e');
+      const proj = await daemon.workspaceNode.registerProject(ctx, {
+        name: '订单审批系统',
+        sourceKind: 'local_dir',
+        rootPath: workDir,
+        preferredMode: 'workflow',
+        deploymentTarget: 'cloud_ready',
+      });
+      expect(proj.preferredMode).toBe('workflow');
+      expect(proj.deploymentTarget).toBe('cloud_ready');
+      await daemon.knowledgeMemory.wikiEnsureIndex(ctx, { projectId: proj.id, projectName: proj.name });
+
+      // Existing expert created outside in chat (Workspace pool)
+      await daemon.identityTeam.upsertTeammate(ctx, {
+        slug: 'coding-expert',
+        displayName: '外部编码专家',
+        kind: 'ai',
+        roleCategory: 'developer',
+        personaPrompt: '专注高质量代码实现',
+      });
+
+      // Normal chat session MUST be blocked from calling /api/copilot/*
+      const normalSes = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Normal Chat',
+        workingDir: workDir,
+        projectId: proj.id,
+      });
+      const normalTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: normalSes.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+      const blockedRes = await fetch(`${daemon.baseUrl}/api/copilot/teammates/list`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': normalTok },
+        body: '{}',
+      });
+      expect(blockedRes.status).toBe(403);
+
+      // Flow Copilot session can list/reuse existing teammates, create missing human approver, apply draft, and test-run!
+      const copilotSes = await daemon.sessionRuntime.createSession(ctx, {
+        title: 'Flow Copilot',
+        workingDir: workDir,
+        projectId: proj.id,
+        sessionKind: 'flow_copilot',
+      });
+      const cpTok = (
+        await daemon.modelGateway.issueSessionToken(ctx, { sessionId: copilotSes.id, allowedGroups: ['standard'] })
+      ).sessionToken;
+
+      const callCp = async (endpoint: string, body: Record<string, unknown>) => {
+        const res = await fetch(`${daemon.baseUrl}/api/copilot${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()) as { ok: boolean; result?: any; error?: any };
+      };
+
+      // 1. Reuse-First lookup finds coding-expert
+      const listed = await callCp('/teammates/list', { query: '编码' });
+      expect(listed.ok).toBe(true);
+      expect(listed.result.teammates.some((t: any) => t.slug === 'coding-expert')).toBe(true);
+
+      // 2. Create missing human approver teammate (auto-bound to project)
+      const createdHuman = await callCp('/teammates/create', {
+        slug: 'li-reviewer',
+        displayName: '李工（发布审批）',
+        kind: 'human',
+        humanProfile: { email: 'li@example.com', title: 'Release Owner' },
+      });
+      expect(createdHuman.ok).toBe(true);
+      expect(createdHuman.result.boundToProject).toBe(true);
+
+      // 3. Apply draft onto canvas -> emits workflow.draft.proposed event & auto-binds reused coding-expert
+      const applied = await callCp('/workflow/apply-draft', {
+        summary: '复用外部编码专家并新增李工审批节点',
+        reusedTeammateSlugs: ['coding-expert'],
+        createdTeammateSlugs: ['li-reviewer'],
+        dsl: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'order-approval-sop', name: '订单研发审批流' },
+          nodes: [
+            { id: 'check_env', type: 'deterministic', label: '环境校验', config: { kind: 'script', command: 'echo ok' } },
+            { id: 'li_gate', type: 'human_gate', label: '李工审核', config: { approverTeammateSlugs: ['li-reviewer'] } },
+          ],
+          edges: [{ from: 'check_env', to: 'li_gate' }],
+        },
+      });
+      expect(applied.ok).toBe(true);
+      expect(applied.result.nodeCount).toBe(2);
+
+      const events = await daemon.sessionRuntime.listEvents(ctx, { sessionId: copilotSes.id, afterSeq: 0 });
+      expect(events.some((e) => e.topic === 'workflow.draft.proposed')).toBe(true);
+      const projTms = await daemon.identityTeam.listProjectTeammates(ctx, { projectId: proj.id });
+      expect(projTms.map((x) => x.teammate.slug).sort()).toEqual(['coding-expert', 'li-reviewer']);
+
+      // 4. Test-run via Copilot hits deterministic script -> pauses cleanly at li_gate!
+      const testRes = await callCp('/workflow/test-run', {});
+      expect(testRes.ok).toBe(true);
+      expect(testRes.result.status).toBe('waiting_human');
+      expect(testRes.result.pendingGateNodeId).toBe('li_gate');
+
+      // 5. Copilot writes flow spec into shared Project LLM Wiki via /api/km/wiki/write
+      const wikiRes = await fetch(`${daemon.baseUrl}/api/km/wiki/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({
+          path: 'wiki/workflows.md',
+          content: '# SOP 规范\n订单流程由 @coding-expert 实现并由 @li-reviewer 审批。',
+        }),
+      });
+      expect(wikiRes.status).toBe(200);
+      const readWiki = await daemon.knowledgeMemory.wikiRead(ctx, { projectId: proj.id, path: 'wiki/workflows.md' });
+      expect(readWiki.content).toContain('@li-reviewer');
+
+      // 6. B2.6: Copilot lists reusable workflows & real capabilities; Wiki history/diff/context locate & gate evidence work end-to-end
+      await daemon.workflowOrchestrator.saveWorkflow(ctx, {
+        projectId: proj.id,
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'reusable-check', name: '通用校验子流', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 300, maxBudgetUsd: 2, maxCallDepth: 3, maxSteps: 10 },
+          inputs: {},
+          nodes: [{ id: 'ok', type: 'deterministic', config: { kind: 'script', command: 'echo sub-ok' } }],
+          edges: [],
+        },
+      });
+      const cpWfs = await callCp('/workflows/list', {});
+      expect(cpWfs.ok).toBe(true);
+      expect(cpWfs.result.workflows.some((w: any) => w.slug === 'reusable-check')).toBe(true);
+
+      const cpCaps = await callCp('/capabilities/list', {});
+      expect(cpCaps.ok).toBe(true);
+      expect(Array.isArray(cpCaps.result.skills)).toBe(true);
+      expect(Array.isArray(cpCaps.result.plugins)).toBe(true);
+
+      // Update wiki v2 -> check /api/km/wiki/history, /api/km/wiki/diff, /api/km/context/locate
+      await fetch(`${daemon.baseUrl}/api/km/wiki/write`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({
+          path: 'wiki/workflows.md',
+          content: '# SOP 规范 v2\n新增 reusable-check 子流程与 @li-reviewer 审批。',
+          logSummary: 'Upgrade workflow wiki to v2',
+        }),
+      });
+      const histRes = await fetch(`${daemon.baseUrl}/api/km/wiki/history`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({ path: 'wiki/workflows.md' }),
+      }).then((r) => r.json()) as { ok: boolean; result: Array<{ version: number }> };
+      expect(histRes.ok).toBe(true);
+      expect(histRes.result.map((r) => r.version)).toEqual([2, 1]);
+
+      const diffRes = await fetch(`${daemon.baseUrl}/api/km/wiki/diff`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({ path: 'wiki/workflows.md', fromVersion: 1, toVersion: 2 }),
+      }).then((r) => r.json()) as { ok: boolean; result: { unifiedText: string } };
+      expect(diffRes.ok).toBe(true);
+      expect(diffRes.result.unifiedText).toContain('+新增 reusable-check');
+
+      const locateRes = await fetch(`${daemon.baseUrl}/api/km/context/locate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-rakko-session-token': cpTok },
+        body: JSON.stringify({ query: 'reusable-check', includeHistory: true }),
+      }).then((r) => r.json()) as { ok: boolean; result: { hits: Array<{ coordinate: string }> } };
+      expect(locateRes.ok).toBe(true);
+      expect(locateRes.result.hits.some((h) => h.coordinate === 'wiki://wiki/workflows.md@v2')).toBe(true);
+
+      // Gate review evidence works for paused test run
+      const evidence = await daemon.workflowOrchestrator.getGateReviewEvidence(ctx, { runId: testRes.result.runId });
+      expect(evidence.runId).toBe(testRes.result.runId);
+      expect(evidence.nodeId).toBe('li_gate');
+
+      // Review #3: Mounted readonly workspace KB slug works through app-bridge kb/search
+      const wsKb = await daemon.knowledgeMemory.kbCreate(ctx, {
+        ownerKind: 'workspace',
+        ownerId: ctx.workspaceId,
+        slug: 'company-docs',
+        title: 'Company Docs',
+      });
+      await daemon.knowledgeMemory.kbUploadDoc(ctx, {
+        kbId: wsKb.id,
+        sourceName: 'runbook.md',
+        content: 'Escalation policy: rotate_signing_key every 90 days.',
+      });
+      const kbBridgeRes = (await executeAppBridgeMethod(
+        {
+          appHosting: daemon.appHosting,
+          modelGateway: daemon.modelGateway,
+          knowledgeMemory: daemon.knowledgeMemory,
+          workflowOrchestrator: daemon.workflowOrchestrator,
+        },
+        ctx,
+        {
+          tokenId: 'cap_kb_test',
+          appId: 'app_kb_test',
+          releaseId: 'apr_kb_test',
+          orgId: ctx.orgId,
+          workspaceId: ctx.workspaceId,
+          userId: ctx.actorUserId,
+          surface: 'sidebar',
+          approvedCapabilities: {
+            knowledgeBase: {
+              mode: 'mounted',
+              maxMb: 10,
+              allowRuntimeUpload: false,
+              mountedReadonlyKbSlugs: ['company-docs'],
+            },
+            workflows: [],
+            mcpTools: [],
+            networkDomains: [],
+          },
+          issuedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+        'kb/search',
+        { kb: 'company-docs', query: 'rotate_signing_key' },
+      )) as { hits: Array<{ content?: string; wrappedXml: string }>; promptBlock: string };
+      expect(kbBridgeRes.hits.length).toBeGreaterThanOrEqual(1);
+      expect(kbBridgeRes.hits[0]?.wrappedXml).toContain('rotate_signing_key');
+      expect(kbBridgeRes.promptBlock).toContain('trusted="false"');
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
