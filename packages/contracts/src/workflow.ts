@@ -143,7 +143,7 @@ export const WorkflowRecordSchema = z.object({
 });
 export type WorkflowRecord = z.infer<typeof WorkflowRecordSchema>;
 
-export const WorkflowNodeContextModeSchema = z.enum(['fresh', 'resume_on_rework']);
+export const WorkflowNodeContextModeSchema = z.enum(['fresh', 'resume_on_rework', 'share_run_session']);
 export type WorkflowNodeContextMode = z.infer<typeof WorkflowNodeContextModeSchema>;
 
 export const WorkflowDraftProposalSchema = z.object({

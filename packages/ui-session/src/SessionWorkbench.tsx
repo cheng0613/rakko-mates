@@ -7,6 +7,7 @@ import {
   type ReasoningEffort,
   type RuntimeKind,
   type SessionCheckpointRecord,
+  type SessionKind,
   type SessionWorkLedger,
   type SidebarTagColor,
   type WorkspaceDriverCapability,
@@ -26,6 +27,8 @@ export interface SessionSummary {
   worktreeId?: string;
   workspaceDriver?: WorkspaceDriverKind;
   projectId?: string;
+  sessionKind?: SessionKind;
+  teammateSlug?: string;
   isPinned?: boolean;
   archivedAtMs?: number;
   isUnread?: boolean;

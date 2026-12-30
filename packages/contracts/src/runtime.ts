@@ -26,7 +26,7 @@ export type ProjectPreferredMode = z.infer<typeof ProjectPreferredModeSchema>;
 export const ProjectDeploymentTargetSchema = z.enum(['local', 'cloud_ready']);
 export type ProjectDeploymentTarget = z.infer<typeof ProjectDeploymentTargetSchema>;
 
-export const SessionKindSchema = z.enum(['chat', 'orca_lead', 'orca_worker', 'workflow_node', 'flow_copilot']);
+export const SessionKindSchema = z.enum(['chat', 'project_control', 'orca_lead', 'orca_worker', 'workflow_node', 'flow_copilot']);
 export type SessionKind = z.infer<typeof SessionKindSchema>;
 
 export const WorkspaceDriverKindSchema = z.enum(['local_worktree', 'docker_sandbox', 'cloud_runner', 'ssh']);
