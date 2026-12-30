@@ -786,9 +786,10 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
 
   it('Stage B2.5: enforces Flow Copilot host bridge (/api/copilot/*), Reuse-First teammates, Wiki bridge, and test-run verification', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b25-copilot-'));
+    const dataDir = path.join(tmpDir, 'data');
     const workDir = path.join(tmpDir, 'proj');
     fs.mkdirSync(workDir, { recursive: true });
-    const daemon = await createSoloDaemon({ dataDir: tmpDir });
+    const daemon = await createSoloDaemon({ dataDir });
 
     try {
       const ctx = daemon.db.createRequestContext('tr_b25_e2e');

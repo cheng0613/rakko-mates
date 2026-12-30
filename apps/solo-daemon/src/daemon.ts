@@ -111,6 +111,7 @@ import {
   type SandboxServerHandle,
 } from './app-sandbox-server.js';
 import { SoloDatabase, type StoredSessionEvent } from './db.js';
+import { runSoloBackup } from './ops-cli.js';
 
 export interface SoloDaemonOptions {
   dataDir?: string;
@@ -334,6 +335,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const workspaceNode = createWorkspaceNodeService({
     repository: workspaceNodeRepo,
     worktreesRoot,
+    ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
     piRuntimeRootResolver: () => {
       try {
         return piRuntimeManager.resolve().installRoot;
@@ -343,6 +345,12 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     },
   });
   registerWorkspaceNodeEndpoints(registry, workspaceNode);
+  registry.register('workspace-node', 'runBackup', async () => {
+    if (!opts.dataDir) {
+      throw new RakkoError('INVALID_PARAMS', 'Backup is only available when running with a persistent dataDir');
+    }
+    return runSoloBackup({ dataDir: opts.dataDir });
+  });
 
   const appArtifactsRoot = opts.dataDir
     ? path.join(opts.dataDir, 'artifacts')

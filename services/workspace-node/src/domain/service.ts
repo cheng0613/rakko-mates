@@ -1,25 +1,33 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ID_PREFIXES,
   RakkoError,
   SidebarTagColorSchema,
+  UpdateWorkspaceStorageSettingsInputSchema,
   createPrefixedId,
   type ProjectDeploymentTarget,
   type ProjectPreferredMode,
   type ProjectSourceKind,
   type RequestContext,
   type SidebarTagColor,
+  type UpdateWorkspaceStorageSettingsInput,
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
+  type WorkspaceStorageOverview,
+  type WorktreeLocationMode,
 } from '@rakko/contracts';
 import type { ServiceRegistry } from '@rakko/service-kit';
 import { WorkspaceNodeRepository, type ProjectRecord, type WorktreeRecord } from '../db/repository.js';
 import {
   createGitWorkspaceSnapshot,
   createGitWorktree,
+  ensureGitInfoExclude,
+  generateReadableWorktreeSlug,
   getGitWorktreeDiff,
+  initLocalGitRepo,
   listWorkspaceDirectory,
   mergeGitWorktree,
   probeGitRepo,
@@ -49,6 +57,8 @@ import {
 export interface WorkspaceNodeServiceDeps {
   repository: WorkspaceNodeRepository;
   worktreesRoot: string;
+  dataDir?: string;
+  defaultProjectsDir?: string;
   piRuntimeRootResolver?: () => string | null;
   localNodeId?: string;
   ptyManager?: PtyManager;
@@ -67,6 +77,8 @@ export interface RegisterProjectInput {
   nodeId?: string;
   name?: string;
   cloneNow?: boolean;
+  createUnderDefaultRoot?: boolean;
+  autoGitInit?: boolean;
 }
 
 export interface UpdateProjectInput {
@@ -124,6 +136,9 @@ export interface WorkspaceNodeService {
   readonly localNodeId: string;
   listNodes(ctx: RequestContext): Promise<Array<{ nodeId: string; kind: 'local'; ownership: 'personal'; status: 'online' }>>;
   getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
+  getStorageOverview(ctx: RequestContext): Promise<WorkspaceStorageOverview>;
+  updateStorageSettings(ctx: RequestContext, input: UpdateWorkspaceStorageSettingsInput): Promise<WorkspaceStorageOverview>;
+  allocateTaskWorkspace(ctx: RequestContext, input?: { titleHint?: string }): Promise<{ workingDir: string; isolated: true }>;
   listProjects(ctx: RequestContext): Promise<ProjectRecord[]>;
   registerProject(ctx: RequestContext, input: RegisterProjectInput): Promise<ProjectRecord>;
   updateProject(ctx: RequestContext, input: UpdateProjectInput): Promise<ProjectRecord>;
@@ -157,11 +172,142 @@ export interface WorkspaceNodeService {
   close(): Promise<void>;
 }
 
+function normalizeComparePath(p: string): string {
+  const resolved = path.resolve(p).replaceAll('\\', '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrChildPath(candidate: string, base: string): boolean {
+  const c = normalizeComparePath(candidate);
+  const b = normalizeComparePath(base);
+  return c === b || c.startsWith(`${b}/`);
+}
+
+function assertNotProtectedHostDir(candidatePath: string, appDataDir: string | undefined, traceId?: string): void {
+  if (!appDataDir) return;
+  const absCand = path.resolve(candidatePath);
+  const absData = path.resolve(appDataDir);
+  if (isSameOrChildPath(absCand, absData) || isSameOrChildPath(absData, absCand)) {
+    throw new RakkoError(
+      'FORBIDDEN',
+      `Directory "${absCand}" overlaps with Rakko Mates host data directory ("${absData}") and cannot be used as a project workspace.`,
+      ...(traceId ? [{ traceId }] : []),
+    );
+  }
+}
+
+function slugifyFolderName(raw: string | undefined, fallbackPrefix = 'project'): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return cleaned || `${fallbackPrefix}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function allocateUniqueSubdir(parentDir: string, baseSlug: string): string {
+  fs.mkdirSync(parentDir, { recursive: true });
+  let candidate = path.join(parentDir, baseSlug);
+  let idx = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(parentDir, `${baseSlug}-${idx}`);
+    idx += 1;
+  }
+  fs.mkdirSync(candidate, { recursive: true });
+  return candidate;
+}
+
+function computeDirectoryBytes(rootDir: string, maxDepth = 5): number {
+  if (!fs.existsSync(rootDir)) return 0;
+  let total = 0;
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === 'node_modules' || ent.name === '.git') continue;
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        try {
+          total += fs.statSync(full).size;
+        } catch {
+          // Ignore transient locks
+        }
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return total;
+}
+
+interface StoredWorkspaceStoragePrefs {
+  defaultProjectsDir?: string;
+  worktreeLocationMode?: WorktreeLocationMode;
+  autoGitInitNewProjects?: boolean;
+}
+
 export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): WorkspaceNodeService {
   const { repository, worktreesRoot, piRuntimeRootResolver } = deps;
+  const appDataDir = deps.dataDir ? path.resolve(deps.dataDir) : path.dirname(path.resolve(worktreesRoot));
+  const fallbackProjectsDir = deps.defaultProjectsDir
+    ? path.resolve(deps.defaultProjectsDir)
+    : path.join(os.homedir(), 'RakkoProjects');
   const ptyManager = deps.ptyManager ?? new PtyManager();
   const localNodeId = deps.localNodeId ?? createPrefixedId(ID_PREFIXES.node);
   const ephemeralContainers = new Set<string>();
+
+  const readStorageSettings = (workspaceId: string): {
+    defaultProjectsDir: string;
+    tasksScratchDir: string;
+    worktreeLocationMode: WorktreeLocationMode;
+    autoGitInitNewProjects: boolean;
+  } => {
+    const saved = repository.getSetting<StoredWorkspaceStoragePrefs>(workspaceId, 'storage_prefs') ?? {};
+    const defaultProjectsDir = path
+      .resolve(saved.defaultProjectsDir?.trim() || fallbackProjectsDir)
+      .replaceAll('\\', '/');
+    const tasksScratchDir = path.join(defaultProjectsDir, '_tasks').replaceAll('\\', '/');
+    const worktreeLocationMode: WorktreeLocationMode =
+      saved.worktreeLocationMode === 'app_data' ? 'app_data' : 'project_local';
+    const autoGitInitNewProjects = saved.autoGitInitNewProjects !== false;
+    return { defaultProjectsDir, tasksScratchDir, worktreeLocationMode, autoGitInitNewProjects };
+  };
+
+  const buildStorageOverview = (workspaceId: string): WorkspaceStorageOverview => {
+    const settings = readStorageSettings(workspaceId);
+    const dbFile = path.join(appDataDir, 'solo.sqlite');
+    const dbWal = path.join(appDataDir, 'solo.sqlite-wal');
+    let dbBytes = 0;
+    for (const f of [dbFile, dbWal]) {
+      if (fs.existsSync(f)) {
+        try {
+          dbBytes += fs.statSync(f).size;
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    const assetsBytes = computeDirectoryBytes(path.join(appDataDir, 'project-assets'));
+    const worktreesBytes = computeDirectoryBytes(worktreesRoot);
+    const runtimesBytes = computeDirectoryBytes(path.join(appDataDir, 'runtimes'));
+    const totalBytes = dbBytes + assetsBytes + worktreesBytes + runtimesBytes;
+    return {
+      defaultProjectsDir: settings.defaultProjectsDir,
+      tasksScratchDir: settings.tasksScratchDir,
+      appDataDir: appDataDir.replaceAll('\\', '/'),
+      worktreeLocationMode: settings.worktreeLocationMode,
+      autoGitInitNewProjects: settings.autoGitInitNewProjects,
+      usage: { dbBytes, assetsBytes, worktreesBytes, runtimesBytes, totalBytes },
+    };
+  };
 
   const service: WorkspaceNodeService = {
     repository,
@@ -174,6 +320,37 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
     async getDriverCapabilities(_ctx, input) {
       return listWorkspaceDriverCapabilities(Boolean(input?.forceRefresh));
+    },
+
+    async getStorageOverview(ctx) {
+      return buildStorageOverview(ctx.workspaceId);
+    },
+
+    async updateStorageSettings(ctx, rawInput) {
+      const input = UpdateWorkspaceStorageSettingsInputSchema.parse(rawInput);
+      const current = repository.getSetting<StoredWorkspaceStoragePrefs>(ctx.workspaceId, 'storage_prefs') ?? {};
+      const next: StoredWorkspaceStoragePrefs = { ...current };
+      if (input.defaultProjectsDir !== undefined) {
+        const absDir = path.resolve(input.defaultProjectsDir.trim());
+        assertNotProtectedHostDir(absDir, deps.dataDir, ctx.traceId);
+        fs.mkdirSync(absDir, { recursive: true });
+        next.defaultProjectsDir = absDir.replaceAll('\\', '/');
+      }
+      if (input.worktreeLocationMode !== undefined) {
+        next.worktreeLocationMode = input.worktreeLocationMode;
+      }
+      if (input.autoGitInitNewProjects !== undefined) {
+        next.autoGitInitNewProjects = input.autoGitInitNewProjects;
+      }
+      repository.setSetting(ctx.workspaceId, 'storage_prefs', next);
+      return buildStorageOverview(ctx.workspaceId);
+    },
+
+    async allocateTaskWorkspace(ctx, input) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      const slug = slugifyFolderName(input?.titleHint, 'task');
+      const dir = allocateUniqueSubdir(settings.tasksScratchDir, `${slug}-${crypto.randomBytes(2).toString('hex')}`);
+      return { workingDir: dir.replaceAll('\\', '/'), isolated: true };
     },
 
     async listProjects(ctx) {
@@ -223,14 +400,30 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         });
       }
 
-      if (!input.rootPath?.trim()) {
-        throw new RakkoError('INVALID_PARAMS', 'Local project requires rootPath');
+      const settings = readStorageSettings(ctx.workspaceId);
+      const rawRoot = input.rootPath?.trim() ?? '';
+      const shouldAutoCreate = input.createUnderDefaultRoot === true || !rawRoot || rawRoot === '.';
+      let absRoot: string;
+      let autoInitializedGit = false;
+      if (shouldAutoCreate) {
+        const folderSlug = slugifyFolderName(input.name, 'project');
+        absRoot = allocateUniqueSubdir(settings.defaultProjectsDir, folderSlug);
+        const wantGitInit = input.autoGitInit ?? settings.autoGitInitNewProjects;
+        if (wantGitInit && !probeGitRepo(absRoot).isGit) {
+          initLocalGitRepo(absRoot, input.name?.trim() || folderSlug);
+          autoInitializedGit = true;
+        }
+      } else {
+        absRoot = path.resolve(rawRoot);
+        assertNotProtectedHostDir(absRoot, deps.dataDir, ctx.traceId);
+        if (!fs.existsSync(absRoot)) {
+          fs.mkdirSync(absRoot, { recursive: true });
+        }
       }
-      const absRoot = path.resolve(input.rootPath);
       const probe = probeGitRepo(absRoot);
       const name = input.name?.trim() || path.basename(absRoot) || absRoot;
       const optionalRepoUrl = input.repoUrl?.trim() ? normalizeGitRepoUrl(input.repoUrl.trim()) : undefined;
-      const defaultBranch = input.defaultBranch?.trim() || probe.defaultBranch;
+      const defaultBranch = input.defaultBranch?.trim() || probe.defaultBranch || (autoInitializedGit ? 'main' : undefined);
       return repository.upsertProject({
         workspaceId: ctx.workspaceId,
         name,
@@ -393,13 +586,22 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       }
 
       const driver: WorkspaceDriverKind = input.driver ?? 'local_worktree';
+      const settings = readStorageSettings(ctx.workspaceId);
       const mainRoot = resolveMainRepoRoot(input.repoRoot);
       const repoHash = crypto.createHash('sha256').update(mainRoot).digest('hex').slice(0, 8);
       const teamShort = (input.teamShortId ?? 'solo').replace(/[^a-zA-Z0-9_-]/g, '');
-      const label = (input.workerLabel ?? 'dev').replace(/[^a-zA-Z0-9_-]/g, '');
-      const suffix = crypto.randomBytes(2).toString('hex');
-      const branch = input.branch ?? `rakko/${teamShort}/${label}-${suffix}`;
-      const wtPath = path.join(worktreesRoot, driver === 'docker_sandbox' ? 'sandboxes' : '', repoHash, teamShort, `${label}-${suffix}`);
+      const readableSlug = generateReadableWorktreeSlug(input.workerLabel);
+      const branch =
+        input.branch ??
+        (teamShort === 'solo' ? `rakko/${readableSlug}` : `rakko/${teamShort}/${readableSlug}`);
+
+      let wtPath: string;
+      if (driver === 'local_worktree' && settings.worktreeLocationMode === 'project_local') {
+        ensureGitInfoExclude(mainRoot, '.rakko-worktrees/');
+        wtPath = path.join(mainRoot, '.rakko-worktrees', readableSlug);
+      } else {
+        wtPath = path.join(worktreesRoot, driver === 'docker_sandbox' ? 'sandboxes' : '', repoHash, teamShort, readableSlug);
+      }
 
       // Docker sandboxes use a self-contained Git clone (no Windows-absolute .gitdir pointer) so git works natively inside Linux containers.
       const created =
@@ -421,7 +623,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
       let containerAgentDir: string | undefined;
       if (driver === 'docker_sandbox') {
         containerAgentDir = path
-          .join(worktreesRoot, 'agent-homes', `${repoHash}-${teamShort}-${label}-${suffix}`)
+          .join(worktreesRoot, 'agent-homes', `${repoHash}-${teamShort}-${readableSlug}`)
           .replaceAll('\\', '/');
         const piRoot = piRuntimeRootResolver?.() ?? undefined;
         try {
@@ -429,7 +631,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
             hostWorktreePath: created.worktreePath,
             hostAgentDirPath: containerAgentDir,
             ...(piRoot ? { hostPiRuntimeRoot: piRoot } : {}),
-            label: `${teamShort}-${label}`,
+            label: `${teamShort}-${readableSlug}`,
             orgId: ctx.orgId,
             workspaceId: ctx.workspaceId,
           }).containerId;
@@ -560,6 +762,13 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   registry.register('workspace-node', 'listNodes', (ctx) => service.listNodes(ctx));
   registry.register('workspace-node', 'getDriverCapabilities', (ctx, i) =>
     service.getDriverCapabilities(ctx, i as { forceRefresh?: boolean } | undefined),
+  );
+  registry.register('workspace-node', 'getStorageOverview', (ctx) => service.getStorageOverview(ctx));
+  registry.register('workspace-node', 'updateStorageSettings', (ctx, i) =>
+    service.updateStorageSettings(ctx, i as UpdateWorkspaceStorageSettingsInput),
+  );
+  registry.register('workspace-node', 'allocateTaskWorkspace', (ctx, i) =>
+    service.allocateTaskWorkspace(ctx, i as { titleHint?: string } | undefined),
   );
   registry.register('workspace-node', 'listProjects', (ctx) => service.listProjects(ctx));
   registry.register('workspace-node', 'registerProject', (ctx, i) =>

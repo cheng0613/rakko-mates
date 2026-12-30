@@ -4,9 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   DARK_TOKENS,
+  DESIGN_SYSTEM_MOTION_TOKENS,
   DESIGN_SYSTEM_SIZE_TOKENS,
   DESIGN_SYSTEM_TOKENS,
   LIGHT_TOKENS,
+  MOTION_TOKENS,
   SIZE_TOKENS,
   buildThemeCss,
 } from './index.js';
@@ -14,15 +16,19 @@ import {
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('@rakko/design-system', () => {
-  it('defines matching Light/Dark values for all 45 color tokens and all 43 size tokens', () => {
-    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(45);
-    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(43);
+  it('defines matching Light/Dark values for all 49 color tokens, 48 size tokens, and 6 motion tokens', () => {
+    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(49);
+    expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(48);
+    expect(DESIGN_SYSTEM_MOTION_TOKENS).toHaveLength(6);
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(LIGHT_TOKENS[token]).toBeTruthy();
       expect(DARK_TOKENS[token]).toBeTruthy();
     }
     for (const token of DESIGN_SYSTEM_SIZE_TOKENS) {
       expect(SIZE_TOKENS[token]).toBeTruthy();
+    }
+    for (const token of DESIGN_SYSTEM_MOTION_TOKENS) {
+      expect(MOTION_TOKENS[token]).toBeTruthy();
     }
     const css = buildThemeCss();
     expect(css).toContain('[data-theme="light"]');
@@ -34,12 +40,19 @@ describe('@rakko/design-system', () => {
     expect(css).toContain('--font-size-base: 14px;');
     expect(css).toContain('--size-topbar-h: 44px;');
     expect(css).toContain('--size-rp-w: 360px;');
+    expect(css).toContain('--motion-transition-switch: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);');
+    expect(css).toContain('--tooltip-bg: #383A42;');
+    expect(css).toContain('--radius-tooltip: 12px;');
+    expect(css).toContain('--motion-transition-tooltip:');
   });
 
   it('keeps static tokens.css strictly in sync with TS token definitions', () => {
     const tokensCss = fs.readFileSync(path.join(pkgRoot, 'tokens.css'), 'utf8');
     for (const token of DESIGN_SYSTEM_SIZE_TOKENS) {
       expect(tokensCss).toContain(`${token}: ${SIZE_TOKENS[token]};`);
+    }
+    for (const token of DESIGN_SYSTEM_MOTION_TOKENS) {
+      expect(tokensCss).toContain(`${token}: ${MOTION_TOKENS[token]};`);
     }
     for (const token of DESIGN_SYSTEM_TOKENS) {
       expect(tokensCss).toContain(`${token}: ${LIGHT_TOKENS[token]};`);

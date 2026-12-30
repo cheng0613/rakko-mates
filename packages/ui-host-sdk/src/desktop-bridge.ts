@@ -4,6 +4,7 @@ import type {
   DesktopDeepLinkTarget,
   DesktopNotificationPayload,
   DesktopPreferences,
+  DesktopRelocateDataDirResult,
   DesktopRuntimeSlotInfo,
   DesktopUpdateStatus,
   LocalNodeRegistrationConfig,
@@ -42,6 +43,8 @@ export interface DesktopBridge {
   pickDirectory(opts?: { title?: string; defaultPath?: string }): Promise<string | null>;
   pickFiles(opts?: { title?: string; defaultPath?: string; multi?: boolean }): Promise<string[]>;
   openExternal(url: string): Promise<boolean>;
+  openPathInExplorer(targetPath: string): Promise<boolean>;
+  relocateDataDir(input: { targetDir: string; mode: 'migrate' | 'switch' }): Promise<DesktopRelocateDataDirResult>;
 
   // Native OS notifications, tray badge & global hotkeys (C1-02)
   notify(payload: DesktopNotificationPayload): Promise<{ delivered: boolean }>;

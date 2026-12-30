@@ -18,6 +18,8 @@ const bridge: DesktopBridge = {
   pickDirectory: (opts) => ipcRenderer.invoke('desktop:pickDirectory', opts),
   pickFiles: (opts) => ipcRenderer.invoke('desktop:pickFiles', opts),
   openExternal: (url) => ipcRenderer.invoke('desktop:openExternal', url),
+  openPathInExplorer: (targetPath: string) => ipcRenderer.invoke('desktop:openPathInExplorer', targetPath),
+  relocateDataDir: (input) => ipcRenderer.invoke('desktop:relocateDataDir', input),
 
   notify: (payload: DesktopNotificationPayload) => ipcRenderer.invoke('desktop:notify', payload),
   setTrayBadge: (input) => ipcRenderer.invoke('desktop:setTrayBadge', input),

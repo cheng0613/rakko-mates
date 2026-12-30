@@ -1,6 +1,6 @@
 # `rakko-mates` UI 设计宪法（DESIGN.md）
 
-> **文档版本**：`v1.1` · **更新日期**：`2026-12-28` · **状态**：`Active`（含 Cindy 风格双主题语义 Token 与 Size Token 正本）  
+> **文档版本**：`v1.2` · **更新日期**：`2026-12-30` · **状态**：`Active`（默认主题切换为 Cindy Atom One 浅色/深色双主题语义 Token 与 Size Token 正本）  
 > **定位**：向 `makecindy/cindy` 看齐的极简、专业、任务导向界面规范。所有修改 `packages/design-system`、`packages/ui-*`、`apps/web`、`apps/desktop` 与 `apps/standalone-shell` 的开发者及 AI 会话，动手前必须先读本文件。  
 > **关联架构**：[docs/specs/06-web-workbench-ux.md](../specs/06-web-workbench-ux.md)
 
@@ -17,31 +17,31 @@
 
 ## 2. 双主题语义 Token 正本（`packages/design-system`）
 
-| 语义角色 | CSS 变量 | Light（暖纸扁平） | Dark（暖炭护眼） | 使用场景 |
+| 语义角色 | CSS 变量 | Light（Atom One Light） | Dark（Atom One Dark） | 使用场景 |
 | --- | --- | --- | --- | --- |
-| **主画布底色** | `--surface` | `#F7F6F2` | `#141413` | 中央对话流、Orca 分屏主区、详情画布 |
-| **次级表面（左栏）** | `--surface-subtle` | `#F2F1EC` | `#111110` | 左侧任务导航栏、分段开关底、表头 |
-| **右侧栏底色** | `--surface-panel` | `#F8F7F4` | `#161615` | 右侧多标签检查栏与托管应用容器底 |
-| **抬升浮层** | `--surface-elevated` | `#FFFFFF` | `#1D1D1B` | 底部输入框、用户气泡、步骤卡、Popovers、审批浮卡 |
-| **悬浮态** | `--surface-hover` | `#EAE8E1` | `#252522` | 侧栏列表项 Hover、胶囊按钮 Hover |
-| **选中态底色** | `--surface-selected` | `#FFFFFF` | `#232320` | 当前激活任务卡片、当前 Tab |
-| **代码/芯片底色** | `--surface-code` / `--surface-chip` | `#EFEDE7` / `#F0EEE8` | `#242421` / `#22221F` | 行内代码、路径胶囊、轻量状态标签 |
-| **默认/强边框** | `--border-default` / `--border-strong` | `#E5E3DC` / `#D6D3C9` | `#2B2B27` / `#3A3A35` | 分区 `1px` 分隔线、输入框描边、悬停态边框 |
-| **弱分割线** | `--border-subtle` | `#ECEAE3` | `#22221F` | 列表内部弱分割、消息元信息分隔 |
-| **强焦点描边** | `--border-focus` | `#1F1E1C` | `#E7E5DE` | 键盘焦点环、输入框聚焦态 |
-| **主文本** | `--text-primary` | `#1F1E1C` | `#F2F1EC` | 标题、正文、用户输入、关键结论 |
-| **说明文本** | `--text-description` | `#4B4944` | `#C9C7BF` | 段落补充说明、审批详情 |
-| **次要文本** | `--text-secondary` | `#737069` | `#95938B` | 侧栏导航项、胶囊文字、次级标签 |
-| **弱提示文本** | `--text-tertiary` | `#9B9890` | `#6C6A63` | 时间戳、Token 统计、分组小标题 |
-| **占位符** | `--text-placeholder` | `#A9A69E` | `#5B5953` | 输入框 Placeholder |
-| **主墨色实底** | `--ink-solid` / `--ink-on-solid` | `#26292E` / `#FFFFFF` | `#F2F1EC` / `#141413` | 圆形发送按钮、主提交按钮、引擎轨激活态 |
-| **品牌主色** | `--accent` / `--accent-soft` | `#3B82F6` / `#DBEAFE` | `#60A5FA` / `#1E3A5F` | 推理强度滑块、克制高亮 |
-| **成功语义** | `--status-success` / `-soft` | `#18794E` / `#ECF8F2` | `#4ADE80` / `#132A1E` | `done`、测试通过、沙箱运行中 |
-| **警告语义** | `--status-warning` / `-soft` | `#A16207` / `#FEF8E8` | `#FBBF24` / `#2A2212` | 等待审批、提醒浮条、draft 通道 |
-| **危险语义** | `--status-danger` / `-soft` | `#B91C1C` / `#FEF2F2` | `#F87171` / `#2F1616` | 高危操作审批、熔断错误、一键吊销 |
-| **运行态与旋转光晕** | `--running-amber` / `--halo-c1..c4` | `#D96B27` / 蓝紫流光 | `#F59E56` / 亮蓝紫流光 | 对话框上方「运行中...」、顺时针旋转光晕停止按钮 |
-| **品牌点与 7 色标签** | `--brand-dot` / `--tag-{red,orange,yellow,green,blue,purple,terracotta}` | 暖纸 7 色标签 | 暗色高可读 7 色 | 新建页品牌字标句点、会话/项目彩色圆点标签 |
-| **浮层阴影** | `--shadow-card` / `--shadow-composer` / `--shadow-menu` | 克制极浅暖影 | 深墨柔影 | 浮卡、输入容器、Dropdown / Popover |
+| **主画布底色** | `--surface` | `#FAFAFA` | `#282C34` | 中央对话流、Orca 分屏主区、设置与详情画布 |
+| **次级表面（左栏）** | `--surface-subtle` | `#F0F0F1` | `#21252B` | 左侧任务导航栏、分段开关底、表头 |
+| **右侧栏底色** | `--surface-panel` | `#F4F5F6` | `#242830` | 右侧多标签检查栏与托管应用容器底 |
+| **抬升浮层** | `--surface-elevated` | `#FFFFFF` | `#2F343E` | 底部输入框、用户气泡、步骤卡、Popovers、审批浮卡 |
+| **悬浮态** | `--surface-hover` | `#E5E5E6` | `#353B45` | 侧栏列表项 Hover、胶囊按钮 Hover |
+| **选中态底色** | `--surface-selected` | `#FFFFFF` | `#323842` | 当前激活任务卡片、当前 Tab |
+| **代码/芯片底色** | `--surface-code` / `--surface-chip` | `#ECECED` / `#EAEAEB` | `#21252B` / `#333842` | 行内代码、路径胶囊、轻量状态标签 |
+| **默认/强边框** | `--border-default` / `--border-strong` | `#DBDBDC` / `#C7C7C9` | `#3A3F4B` / `#4B5263` | 分区 `1px` 分隔线、输入框描边、悬停态边框 |
+| **弱分割线** | `--border-subtle` | `#E7E7E8` | `#313640` | 列表内部弱分割、消息元信息分隔 |
+| **强焦点描边** | `--border-focus` | `#4078F2` | `#61AFEF` | 键盘焦点环、输入框聚焦态 |
+| **主文本** | `--text-primary` | `#383A42` | `#DCDFE4` | 标题、正文、用户输入、关键结论 |
+| **说明文本** | `--text-description` | `#4F525D` | `#ABB2BF` | 段落补充说明、审批详情 |
+| **次要文本** | `--text-secondary` | `#696C77` | `#8B92A0` | 侧栏导航项、胶囊文字、次级标签 |
+| **弱提示文本** | `--text-tertiary` | `#8E919C` | `#676E7D` | 时间戳、Token 统计、分组小标题 |
+| **占位符** | `--text-placeholder` | `#A0A1A7` | `#5C6370` | 输入框 Placeholder |
+| **主墨色实底** | `--ink-solid` / `--ink-on-solid` | `#383A42` / `#FFFFFF` | `#DCDFE4` / `#21252B` | 圆形发送按钮、主提交按钮、引擎轨激活态 |
+| **品牌主色** | `--accent` / `--accent-soft` | `#4078F2` / `#E8F0FE` | `#61AFEF` / `#25374D` | 推理强度滑块、开关与克制高亮 |
+| **成功语义** | `--status-success` / `-soft` | `#50A14F` / `#ECF7EC` | `#98C379` / `#243528` | `done`、测试通过、沙箱运行中 |
+| **警告语义** | `--status-warning` / `-soft` | `#C18401` / `#FDF6E3` | `#E5C07B` / `#383224` | 等待审批、提醒浮条、draft 通道 |
+| **危险语义** | `--status-danger` / `-soft` | `#E45649` / `#FDECEC` | `#E06C75` / `#3C262B` | 高危操作审批、熔断错误、一键吊销 |
+| **运行态与旋转光晕** | `--running-amber` / `--halo-c1..c4` | `#C87A19` / Atom One 青蓝紫红 | `#D19A66` / Atom One 暗色流光 | 对话框上方「运行中...」、顺时针旋转光晕停止按钮 |
+| **品牌点与 7 色标签** | `--brand-dot` / `--tag-{red,orange,yellow,green,blue,purple,terracotta}` | Atom One Light 7 色 | Atom One Dark 7 色 | 新建页品牌字标句点、会话/项目彩色圆点标签 |
+| **浮层阴影** | `--shadow-card` / `--shadow-composer` / `--shadow-menu` | 克制极浅冷灰影 | 深炭柔影 | 浮卡、输入容器、Dropdown / Popover |
 
 > **禁令**：严禁用 `opacity: 0.6` 凑次级文字颜色，必须直接选用上述五档中性字色 Token。
 
@@ -64,9 +64,17 @@
   - `--font-size-2xs`: `10.5px`（极简图标栏快捷标签）
   - 行高：`--line-height-tight: 1.25` / `--line-height-base: 1.55` / `--line-height-prose: 1.68`
 - **布局与组件尺寸 Token**：
-  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 256px`（`210px ~ 380px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 740px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`
+  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 280px`（`210px ~ 380px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 740px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`
   - 控件高度：`--size-ctrl-xs: 24px`（上下文芯片）、`--size-ctrl-sm: 28px`（图标按钮/右侧 Tab/消息药丸/模型子钮）、`--size-ctrl-md: 30px`（标准按钮/项目行/用户头像）、`--size-ctrl-lg: 32px`（侧栏主导航/输入圆钮 `+` `🔒` `🎤` `➤`）、`--size-ctrl-input: 34px`（表单 `input/select`/钉选应用方块）、`--size-ctrl-row: 36px`（搜索框/`+` 菜单行/模型引擎轨钮）、`--size-ctrl-mini-btn: 38px`（极简栏圆钮/浮窗行/沙箱地址工具条）
-  - 圆角阶梯：`--radius-xs: 6px` / `--radius-sm: 8px` / `--radius-md: 10px` / `--radius-lg: 13px` / `--radius-xl: 14px` / `--radius-popover: 16px` / `--radius-composer: 18px` / `--radius-pill: 999px`
+  - 圆角阶梯：`--radius-xs: 6px` / `--radius-sm: 8px` / `--radius-md: 10px` / `--radius-lg: 13px` / `--radius-xl: 14px` / `--radius-popover: 16px` / `--radius-composer: 18px` / `--radius-tooltip: 12px` / `--radius-pill: 999px`
+- **悬浮提示 Tooltip Token（Cindy 深色圆角胶囊样式，无尖角箭头）**：
+  - 色彩与阴影：`--tooltip-bg`（Light `#383A42` / Dark `#1B1E24`）、`--tooltip-fg`（Light `#FAFAFA` / Dark `#ECEFF4`）、`--tooltip-border`、`--shadow-tooltip`
+  - 尺寸与动效：`--radius-tooltip: 12px`、`--tooltip-font-size: 12.5px`、`--tooltip-pad-y: 6px`、`--tooltip-pad-x: 12px`、`--tooltip-max-w: 280px`、`--motion-transition-tooltip`
+- **切换动效 Token（自动遵循 `prefers-reduced-motion: reduce`）**：
+  - `--motion-duration-fast: 160ms` / `--motion-duration-switch: 220ms` / `--motion-ease-smooth: cubic-bezier(0.22, 1, 0.36, 1)`
+  - `--motion-transition-switch: transform 220ms cubic-bezier(0.22, 1, 0.36, 1)`（分段胶囊滑块、Toggle 圆钮位移）
+  - `--motion-transition-color: color 180ms ease, background 160ms cubic-bezier(0.22, 1, 0.36, 1)`（开关底轨与激活文字过渡）
+  - `--motion-transition-tooltip: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1)`（功能/图标 Tooltip 淡入位移）
 - **数字与等宽红线**：
   - 时间、计数、百分比、金额（`$0.14`）、版本号、Diff 行数变化（`+42 -8`）一律使用**界面正文字体 + `font-variant-numeric: tabular-nums`**；
   - `font-mono` **严格限定**用于代码块、Git Diff 正文、命令输出、文件路径、URL、ULID、分支名与快捷键提示。
