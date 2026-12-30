@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import {
+  ExternalWikiRefSchema,
   ID_PREFIXES,
   KbOwnerKindSchema,
   MEMORY_INDEX_HARD_LIMIT_BYTES,
@@ -23,6 +24,7 @@ import {
   type ContextSnapshotDiff,
   type ContextSnapshotDiffItem,
   type ContextSnapshotRecord,
+  type ExternalWikiRef,
   type KbDocumentRecord,
   type KbOwnerKind,
   type KbSearchResult,
@@ -54,6 +56,7 @@ import {
   type ScheduleTriggerKind,
   type SkillDocument,
   type SkillListResult,
+  type WikiArchiveResult,
   type WikiDiffResult,
   type WikiIndexPromptBlock,
   type WikiLintIssue,
@@ -434,6 +437,19 @@ export interface KnowledgeMemoryService {
     ctx: RequestContext,
     input: { projectId: string; targetDir: string },
   ): Promise<{ exportRoot: string; pagesWritten: number; assetsManifestCount: number }>;
+  wikiReadCrossProject(
+    ctx: RequestContext,
+    input: { refs: ExternalWikiRef[]; maxChars?: number | undefined },
+  ): Promise<{ promptBlock: string; pagesLoaded: number; truncated: boolean }>;
+  wikiArchiveProject(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      projectName?: string | undefined;
+      summaryNote?: string | undefined;
+      gitHeadSha?: string | undefined;
+    },
+  ): Promise<WikiArchiveResult>;
 
   // B2.6-C: Versioned Wiki Revisions, Context Snapshots & L0/L1/L2 Locator
   wikiHistory(
@@ -497,6 +513,7 @@ export interface KnowledgeMemoryService {
       projectId: string;
       readWikiPaths: string[];
       pinnedWikiPaths: string[];
+      externalWikiRefs?: ExternalWikiRef[] | undefined;
       contextSnapshotId?: string | undefined;
       injectReworkLessons?: boolean | undefined;
       maxContextTokens?: number | undefined;
@@ -1670,42 +1687,108 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (existing) return existing;
       const now = getNowMs();
       const projTitle = input.projectName?.trim() || projectId;
-      const starterContent = [
-        `# ${projTitle} · 项目知识库总览`,
-        '',
-        '本项目下所有 AI 伙伴、SOP 节点与协作者共用此活知识库（LLM Wiki）。',
-        '',
-        '## 核心页面',
-        '- [[overview]] — 项目背景、目标与约束',
-        '- [[architecture]] — 架构设计与模块分工',
-        '- [[workflows]] — 编排 SOP 与伙伴协作规范',
-        '',
-        '## 静态资源（raw/）',
-        '所有上传的原型图、规范文档和节点产物统一以 `asset://` 形式保存在项目资产库，可直接在本 Wiki 中引用。',
-      ].join('\n');
-      const { page } = repository.upsertWikiPage({
-        workspaceId: ctx.workspaceId,
-        projectId,
-        path: 'wiki/index.md',
-        title: `${projTitle} · 知识库总览`,
-        summary: '项目 LLM Wiki 总导航页，连接各模块活文档与 raw/ 静态资产',
-        content: starterContent,
-        links: extractWikiLinks(starterContent),
-        sourceAssetUris: extractAssetUris(starterContent),
-        tags: ['index'],
-        updatedBy: ctx.actorUserId,
-        nowMs: now,
-      });
+      const starterPages: Array<{ path: string; title: string; summary: string; tags: string[]; content: string }> = [
+        {
+          path: 'wiki/index.md',
+          title: `${projTitle} · 知识库总览 (L0)`,
+          summary: 'L0 索引地图：项目宪法与 L0–L5 六层活知识库总导航',
+          tags: ['index', 'L0'],
+          content: [
+            `# ${projTitle} · 项目 LLM Wiki（6 层结构）`,
+            '',
+            '本项目所有伙伴、SOP 节点与协作者共用此活知识库。默认仅注入本索引层，按需下钻阅读。',
+            '',
+            '## L0 · 索引与地图',
+            '- [[overview]] — 项目背景、目标与核心约束',
+            '',
+            '## L1 · 原始资产（raw/）',
+            '原型图、需求文档、截图与节点产物统一以 `asset://` 只追加保存在项目资产库，不在原件上覆盖修改。',
+            '',
+            '## L2 · 领域规格与架构',
+            '- [[specs/requirements]] — 需求拆解与验收标准',
+            '- [[architecture]] — 系统架构设计与关键契约',
+            '',
+            '## L3 · 编排与经验沉淀',
+            '- [[workflows/bindings]] — 关联 SOP 流程（独立 ID）与伙伴分工',
+            '- [[lessons/rework-log]] — 人工审批打回与返工教训台账',
+            '',
+            '## L4 · 对话与运行轨迹',
+            '每次 SOP 运行终态摘要自动沉淀至 `wiki/runs/`，关键对话结论沉淀至 `wiki/sessions/`，全量操作记录见 `wiki/log.md`。',
+            '',
+            '## L5 · 快照与归档',
+            '交付里程碑与结项归档自动生成 `wiki/archive/` 总结并固化不可变 Context Snapshot，可供其他项目只读引用。',
+          ].join('\n'),
+        },
+        {
+          path: 'wiki/overview.md',
+          title: `${projTitle} · 项目概览`,
+          summary: 'L0 项目背景、目标范围、运行环境与关键约束',
+          tags: ['overview', 'L0'],
+          content: [
+            `# ${projTitle} · 项目概览`,
+            '',
+            '## 目标与背景',
+            '- 待补充：通过项目主控会话与 @伙伴 或 @流程 对话自动完善。',
+            '',
+            '## 关键约束',
+            '- 遵循项目边界与审批策略；所有静态资料归档在 `raw/` 资产区。',
+          ].join('\n'),
+        },
+        {
+          path: 'wiki/specs/requirements.md',
+          title: '需求拆解与规格约定',
+          summary: 'L2 领域规格：需求说明、验收口径与原型图资产引用',
+          tags: ['specs', 'L2'],
+          content: ['# 需求拆解与规格约定', '', '- 在此维护需求条目、接口契约与关联的 `asset://` 原型资料。'].join('\n'),
+        },
+        {
+          path: 'wiki/workflows/bindings.md',
+          title: '绑定 SOP 流程与伙伴分工',
+          summary: 'L3 编排契约：项目关联的独立 SOP 流程 ID 与伙伴职责边界',
+          tags: ['workflows', 'L3'],
+          content: ['# 绑定 SOP 流程与伙伴分工', '', '- 项目绑定或派生的 SOP 流程与伙伴职责边界将在此同步维护。'].join('\n'),
+        },
+        {
+          path: 'wiki/lessons/rework-log.md',
+          title: '审批打回与返工教训台账',
+          summary: 'L3 返工经验：人工关卡打回意见自动沉淀，后续节点执行自动注入避坑',
+          tags: ['lessons', 'rework', 'L3'],
+          content: ['# 审批打回与返工教训台账', '', '*(当人工审批节点选择打回返工时，打回原因将自动追加记录于此。)*'].join('\n'),
+        },
+      ];
+
+      let indexPage: WikiPageRecord | undefined;
+      for (const spec of starterPages) {
+        const exists = repository.getWikiPage(ctx.workspaceId, projectId, spec.path);
+        if (exists) {
+          if (spec.path === 'wiki/index.md') indexPage = exists;
+          continue;
+        }
+        const { page } = repository.upsertWikiPage({
+          workspaceId: ctx.workspaceId,
+          projectId,
+          path: spec.path,
+          title: spec.title,
+          summary: spec.summary,
+          content: spec.content,
+          links: extractWikiLinks(spec.content),
+          sourceAssetUris: extractAssetUris(spec.content),
+          tags: spec.tags,
+          updatedBy: ctx.actorUserId,
+          nowMs: now,
+        });
+        if (spec.path === 'wiki/index.md') indexPage = page;
+      }
       repository.appendWikiLog({
         workspaceId: ctx.workspaceId,
         projectId,
         action: 'create',
         pagePath: 'wiki/index.md',
-        summary: `初始化项目「${projTitle}」LLM Wiki 总索引`,
+        summary: `初始化项目「${projTitle}」6 层 LLM Wiki 骨架（L0–L5）`,
         actor: ctx.actorUserId,
         nowMs: now,
       });
-      return page;
+      return indexPage!;
     },
 
     async wikiList(ctx, input) {
@@ -2424,12 +2507,34 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       }
 
       if (input.injectReworkLessons) {
+        const reworkLines: string[] = [];
+        const lessonsPage = await service
+          .wikiRead(ctx, { projectId, path: 'wiki/lessons/rework-log.md' })
+          .catch(() => null);
+        if (lessonsPage && lessonsPage.content.includes('- ')) {
+          const bullets = lessonsPage.content
+            .split('\n')
+            .filter((line) => line.trim().startsWith('- '))
+            .slice(-5);
+          reworkLines.push(...bullets);
+        }
         const recent = repository.listProjectContextEntries(ctx.workspaceId, projectId, 12);
         const lessons = recent.filter((e) => /rework|打回|返工|lesson|教训/i.test(`${e.title} ${e.summary}`)).slice(0, 3);
-        if (lessons.length > 0) {
-          blocks.push(
-            ['### Prior Rework Lessons', ...lessons.map((l) => `- ${l.title}: ${l.summary.slice(0, 260)}`)].join('\n'),
-          );
+        for (const l of lessons) {
+          reworkLines.push(`- ${l.title}: ${l.summary.slice(0, 260)}`);
+        }
+        if (reworkLines.length > 0) {
+          blocks.push(['### Prior Rework Lessons', ...reworkLines.slice(-6)].join('\n'));
+        }
+      }
+
+      if (input.externalWikiRefs && input.externalWikiRefs.length > 0) {
+        const ext = await service.wikiReadCrossProject(ctx, {
+          refs: input.externalWikiRefs,
+          maxChars: Math.max(1200, Math.floor(maxChars * 0.45)),
+        });
+        if (ext.promptBlock) {
+          blocks.push(ext.promptBlock);
         }
       }
 
@@ -2446,6 +2551,122 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async listWikiRevisionsForRun(ctx, input) {
       return repository.listWikiRevisionsByRun(ctx.workspaceId, input.projectId.trim(), input.runId);
+    },
+
+    async wikiReadCrossProject(ctx, input) {
+      const maxChars = Math.max(800, input.maxChars ?? 12_000);
+      const chunks: string[] = [];
+      let pagesLoaded = 0;
+      let truncated = false;
+      let used = 0;
+
+      for (const ref of input.refs) {
+        const extProjId = ref.projectId.trim();
+        if (!extProjId) continue;
+        const snap = ref.snapshotId
+          ? repository.getContextSnapshot(ctx.workspaceId, ref.snapshotId)
+          : undefined;
+        if (ref.snapshotId && (!snap || snap.projectId !== extProjId)) continue;
+        const targetPaths =
+          ref.paths.length > 0
+            ? [...new Set(ref.paths.map((p) => normalizeWikiPath(p)))]
+            : ['wiki/index.md', 'wiki/overview.md'];
+
+        for (const wp of targetPaths) {
+          const pinnedVer = snap?.wikiManifest[wp];
+          const page =
+            pinnedVer !== undefined
+              ? await service.wikiRead(ctx, { projectId: extProjId, path: wp, version: pinnedVer }).catch(() => null)
+              : await service.wikiRead(ctx, { projectId: extProjId, path: wp }).catch(() => null);
+          if (!page) continue;
+          const projLabel = (ref.projectName?.trim() || extProjId).replace(/"/g, "'");
+          const safePath = page.path.replace(/"/g, "'");
+          const wrapped = [
+            `<external_project_wiki project="${projLabel}" projectId="${extProjId}" path="${safePath}" version="${page.version}" readonly="true">`,
+            page.content.trim(),
+            '</external_project_wiki>',
+          ].join('\n');
+          if (used + wrapped.length > maxChars) {
+            const remain = maxChars - used;
+            if (remain > 220) {
+              chunks.push(`${wrapped.slice(0, remain - 40)}\n…(truncated)\n</external_project_wiki>`);
+              pagesLoaded += 1;
+            }
+            truncated = true;
+            break;
+          }
+          chunks.push(wrapped);
+          used += wrapped.length;
+          pagesLoaded += 1;
+        }
+        if (truncated) break;
+      }
+
+      const promptBlock =
+        chunks.length > 0
+          ? `[Cross-Project Readonly Knowledge Mount · SEC-08 Isolated]\n${chunks.join('\n\n')}`
+          : '';
+      return { promptBlock, pagesLoaded, truncated };
+    },
+
+    async wikiArchiveProject(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const now = getNowMs();
+      await service.wikiEnsureIndex(ctx, { projectId, ...(input.projectName ? { projectName: input.projectName } : {}) });
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 100 });
+      const recentCtx = repository.listProjectContextEntries(ctx.workspaceId, projectId, 12);
+      const dateStr = new Date(now).toISOString().slice(0, 10);
+      const archivePagePath = `wiki/archive/archive-${dateStr}.md`;
+      const title = `${input.projectName?.trim() || projectId} · 结项归档总结 (${dateStr})`;
+      const content = [
+        `# ${title}`,
+        '',
+        `- 归档时间：${new Date(now).toISOString()}`,
+        `- 知识库页面数：${pages.length} · 静态资产数：${assets.length}`,
+        ...(input.gitHeadSha ? [`- Git Commit：\`${input.gitHeadSha}\``] : []),
+        ...(input.summaryNote?.trim() ? ['', '## 归档说明', input.summaryNote.trim()] : []),
+        '',
+        '## 知识库页面清单',
+        ...pages.slice(0, 40).map((p) => `- \`${p.path}\` (v${p.version}) — ${p.title}`),
+        ...(assets.length > 0
+          ? ['', '## 原始静态资产（L1 raw/）', ...assets.slice(0, 30).map((a) => `- \`${a.uri}\` · ${a.name} (${a.mimeType})`)]
+          : []),
+        ...(recentCtx.length > 0
+          ? [
+              '',
+              '## 近期关键轨迹与结论（L4）',
+              ...recentCtx.slice(0, 8).map((c) => `- **${c.title}**：${c.summary.slice(0, 180)}`),
+            ]
+          : []),
+      ].join('\n');
+
+      await service.wikiWrite(ctx, {
+        projectId,
+        path: archivePagePath,
+        title,
+        summary: `项目结项归档报告（${pages.length} 页文档 / ${assets.length} 份资产）`,
+        content,
+        tags: ['archive', 'L5'],
+        logSummary: `生成项目结项归档总结 ${archivePagePath}`,
+      });
+
+      const snapshot = await service.contextSnapshotCreate(ctx, {
+        projectId,
+        label: `归档里程碑 · ${dateStr}`,
+        ...(input.gitHeadSha ? { gitHeadSha: input.gitHeadSha } : {}),
+        notes: input.summaryNote?.trim() || `项目结项自动固化不可变快照（${archivePagePath}）`,
+      });
+
+      return {
+        projectId,
+        archivePagePath,
+        snapshotId: snapshot.id,
+        pagesCount: pages.length + 1,
+        assetsCount: assets.length,
+        archivedAtMs: now,
+      };
     },
 
     // --- B2-03: Scheduler & HMAC Webhook Guard (KM-06 / KM-07) ---
@@ -3151,6 +3372,28 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
   registry.register('knowledge-memory', 'wikiExportToDir', (ctx, raw) => {
     const input = z.object({ projectId: z.string().min(1), targetDir: z.string().min(1) }).parse(raw);
     return service.wikiExportToDir(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiReadCrossProject', (ctx, raw) => {
+    const input = z
+      .object({
+        refs: z.array(ExternalWikiRefSchema).min(1),
+        maxChars: z.number().int().positive().max(48_000).optional(),
+      })
+      .parse(raw);
+    return service.wikiReadCrossProject(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiArchiveProject', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        projectName: z.string().optional(),
+        summaryNote: z.string().optional(),
+        gitHeadSha: z.string().optional(),
+      })
+      .parse(raw);
+    return service.wikiArchiveProject(ctx, input);
   });
 
   // B2.6-C: Immutable Wiki Revisions, Context Snapshots & Unified L0/L1/L2 Locator endpoints

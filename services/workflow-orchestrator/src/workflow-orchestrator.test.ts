@@ -688,4 +688,104 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
       repo.close();
     }
   });
+
+  it('B2.7-2: supports independent project <-> workflow bindings, cross-project refs propagation, and L3/L4 distillation hooks', async () => {
+    const repo = new WorkflowOrchestratorRepository(':memory:');
+    const ctx = makeCtx();
+    const seenExternalRefs: unknown[] = [];
+    const distilledRuns: string[] = [];
+    const recordedLessons: string[] = [];
+
+    const svc = createWorkflowOrchestratorService({
+      repository: repo,
+      runtime: {
+        resolveNodeContextBlock: async (_ctx, input) => {
+          if (input.externalWikiRefs) seenExternalRefs.push(...input.externalWikiRefs);
+          return '[Cross-Project Mount: prj_alpha/wiki/specs/api.md]';
+        },
+        onDistillRunSummary: async (_ctx, { run }) => {
+          distilledRuns.push(`${run.workflowSlug}:${run.status}`);
+        },
+        onRecordReworkLesson: async (_ctx, { targetNodeId, reason }) => {
+          recordedLessons.push(`${targetNodeId}:${reason}`);
+        },
+        runAgentNode: async (_ctx, input) => ({
+          text: `agent_ran(${input.prompt.includes('Cross-Project Mount') ? 'with_ext' : 'plain'})`,
+          sessionId: `ses_${input.nodeId}`,
+          costMicros: 100,
+        }),
+      },
+    });
+
+    try {
+      const globalSaved = await svc.saveWorkflow(ctx, {
+        publish: true,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'shared-release-sop', name: '公共发布 SOP', version: 1, visibility: 'workspace' },
+          triggers: [{ type: 'manual' }],
+          limits: { maxDurationSec: 300, maxBudgetUsd: 5, maxCallDepth: 3, maxSteps: 10 },
+          inputs: {},
+          nodes: [
+            {
+              id: 'dev',
+              type: 'teammate_agent',
+              config: {
+                prompt: 'Build feature',
+                contextConfig: {
+                  readWikiPaths: [],
+                  externalWikiRefs: [{ projectId: 'prj_alpha', paths: ['wiki/specs/api.md'] }],
+                },
+              },
+            },
+            { id: 'gate', type: 'human_gate', config: { mode: 'diff_review' } },
+          ],
+          edges: [{ from: 'dev', to: 'gate' }],
+        },
+      });
+
+      // Bind independent workflow ID to project prj_beta without copying or mutating ownership
+      const bound = await svc.bindWorkflowToProject(ctx, {
+        projectId: 'prj_beta',
+        workflowIdOrSlug: globalSaved.workflow.id,
+        isDefault: true,
+      });
+      expect(bound.binding.workflowId).toBe(globalSaved.workflow.id);
+      expect(bound.workflow.bindingKind).toBe('bound');
+
+      const projList = await svc.listWorkflows(ctx, { projectId: 'prj_beta', includeGlobal: false });
+      expect(projList).toHaveLength(1);
+      expect(projList[0]?.id).toBe(globalSaved.workflow.id);
+      expect(projList[0]?.bindingKind).toBe('bound');
+
+      // Run in prj_beta -> hits human_gate -> reject_to_node -> records L3 lesson -> approve -> distills L4 summary
+      const waiting = await svc.startRun(ctx, { slugOrId: globalSaved.workflow.id, projectId: 'prj_beta' });
+      expect(waiting.run.status).toBe('waiting_human');
+      expect(seenExternalRefs).toHaveLength(1);
+      expect(waiting.steps[0]?.output).toMatchObject({ text: 'agent_ran(with_ext)' });
+
+      const reworked = await svc.resolveHumanGate(ctx, {
+        runId: waiting.run.id,
+        decision: 'reject_to_node',
+        targetNodeId: 'dev',
+        comment: '补充错误码契约测试',
+      });
+      expect(reworked.run.status).toBe('waiting_human');
+      expect(recordedLessons).toEqual(['dev:补充错误码契约测试']);
+
+      const done = await svc.resolveHumanGate(ctx, { runId: waiting.run.id, decision: 'approve' });
+      expect(done.run.status).toBe('succeeded');
+      expect(distilledRuns).toEqual(['shared-release-sop:succeeded']);
+
+      const unbindRes = await svc.unbindWorkflowFromProject(ctx, {
+        projectId: 'prj_beta',
+        workflowIdOrSlug: globalSaved.workflow.id,
+      });
+      expect(unbindRes.unbound).toBe(true);
+      expect(await svc.listWorkflows(ctx, { projectId: 'prj_beta', includeGlobal: false })).toHaveLength(0);
+    } finally {
+      repo.close();
+    }
+  });
 });

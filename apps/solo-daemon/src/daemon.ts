@@ -9,10 +9,13 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import {
   ClientWsFrameSchema,
   ID_PREFIXES,
+  MissingTeammateDraftSchema,
   RakkoError,
   WorkflowDslV1Schema,
   createPrefixedId,
   toRakkoError,
+  type ExternalWikiRef,
+  type MissingTeammateDraft,
   type RuntimeKind,
   type ServerWsFrame,
   type ServiceName,
@@ -641,6 +644,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         ...(teammate?.dedicatedMemoryScope ? { teammateId: teammate.dedicatedMemoryScope } : {}),
       });
       const orcaAppendix = orcaCoordinatorRef?.getPromptAppendixForSession(session.id) ?? '';
+      const teammateCrossWikiBlock =
+        teammate && teammate.externalWikiRefs && teammate.externalWikiRefs.length > 0
+          ? (
+              await knowledgeMemory
+                .wikiReadCrossProject(ctx, { refs: teammate.externalWikiRefs, maxChars: 6000 })
+                .catch(() => ({ promptBlock: '' }))
+            ).promptBlock
+          : '';
       const teammateAppendix =
         teammate || mergedCaps?.promptAppendix
           ? [
@@ -652,6 +663,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               teammate && teammate.wikiWritePaths.length > 0
                 ? `Allowed Project Wiki write paths: ${teammate.wikiWritePaths.join(', ')}`
                 : '',
+              teammateCrossWikiBlock,
             ]
               .filter(Boolean)
               .join('\n')
@@ -672,8 +684,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           'Core rules:',
           '1. REUSE FIRST: Before designing nodes or creating any teammate, ALWAYS call copilot_list_teammates(...) AND copilot_list_workflows(...) to reuse existing AI/Human teammates and verified sub-workflows.',
           '2. Every functional node is a teammate or reusable sub-workflow: use type="teammate_agent" (with config.teammateSlug, config.contextMode="resume_on_rework", and optional config.capabilityOverlay.{extraSkills,extraMcpTools,extraPlugins} from copilot_list_capabilities), type="sub_workflow" (with config.workflowSlug) to embed completed SOPs, and type="human_gate" (with config.approverTeammateSlugs=[slug]) for Human approvers.',
-          '3. If a required capability/approver has NO matching teammate, call copilot_create_teammate(...) to create and bind it to the current project, then reference its slug in the SOP.',
-          '4. Call copilot_apply_workflow_draft({ summary, dsl, reusedTeammateSlugs, createdTeammateSlugs }) to push a valid WorkflowDslV1 (apiVersion="rakko.dev/v1", kind="Workflow", metadata.slug lowercase-hyphen, optional contextPolicy) directly onto the user canvas.',
+          '3. If a required capability/approver has NO matching teammate: prefer including a structured draft in missingTeammates when calling copilot_apply_workflow_draft so the user can confirm creating it (or pick an existing teammate); only call copilot_create_teammate directly when the user explicitly asks you to create one immediately.',
+          '4. Call copilot_apply_workflow_draft({ summary, dsl, reusedTeammateSlugs, createdTeammateSlugs, missingTeammates }) to push a valid WorkflowDslV1 (apiVersion="rakko.dev/v1", kind="Workflow", metadata.slug lowercase-hyphen, optional contextPolicy) directly onto the user canvas. If the user attached images (wireframes/diagrams/screenshots), inspect them carefully to infer nodes and handoffs.',
           '5. When the user wants to test the flow, call copilot_trigger_test_run(...) and inspect any failed step to help fix it before saving/publishing.',
           '6. Keep project docs synced in the shared Project LLM Wiki using project_context_locate / wiki_read / wiki_write when appropriate.',
           allTms.length > 0
@@ -1080,15 +1092,82 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
         });
         return { id: snap.id };
       },
-      resolveNodeContextBlock: async (ctx, input) =>
-        knowledgeMemory.resolveNodeContextBlock(ctx, {
+      resolveNodeContextBlock: async (ctx, input) => {
+        const mergedExternalRefs: ExternalWikiRef[] = [...(input.externalWikiRefs ?? [])];
+        if (input.teammateSlug) {
+          const tm = await identityTeam.getTeammate(ctx, { slugOrId: input.teammateSlug }).catch(() => null);
+          if (tm?.externalWikiRefs?.length) {
+            for (const ext of tm.externalWikiRefs) {
+              const dup = mergedExternalRefs.some(
+                (r) => r.projectId === ext.projectId && (r.snapshotId ?? '') === (ext.snapshotId ?? ''),
+              );
+              if (!dup) mergedExternalRefs.push(ext);
+            }
+          }
+        }
+        return knowledgeMemory.resolveNodeContextBlock(ctx, {
           projectId: input.projectId,
           readWikiPaths: input.readWikiPaths,
           pinnedWikiPaths: input.pinnedWikiPaths,
+          ...(mergedExternalRefs.length > 0 ? { externalWikiRefs: mergedExternalRefs } : {}),
           ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
           ...(input.injectReworkLessons !== undefined ? { injectReworkLessons: input.injectReworkLessons } : {}),
           ...(input.maxContextTokens !== undefined ? { maxContextTokens: input.maxContextTokens } : {}),
-        }),
+        });
+      },
+      onDistillRunSummary: async (ctx, { projectId, run, steps }) => {
+        const shortId = run.id.slice(-8);
+        const dateStr = new Date(run.finishedAtMs ?? Date.now()).toISOString();
+        const lines = [
+          `# SOP 运行摘要 · ${run.workflowSlug} (${shortId})`,
+          '',
+          `- 状态：\`${run.status}\` · 版本：v${run.workflowVersion} · 花费：$${(run.spentMicros / 1_000_000).toFixed(4)}`,
+          `- 时间：${dateStr}`,
+          ...(run.error ? [`- 错误：${run.error}`] : []),
+          '',
+          '## 节点执行摘要',
+          ...steps.slice(-24).map((s) => {
+            const snippet =
+              s.output && typeof s.output === 'object' && 'text' in (s.output as Record<string, unknown>)
+                ? String((s.output as Record<string, unknown>).text).slice(0, 180).replace(/\s+/g, ' ')
+                : s.error
+                  ? `ERR: ${s.error.slice(0, 140)}`
+                  : '';
+            return `- \`${s.nodeId}\` (${s.nodeType} · #${s.attempt}) → **${s.status}**${snippet ? ` — ${snippet}` : ''}`;
+          }),
+        ];
+        await knowledgeMemory.wikiWrite(ctx, {
+          projectId,
+          path: `wiki/runs/run-${shortId}.md`,
+          title: `SOP 运行摘要 · ${run.workflowSlug} (${shortId})`,
+          summary: `SOP ${run.workflowSlug} v${run.workflowVersion} ${run.status} (${steps.length} 步)`,
+          content: lines.join('\n'),
+          tags: ['run', 'L4', run.status],
+          sourceRunId: run.id,
+          logSummary: `自动蒸馏 SOP ${run.workflowSlug} 运行摘要 (${run.status})`,
+        });
+      },
+      onRecordReworkLesson: async (ctx, { projectId, run, gateNodeId, targetNodeId, reason }) => {
+        const dateStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        const existing = await knowledgeMemory
+          .wikiRead(ctx, { projectId, path: 'wiki/lessons/rework-log.md' })
+          .catch(() => null);
+        const entry = `- [${dateStr}] \`${run.workflowSlug}\` 关卡 \`${gateNodeId ?? 'human_gate'}\` 打回至 \`${targetNodeId}\`：${reason.trim()}`;
+        const nextContent = existing
+          ? `${existing.content.trimEnd()}\n${entry}\n`
+          : `# 审批打回与返工教训台账\n\n${entry}\n`;
+        await knowledgeMemory.wikiWrite(ctx, {
+          projectId,
+          path: 'wiki/lessons/rework-log.md',
+          title: '审批打回与返工教训台账',
+          summary: `新增返工教训（${run.workflowSlug} → ${targetNodeId}）`,
+          content: nextContent,
+          tags: ['lessons', 'rework', 'L3'],
+          sourceRunId: run.id,
+          ...(gateNodeId ? { sourceNodeId: gateNodeId } : {}),
+          logSummary: `沉淀审批打回教训至 wiki/lessons/rework-log.md`,
+        });
+      },
       writeWikiFromNode: async (ctx, input) => {
         let allowedWritePaths: string[] | undefined;
         if (input.teammateSlug) {
@@ -2383,22 +2462,75 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               };
               copilotDraftBySession.set(session.id, laidOut);
 
-              // Auto-bind referenced teammates into this project when projectId is set
-              const reusedSlugs = Array.isArray(body.reusedTeammateSlugs) ? body.reusedTeammateSlugs.map(String) : [];
-              const createdSlugs = Array.isArray(body.createdTeammateSlugs) ? body.createdTeammateSlugs.map(String) : [];
-              if (projectId) {
-                const refSlugs = new Set<string>([...reusedSlugs, ...createdSlugs]);
-                for (const n of laidOut.nodes) {
-                  if (typeof n.config.teammateSlug === 'string' && n.config.teammateSlug) refSlugs.add(n.config.teammateSlug);
-                  if (typeof n.config.approverTeammateSlug === 'string' && n.config.approverTeammateSlug) {
-                    refSlugs.add(n.config.approverTeammateSlug);
-                  }
-                  if (Array.isArray(n.config.approverTeammateSlugs)) {
-                    for (const s of n.config.approverTeammateSlugs) if (typeof s === 'string' && s) refSlugs.add(s);
+              // Auto-bind referenced existing teammates & surface any missing teammates for user confirmation
+              const existingTms = await identityTeam.listTeammates(ctx).catch(() => []);
+              const existingSlugSet = new Set(existingTms.map((t) => t.slug));
+              const explicitMissing: MissingTeammateDraft[] = [];
+              if (Array.isArray(body.missingTeammates)) {
+                for (const item of body.missingTeammates) {
+                  const parsedItem = MissingTeammateDraftSchema.safeParse(item);
+                  if (parsedItem.success && !existingSlugSet.has(parsedItem.data.slug)) {
+                    explicitMissing.push(parsedItem.data);
                   }
                 }
-                for (const slug of refSlugs) {
-                  await identityTeam.bindProjectTeammate(ctx, { projectId, teammateSlugOrId: slug }).catch(() => {});
+              }
+              const missingBySlug = new Map<string, MissingTeammateDraft>(explicitMissing.map((m) => [m.slug, m]));
+
+              const reusedSlugs = new Set<string>(
+                Array.isArray(body.reusedTeammateSlugs) ? body.reusedTeammateSlugs.map(String) : [],
+              );
+              const createdSlugs = Array.isArray(body.createdTeammateSlugs) ? body.createdTeammateSlugs.map(String) : [];
+
+              for (const n of laidOut.nodes) {
+                const candidateAi = typeof n.config.teammateSlug === 'string' ? n.config.teammateSlug.trim() : '';
+                if (candidateAi) {
+                  if (existingSlugSet.has(candidateAi)) {
+                    reusedSlugs.add(candidateAi);
+                  } else if (!missingBySlug.has(candidateAi)) {
+                    missingBySlug.set(candidateAi, {
+                      slug: candidateAi,
+                      displayName: n.label || candidateAi,
+                      kind: 'ai',
+                      roleCategory: 'developer',
+                      personaPrompt: typeof n.config.prompt === 'string' ? n.config.prompt.slice(0, 400) : '',
+                      permissionMode: 'workspace-write',
+                      boundSkills: [],
+                      reason: `画布节点「${n.label || n.id}」引用了尚未创建的 AI 伙伴 @${candidateAi}`,
+                    });
+                  }
+                }
+                const humanSlugs: string[] = [];
+                if (typeof n.config.approverTeammateSlug === 'string' && n.config.approverTeammateSlug.trim()) {
+                  humanSlugs.push(n.config.approverTeammateSlug.trim());
+                }
+                if (Array.isArray(n.config.approverTeammateSlugs)) {
+                  for (const s of n.config.approverTeammateSlugs) {
+                    if (typeof s === 'string' && s.trim()) humanSlugs.push(s.trim());
+                  }
+                }
+                for (const hs of humanSlugs) {
+                  if (existingSlugSet.has(hs)) {
+                    reusedSlugs.add(hs);
+                  } else if (!missingBySlug.has(hs)) {
+                    missingBySlug.set(hs, {
+                      slug: hs,
+                      displayName: n.label || hs,
+                      kind: 'human',
+                      roleCategory: 'reviewer',
+                      personaPrompt: '',
+                      permissionMode: 'read-only',
+                      boundSkills: [],
+                      reason: `审批节点「${n.label || n.id}」引用了尚未创建的真人审批伙伴 @${hs}`,
+                    });
+                  }
+                }
+              }
+
+              if (projectId) {
+                for (const slug of new Set<string>([...reusedSlugs, ...createdSlugs])) {
+                  if (existingSlugSet.has(slug)) {
+                    await identityTeam.bindProjectTeammate(ctx, { projectId, teammateSlugOrId: slug }).catch(() => {});
+                  }
                 }
               }
 
@@ -2408,15 +2540,22 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                 workflowSlug: laidOut.metadata.slug,
                 summary: typeof body.summary === 'string' && body.summary.trim() ? body.summary.trim() : '已生成 SOP 流程草稿',
                 dsl: laidOut,
-                reusedTeammateSlugs: reusedSlugs,
+                reusedTeammateSlugs: [...reusedSlugs].filter((s) => existingSlugSet.has(s)),
                 createdTeammateSlugs: createdSlugs,
+                missingTeammates: [...missingBySlug.values()],
               };
               await sessionRuntime.appendEvent(ctx, {
                 sessionId: session.id,
                 topic: 'workflow.draft.proposed',
                 data: proposal,
               });
-              result = { applied: true, proposalId: proposal.proposalId, nodeCount: laidOut.nodes.length, edgeCount: laidOut.edges.length };
+              result = {
+                applied: true,
+                proposalId: proposal.proposalId,
+                nodeCount: laidOut.nodes.length,
+                edgeCount: laidOut.edges.length,
+                missingTeammateCount: proposal.missingTeammates.length,
+              };
               break;
             }
             case '/api/copilot/workflow/test-run': {

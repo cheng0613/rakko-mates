@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   ID_PREFIXES,
   createPrefixedId,
+  type ProjectWorkflowBinding,
   type WorkflowDefinitionStatus,
   type WorkflowDriver,
   type WorkflowDslV1,
@@ -117,6 +118,21 @@ export class WorkflowOrchestratorRepository {
         response_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS wf_project_bindings (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        workflow_slug TEXT NOT NULL,
+        pinned_version INTEGER,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(workspace_id, project_id, workflow_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_wf_proj_bindings ON wf_project_bindings(workspace_id, project_id);
     `);
 
     const safeAlter = (sql: string) => {
@@ -302,25 +318,49 @@ export class WorkflowOrchestratorRepository {
     workspaceId: string,
     opts?: { includeAllVersions?: boolean; projectId?: string; includeGlobal?: boolean },
   ): WorkflowRecord[] {
-    const rows = opts?.projectId
-      ? opts.includeGlobal
-        ? (this.db
-            .prepare(
-              `SELECT * FROM wf_definitions
-               WHERE workspace_id = ? AND (project_id = ? OR project_id IS NULL)
-               ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, slug ASC, is_default DESC, version DESC`,
-            )
-            .all(workspaceId, opts.projectId, opts.projectId) as Record<string, unknown>[])
-        : (this.db
-            .prepare(
-              `SELECT * FROM wf_definitions
-               WHERE workspace_id = ? AND project_id = ?
-               ORDER BY slug ASC, is_default DESC, version DESC`,
-            )
-            .all(workspaceId, opts.projectId) as Record<string, unknown>[])
-      : (this.db
-          .prepare('SELECT * FROM wf_definitions WHERE workspace_id = ? ORDER BY slug ASC, is_default DESC, version DESC')
-          .all(workspaceId) as Record<string, unknown>[]);
+    if (opts?.projectId) {
+      const bindings = this.listProjectWorkflowBindings(workspaceId, opts.projectId);
+      const boundIdSet = new Set(bindings.map((b) => b.workflowId));
+      const boundSlugSet = new Set(bindings.map((b) => b.workflowSlug));
+
+      const allRows = this.db
+        .prepare('SELECT * FROM wf_definitions WHERE workspace_id = ? ORDER BY slug ASC, is_default DESC, version DESC')
+        .all(workspaceId) as Record<string, unknown>[];
+      const allDefs = allRows.map((r) => this.mapDefRow(r));
+
+      const prioritized: WorkflowRecord[] = [];
+      for (const wf of allDefs) {
+        if (wf.projectId === opts.projectId) {
+          prioritized.push({ ...wf, bindingKind: 'owned' });
+        } else if (boundIdSet.has(wf.id) || boundSlugSet.has(wf.slug)) {
+          prioritized.push({ ...wf, bindingKind: 'bound' });
+        } else if (opts.includeGlobal && !wf.projectId) {
+          prioritized.push({ ...wf, bindingKind: 'global' });
+        }
+      }
+      const orderRank: Record<'owned' | 'bound' | 'global', number> = { owned: 0, bound: 1, global: 2 };
+      prioritized.sort((a, b) => {
+        const ra = orderRank[a.bindingKind ?? 'global'];
+        const rb = orderRank[b.bindingKind ?? 'global'];
+        if (ra !== rb) return ra - rb;
+        if (a.slug !== b.slug) return a.slug.localeCompare(b.slug);
+        if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+        return b.version - a.version;
+      });
+      if (opts.includeAllVersions) return prioritized;
+      const seen = new Set<string>();
+      const out: WorkflowRecord[] = [];
+      for (const w of prioritized) {
+        if (seen.has(w.slug)) continue;
+        seen.add(w.slug);
+        out.push(w);
+      }
+      return out;
+    }
+
+    const rows = this.db
+      .prepare('SELECT * FROM wf_definitions WHERE workspace_id = ? ORDER BY slug ASC, is_default DESC, version DESC')
+      .all(workspaceId) as Record<string, unknown>[];
     const mapped = rows.map((r) => this.mapDefRow(r));
     if (opts?.includeAllVersions) return mapped;
     const seen = new Set<string>();
@@ -331,6 +371,91 @@ export class WorkflowOrchestratorRepository {
       out.push(w);
     }
     return out;
+  }
+
+  private mapProjectBindingRow(r: Record<string, unknown>): ProjectWorkflowBinding {
+    return {
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      projectId: String(r.project_id),
+      workflowId: String(r.workflow_id),
+      workflowSlug: String(r.workflow_slug),
+      ...(r.pinned_version !== null && r.pinned_version !== undefined
+        ? { pinnedVersion: Number(r.pinned_version) }
+        : {}),
+      isDefault: Number(r.is_default) === 1,
+      createdBy: String(r.created_by),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    };
+  }
+
+  bindWorkflowToProject(input: {
+    workspaceId: string;
+    projectId: string;
+    workflowId: string;
+    workflowSlug: string;
+    pinnedVersion?: number;
+    isDefault?: boolean;
+    createdBy: string;
+    nowMs: number;
+  }): ProjectWorkflowBinding {
+    if (input.isDefault) {
+      this.db
+        .prepare('UPDATE wf_project_bindings SET is_default = 0 WHERE workspace_id = ? AND project_id = ?')
+        .run(input.workspaceId, input.projectId);
+    }
+    const existing = this.db
+      .prepare('SELECT id FROM wf_project_bindings WHERE workspace_id = ? AND project_id = ? AND workflow_id = ?')
+      .get(input.workspaceId, input.projectId, input.workflowId) as { id?: string } | undefined;
+    const id = existing?.id ?? createPrefixedId(ID_PREFIXES.workflow, input.nowMs);
+    this.db
+      .prepare(
+        `INSERT INTO wf_project_bindings(
+           id, workspace_id, project_id, workflow_id, workflow_slug, pinned_version, is_default,
+           created_by, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, project_id, workflow_id) DO UPDATE SET
+           workflow_slug = excluded.workflow_slug,
+           pinned_version = excluded.pinned_version,
+           is_default = excluded.is_default,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.projectId,
+        input.workflowId,
+        input.workflowSlug,
+        input.pinnedVersion ?? null,
+        input.isDefault ? 1 : 0,
+        input.createdBy,
+        input.nowMs,
+        input.nowMs,
+      );
+    const row = this.db.prepare('SELECT * FROM wf_project_bindings WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapProjectBindingRow(row);
+  }
+
+  unbindWorkflowFromProject(workspaceId: string, projectId: string, workflowIdOrSlug: string): boolean {
+    const res = this.db
+      .prepare(
+        `DELETE FROM wf_project_bindings
+         WHERE workspace_id = ? AND project_id = ? AND (workflow_id = ? OR workflow_slug = ?)`,
+      )
+      .run(workspaceId, projectId, workflowIdOrSlug, workflowIdOrSlug);
+    return Number(res.changes) > 0;
+  }
+
+  listProjectWorkflowBindings(workspaceId: string, projectId: string): ProjectWorkflowBinding[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM wf_project_bindings
+         WHERE workspace_id = ? AND project_id = ?
+         ORDER BY is_default DESC, updated_at_ms DESC`,
+      )
+      .all(workspaceId, projectId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapProjectBindingRow(r));
   }
 
   updateWorkflowStatus(

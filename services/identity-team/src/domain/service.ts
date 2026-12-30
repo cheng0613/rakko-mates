@@ -4,6 +4,7 @@ import {
   RakkoError,
   createPrefixedId,
   type ActorRole,
+  type ExternalWikiRef,
   type HumanTeammateProfile,
   type PermissionMode,
   type ProjectTeammateBinding,
@@ -93,6 +94,7 @@ export interface IdentityTeamService {
       readProjectMemory?: boolean | undefined;
       writeProjectMemory?: boolean | undefined;
       wikiWritePaths?: string[] | undefined;
+      externalWikiRefs?: ExternalWikiRef[] | undefined;
       dedicatedMemoryScope?: string | undefined;
       humanProfile?: Partial<HumanTeammateProfile> | undefined;
       bindProjectId?: string | undefined;
@@ -392,6 +394,7 @@ export function createIdentityTeamService(deps: IdentityTeamServiceDeps): Identi
         readProjectMemory: input.readProjectMemory ?? true,
         writeProjectMemory: input.writeProjectMemory ?? false,
         wikiWritePaths: wikiWritePaths.length > 0 ? wikiWritePaths : ['wiki/**'],
+        externalWikiRefs: Array.isArray(input.externalWikiRefs) ? input.externalWikiRefs : [],
         ...(input.dedicatedMemoryScope ? { dedicatedMemoryScope: input.dedicatedMemoryScope } : {}),
         ...(kind === 'human'
           ? {

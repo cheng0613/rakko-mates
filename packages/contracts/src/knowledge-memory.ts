@@ -472,3 +472,57 @@ export const ProjectContextLocateResultSchema = z.object({
   totalSourcesChecked: z.number().int().nonnegative(),
 });
 export type ProjectContextLocateResult = z.infer<typeof ProjectContextLocateResultSchema>;
+
+/** B2.7-1: 6-Layer Project LLM Wiki taxonomy (L0–L5), cross-project readonly refs, and archival snapshot result. */
+export const WikiLayerIdSchema = z.enum([
+  'L0_index',
+  'L1_raw',
+  'L2_domain',
+  'L3_orchestration',
+  'L4_activity',
+  'L5_archive',
+]);
+export type WikiLayerId = z.infer<typeof WikiLayerIdSchema>;
+
+export const WIKI_LAYER_META: Record<WikiLayerId, { code: string; label: string; description: string }> = {
+  L0_index: { code: 'L0', label: '索引地图', description: '项目宪法、总览与双链导航（默认注入上下文）' },
+  L1_raw: { code: 'L1', label: '原始资产', description: '原型图、截图、PRD 等只追加不可变静态资产' },
+  L2_domain: { code: 'L2', label: '领域规格', description: '需求、架构、契约与 ADR 活文档' },
+  L3_orchestration: { code: 'L3', label: '编排与经验', description: 'SOP 绑定、伙伴约定与审批返工教训' },
+  L4_activity: { code: 'L4', label: '对话与轨迹', description: '会话 Work Ledger、SOP 运行摘要与操作账本' },
+  L5_archive: { code: 'L5', label: '快照与归档', description: '里程碑不可变快照与结项归档报告' },
+};
+
+export function classifyWikiPathLayer(rawPath: string): WikiLayerId {
+  const p = rawPath.trim().replace(/^\/+/, '').toLowerCase();
+  if (p.startsWith('raw/') || p.startsWith('asset://')) return 'L1_raw';
+  if (p === 'wiki/index.md' || p === 'wiki/overview.md' || p === 'index.md' || p === 'overview.md') return 'L0_index';
+  if (p.startsWith('wiki/workflows/') || p.startsWith('wiki/teammates/') || p.startsWith('wiki/lessons/')) {
+    return 'L3_orchestration';
+  }
+  if (p.startsWith('wiki/sessions/') || p.startsWith('wiki/runs/') || p === 'wiki/log.md') {
+    return 'L4_activity';
+  }
+  if (p.startsWith('wiki/archive/') || p.startsWith('snapshots/')) {
+    return 'L5_archive';
+  }
+  return 'L2_domain';
+}
+
+export const ExternalWikiRefSchema = z.object({
+  projectId: z.string().min(1),
+  projectName: z.string().optional(),
+  paths: z.array(z.string().min(1)).default([]),
+  snapshotId: z.string().min(1).optional(),
+});
+export type ExternalWikiRef = z.infer<typeof ExternalWikiRefSchema>;
+
+export const WikiArchiveResultSchema = z.object({
+  projectId: z.string().min(1),
+  archivePagePath: z.string().min(1),
+  snapshotId: z.string().min(1),
+  pagesCount: z.number().int().nonnegative(),
+  assetsCount: z.number().int().nonnegative(),
+  archivedAtMs: z.number().int(),
+});
+export type WikiArchiveResult = z.infer<typeof WikiArchiveResultSchema>;

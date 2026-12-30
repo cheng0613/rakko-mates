@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PermissionModeSchema } from './context.js';
+import { ExternalWikiRefSchema } from './knowledge-memory.js';
 import { OrcaWorktreeModeSchema } from './orca.js';
 import { ReasoningEffortSchema, RuntimeKindSchema } from './runtime.js';
 import { WorkflowVisibilitySchema } from './workflow.js';
@@ -60,6 +61,7 @@ export const TeammateRecordSchema = z.object({
   readProjectMemory: z.boolean().default(true),
   writeProjectMemory: z.boolean().default(false),
   wikiWritePaths: z.array(z.string().min(1)).default(['wiki/**']),
+  externalWikiRefs: z.array(ExternalWikiRefSchema).optional(),
   dedicatedMemoryScope: z.string().optional(),
   humanProfile: HumanTeammateProfileSchema.optional(),
   createdBy: z.string().min(1),
