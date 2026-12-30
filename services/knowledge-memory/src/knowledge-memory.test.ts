@@ -1150,8 +1150,24 @@ process.stdin.on('data', (chunk) => {
 
       const idxAfter = await svc.wikiRead(ctx, { projectId: 'prj_pay', path: 'wiki/index.md' });
       expect(idxAfter.content).toContain('[[sources/payment-requirements]]');
+      const idxLine = idxAfter.content.split('\n').find((l) => l.includes('[[sources/payment-requirements]]')) ?? '';
+      expect((idxLine.match(/`/g) ?? []).length % 2).toBe(0);
       const logAfter = await svc.wikiRead(ctx, { projectId: 'prj_pay', path: 'wiki/log.md' });
       expect(logAfter.content).toMatch(/## \[\d{4}-\d{2}-\d{2}\] ingest \| payment-requirements\.md/);
+
+      // 3b. >64KB raw/ asset preserves full disk blob losslessly via assetGet while keeping prefix searchable
+      const bigTail = 'SENTINEL_TAIL_OVER_64KB';
+      const bigText = `${'Header micro-USD rule.\n'}${'x'.repeat(70_000)}\n${bigTail}`;
+      const bigRaw = await svc.assetPut(ctx, {
+        projectId: 'prj_pay',
+        name: 'large-spec-70kb.md',
+        kind: 'document',
+        textContent: bigText,
+        indexInKb: true,
+      });
+      const bigRead = await svc.assetGet(ctx, { uriOrId: bigRaw.uri });
+      expect(bigRead.textContent?.length).toBe(bigText.length);
+      expect(bigRead.textContent).toContain(bigTail);
 
       const lintAfter = await svc.wikiLint(ctx, { projectId: 'prj_pay' });
       expect(lintAfter.issues.some((i) => i.kind === 'unreferenced_asset' && i.target === raw.uri)).toBe(false);
