@@ -232,7 +232,12 @@ export function App() {
   const [mainView, setMainView] = useState<'session' | 'workflows' | 'project_wiki' | 'apps'>('session');
   const [workflowWorkbenchTab, setWorkflowWorkbenchTab] = useState<WorkflowWorkbenchTab>('designer');
   const [workflowTargetRunId, setWorkflowTargetRunId] = useState<string>('');
+  const [workflowsMounted, setWorkflowsMounted] = useState<boolean>(false);
   const [showInternalSessions, setShowInternalSessions] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (mainView === 'workflows') setWorkflowsMounted(true);
+  }, [mainView]);
   const [waitingWfRuns, setWaitingWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [appWorkbenchTab, setAppWorkbenchTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [sandboxOrigin, setSandboxOrigin] = useState('');
@@ -3213,23 +3218,28 @@ export function App() {
           </div>
         )}
 
-        {mainView === 'workflows' ? (
-          <WorkflowWorkbench
-            connected={wsState === 'connected'}
-            workingDir={currentWorkingDir}
-            {...(activeProject?.id
-              ? { projectId: activeProject.id, projectName: activeProject.name }
-              : activeSession?.projectId
-                ? { projectId: activeSession.projectId }
-                : {})}
-            activeTabOverride={workflowWorkbenchTab}
-            onTabChange={setWorkflowWorkbenchTab}
-            {...(workflowTargetRunId ? { initialRunId: workflowTargetRunId } : {})}
-            modelGroups={routes.map((r) => r.group)}
-            invokeRpc={invokeAppRpc}
-            subscribeWorkflowRun={subscribeChildWorkflowRun}
-            subscribeSession={subscribeChildSession}
-            onOpenSession={(sid) => handleSelectSession(sid)}
+        {workflowsMounted && (
+          <div
+            style={{
+              display: mainView === 'workflows' ? 'flex' : 'none',
+              flex: 1,
+              minHeight: 0,
+              minWidth: 0,
+              width: '100%',
+            }}
+          >
+            <WorkflowWorkbench
+              connected={wsState === 'connected'}
+              workingDir={activeProject?.rootPath ?? currentWorkingDir}
+              {...(activeProject?.id ? { projectId: activeProject.id, projectName: activeProject.name } : {})}
+              activeTabOverride={workflowWorkbenchTab}
+              onTabChange={setWorkflowWorkbenchTab}
+              {...(workflowTargetRunId ? { initialRunId: workflowTargetRunId } : {})}
+              modelGroups={routes.map((r) => r.group)}
+              invokeRpc={invokeAppRpc}
+              subscribeWorkflowRun={subscribeChildWorkflowRun}
+              subscribeSession={subscribeChildSession}
+              onOpenSession={(sid) => handleSelectSession(sid)}
             onBorrowWorkspace={(dir, runId) => {
               void (async () => {
                 if (!clientRef.current) return;
@@ -3305,8 +3315,11 @@ export function App() {
                 showToast(`已按班底蓝图「${bp.name}」拉起 Orca 小队`);
               })();
             }}
-          />
-        ) : mainView === 'project_wiki' ? (
+            />
+          </div>
+        )}
+
+        {mainView === 'workflows' ? null : mainView === 'project_wiki' ? (
           activeProject ? (
             <ProjectWikiPanel
               connected={wsState === 'connected'}

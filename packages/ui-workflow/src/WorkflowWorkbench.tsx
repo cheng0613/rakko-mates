@@ -420,16 +420,16 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     seenProposalIdsRef.current.clear();
   }, [projectId]);
 
-  // Auto-attach active waiting_human/running run for the currently selected workflow
+  // Auto-attach active running/waiting_human run on fresh mount or hard reload so running SOP state never vanishes
   useEffect(() => {
-    if (!connected || activeRunDetail || !dsl.metadata.slug) return;
-    const match = runs.find(
-      (r) =>
-        r.workflowSlug === dsl.metadata.slug &&
-        (r.status === 'waiting_human' || r.status === 'running'),
+    if (!connected || activeRunDetail || runs.length === 0) return;
+    const runningMatch = runs.find((r) => r.status === 'running' || r.status === 'queued');
+    const waitingMatch = runs.find(
+      (r) => r.workflowSlug === dsl.metadata.slug && r.status === 'waiting_human',
     );
+    const match = runningMatch ?? waitingMatch;
     if (!match) return;
-    void loadRunDetail(match.id);
+    void loadRunDetail(match.id, { hydrateSnapshot: Boolean(runningMatch) });
   }, [connected, activeRunDetail, dsl.metadata.slug, runs]);
 
   // Auto-load specific run when jumped from @sop-slug composer trigger or Inbox
@@ -551,7 +551,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   );
 
   const loadRunDetail = useCallback(
-    async (runId: string) => {
+    async (runId: string, opts?: { hydrateSnapshot?: boolean }) => {
       if (!connected) return;
       const detail = await invokeRpc<{ run: WorkflowRunRecord; steps: WorkflowStepRunRecord[] }>(
         'workflow-orchestrator.getRun',
@@ -561,16 +561,22 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
       if (detail.run.isTestRun) {
         setLastTestRun(detail);
       }
-      if (detail.run.status !== 'running' && detail.run.status !== 'queued') {
-        setTestRunning(false);
-      }
-      if (detail.run.workflowSlug === dslRef.current.metadata.slug) {
+      const isLive = detail.run.status === 'running' || detail.run.status === 'queued';
+      setTestRunning(isLive);
+      if (opts?.hydrateSnapshot && detail.run.definitionSnapshot) {
+        dslRef.current = detail.run.definitionSnapshot;
+        setDsl(detail.run.definitionSnapshot);
+        syncCanvasFromDsl(detail.run.definitionSnapshot, detail.steps);
+      } else if (detail.run.workflowSlug === dslRef.current.metadata.slug) {
         syncCanvasFromDsl(dslRef.current, detail.steps);
       }
       const firstNonGate = detail.run.definitionSnapshot.nodes.find((n) => n.type !== 'human_gate');
       if (firstNonGate) setRejectTargetId((prev) => prev || firstNonGate.id);
       if (detail.run.status === 'waiting_human') {
         void loadGateEvidence(detail.run.id, detail.run.pendingGateNodeId);
+        setRightPane('run');
+      } else if (isLive) {
+        setGateEvidence(null);
         setRightPane('run');
       } else {
         setGateEvidence(null);
