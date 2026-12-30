@@ -38,9 +38,29 @@ export interface ReleaseManifestPayload {
   url?: string;
 }
 
+const MAX_MANIFEST_REDIRECTS = 3;
+
+export function isAllowedUpdateUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: 'Invalid update manifest URL' };
+  }
+  const isLoopback =
+    parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
+  if (parsed.protocol === 'https:') {
+    return { ok: true, url: parsed };
+  }
+  if (parsed.protocol === 'http:' && isLoopback) {
+    return { ok: true, url: parsed };
+  }
+  return { ok: false, error: 'Update manifest URL must use https:// (or http:// on localhost)' };
+}
+
 /**
  * Checks an optional signed release manifest JSON for newer versions.
- * Never downloads or executes unsigned binaries automatically.
+ * Strictly validates protocol on initial URL and every redirect hop; never auto-executes binaries.
  */
 export async function checkUpdateManifest(opts: {
   currentVersion: string;
@@ -60,23 +80,55 @@ export async function checkUpdateManifest(opts: {
     };
   }
   try {
-    const parsedUrl = new URL(url);
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.hostname !== '127.0.0.1' && parsedUrl.hostname !== 'localhost') {
+    const initialCheck = isAllowedUpdateUrl(url);
+    if (!initialCheck.ok) {
       return {
         currentVersion: opts.currentVersion,
         updateAvailable: false,
         checkedAtMs,
-        error: 'Update manifest URL must use https://',
+        error: initialCheck.error,
       };
     }
     const doFetch = opts.fetchImpl ?? fetch;
-    const res = await doFetch(url, { signal: AbortSignal.timeout(8000) });
-    if (!res.ok) {
+    let currentUrl = initialCheck.url;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= MAX_MANIFEST_REDIRECTS; hop++) {
+      const candidate = await doFetch(currentUrl.toString(), {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
+      });
+      if (candidate.status >= 300 && candidate.status < 400) {
+        const location = candidate.headers.get('location');
+        if (!location || hop === MAX_MANIFEST_REDIRECTS) {
+          return {
+            currentVersion: opts.currentVersion,
+            updateAvailable: false,
+            checkedAtMs,
+            error: 'Update manifest redirect limit exceeded or missing Location header',
+          };
+        }
+        const resolvedNext = new URL(location, currentUrl).toString();
+        const nextCheck = isAllowedUpdateUrl(resolvedNext);
+        if (!nextCheck.ok) {
+          return {
+            currentVersion: opts.currentVersion,
+            updateAvailable: false,
+            checkedAtMs,
+            error: `Blocked insecure redirect: ${nextCheck.error}`,
+          };
+        }
+        currentUrl = nextCheck.url;
+        continue;
+      }
+      res = candidate;
+      break;
+    }
+    if (!res || !res.ok) {
       return {
         currentVersion: opts.currentVersion,
         updateAvailable: false,
         checkedAtMs,
-        error: `HTTP ${res.status}`,
+        error: `HTTP ${res?.status ?? 0}`,
       };
     }
     const data = (await res.json()) as Partial<ReleaseManifestPayload>;
@@ -91,13 +143,15 @@ export async function checkUpdateManifest(opts: {
     const latestVersion = data.version.trim();
     const updateAvailable = compareSemver(latestVersion, opts.currentVersion) > 0;
     const platKey = `${opts.platform ?? process.platform}-${opts.arch ?? process.arch}`;
-    const downloadUrl = data.downloads?.[platKey] ?? data.downloads?.[opts.platform ?? process.platform] ?? data.url;
+    const rawDownloadUrl = data.downloads?.[platKey] ?? data.downloads?.[opts.platform ?? process.platform] ?? data.url;
+    const safeDownloadUrl =
+      typeof rawDownloadUrl === 'string' && isAllowedUpdateUrl(rawDownloadUrl).ok ? rawDownloadUrl : undefined;
     return {
       currentVersion: opts.currentVersion,
       latestVersion,
       updateAvailable,
       ...(typeof data.notes === 'string' ? { releaseNotes: data.notes } : {}),
-      ...(typeof downloadUrl === 'string' ? { downloadUrl } : {}),
+      ...(safeDownloadUrl ? { downloadUrl: safeDownloadUrl } : {}),
       checkedAtMs,
     };
   } catch (err) {

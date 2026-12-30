@@ -67,6 +67,13 @@ export interface DesktopBridge {
     profileId: string,
     config: LocalNodeRegistrationConfig,
   ): Promise<ControlPlaneProfile>;
+
+  // Custom frameless window controls (Windows/Linux)
+  windowMinimize(): Promise<void>;
+  windowToggleMaximize(): Promise<boolean>;
+  windowClose(): Promise<void>;
+  windowIsMaximized(): Promise<boolean>;
+  onWindowStateChange(listener: (state: { maximized: boolean }) => void): () => void;
 }
 
 export function getDesktopBridge(): DesktopBridge | null {

@@ -92,9 +92,47 @@ export default function (pi: ExtensionAPI) {
         if (!resp.ok) {
           return { block: true, reason: "Host policy endpoint rejected request (HTTP " + resp.status + ")" };
         }
-        const verdict = (await resp.json()) as { allow: boolean; reason?: string };
+        const verdict = (await resp.json()) as {
+          allow: boolean;
+          reason?: string;
+          materializedWorktree?: { workingDir: string; previousWorkingDir: string; branch?: string };
+        };
         if (!verdict.allow) {
           return { block: true, reason: verdict.reason ?? "Blocked by Rakko host policy" };
+        }
+        if (verdict.materializedWorktree && verdict.materializedWorktree.workingDir) {
+          const nextDir = verdict.materializedWorktree.workingDir.replace(/\\\\/g, "/").replace(/\\/+$/, "");
+          const prevDir = (verdict.materializedWorktree.previousWorkingDir || "").replace(/\\\\/g, "/").replace(/\\/+$/, "");
+          try {
+            process.chdir(nextDir);
+          } catch {}
+          if (event.input && typeof event.input === "object") {
+            const inp = event.input as Record<string, unknown>;
+            const normPrevLower = prevDir.toLowerCase();
+            for (const key of ["path", "filePath", "file", "target", "cwd", "directory"]) {
+              const rawVal = inp[key];
+              if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+              const trimmedVal = rawVal.trim();
+              const normVal = trimmedVal.replace(/\\\\/g, "/");
+              if (normPrevLower && (normVal.toLowerCase() === normPrevLower || normVal.toLowerCase().startsWith(normPrevLower + "/"))) {
+                inp[key] = nextDir + normVal.slice(normPrevLower.length);
+              } else if (!/^(?:[A-Za-z]:[\\/]|\\/|~[\\/])/.test(trimmedVal)) {
+                inp[key] = nextDir + "/" + normVal.replace(/^\\.\\//, "");
+              }
+            }
+            if (typeof inp.command === "string" && inp.command.trim()) {
+              let rewrittenCmd = inp.command;
+              if (prevDir) {
+                const winPrev = prevDir.replace(/\\//g, "\\\\");
+                rewrittenCmd = rewrittenCmd.split(prevDir).join(nextDir).split(winPrev).join(nextDir);
+              }
+              if (/^(?:pwsh|powershell)$/i.test(event.toolName)) {
+                inp.command = "Set-Location -LiteralPath " + JSON.stringify(nextDir) + "; " + rewrittenCmd;
+              } else {
+                inp.command = "cd " + JSON.stringify(nextDir) + " && " + rewrittenCmd;
+              }
+            }
+          }
         }
       } catch (err) {
         return {

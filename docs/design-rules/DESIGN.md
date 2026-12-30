@@ -64,7 +64,7 @@
   - `--font-size-2xs`: `10.5px`（极简图标栏快捷标签）
   - 行高：`--line-height-tight: 1.25` / `--line-height-base: 1.55` / `--line-height-prose: 1.68`
 - **布局与组件尺寸 Token**：
-  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 280px`（`210px ~ 380px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 740px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`
+  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 280px`（`210px ~ 380px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 740px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`、`--size-win-ctrl-w: 132px`
   - 控件高度：`--size-ctrl-xs: 24px`（上下文芯片）、`--size-ctrl-sm: 28px`（图标按钮/右侧 Tab/消息药丸/模型子钮）、`--size-ctrl-md: 30px`（标准按钮/项目行/用户头像）、`--size-ctrl-lg: 32px`（侧栏主导航/输入圆钮 `+` `🔒` `🎤` `➤`）、`--size-ctrl-input: 34px`（表单 `input/select`/钉选应用方块）、`--size-ctrl-row: 36px`（搜索框/`+` 菜单行/模型引擎轨钮）、`--size-ctrl-mini-btn: 38px`（极简栏圆钮/浮窗行/沙箱地址工具条）
   - 圆角阶梯：`--radius-xs: 6px` / `--radius-sm: 8px` / `--radius-md: 10px` / `--radius-lg: 13px` / `--radius-xl: 14px` / `--radius-popover: 16px` / `--radius-composer: 18px` / `--radius-tooltip: 12px` / `--radius-pill: 999px`
 - **悬浮提示 Tooltip Token（Cindy 深色圆角胶囊样式，无尖角箭头）**：
@@ -75,6 +75,7 @@
   - `--motion-transition-switch: transform 220ms cubic-bezier(0.22, 1, 0.36, 1)`（分段胶囊滑块、Toggle 圆钮位移）
   - `--motion-transition-color: color 180ms ease, background 160ms cubic-bezier(0.22, 1, 0.36, 1)`（开关底轨与激活文字过渡）
   - `--motion-transition-tooltip: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1)`（功能/图标 Tooltip 淡入位移）
+  - `--motion-transition-scrubber: width 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, opacity 180ms ease`（左侧轮次快捷条缩放与显隐过渡，配 `--scrubber-idle` / `--scrubber-muted`）
 - **数字与等宽红线**：
   - 时间、计数、百分比、金额（`$0.14`）、版本号、Diff 行数变化（`+42 -8`）一律使用**界面正文字体 + `font-variant-numeric: tabular-nums`**；
   - `font-mono` **严格限定**用于代码块、Git Diff 正文、命令输出、文件路径、URL、ULID、分支名与快捷键提示。

@@ -683,4 +683,214 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('materializes on_demand worktree lazily only on first mutating tool call and emits session.workspace_materialized', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-sr-ondemand-'));
+    const wtDir = path.join(tmpDir, '.rakko-worktrees', 'lazy-wt');
+    fs.mkdirSync(wtDir, { recursive: true });
+    const ctx = makeCtx();
+    const materializedCalls: Array<{ baseRef?: string; workingDir: string }> = [];
+    const svc = createSessionRuntimeService({
+      repository: new SessionRuntimeRepository(':memory:'),
+      adapters: { pi: new FakeHarnessAdapter({ kind: 'pi' }) },
+      materializeWorkspace: async (_ctx, req) => {
+        materializedCalls.push({ ...(req.baseRef ? { baseRef: req.baseRef } : {}), workingDir: req.workingDir });
+        return { workingDir: wtDir, worktreeId: 'wt_lazy_01', branch: 'rakko/lazy-wt' };
+      },
+    });
+    try {
+      const s = await svc.createSession(ctx, {
+        title: 'Lazy WT Session',
+        harness: 'pi',
+        workingDir: tmpDir,
+        projectId: 'prj_demo',
+        worktreePolicy: 'on_demand',
+        pendingWorktreeBaseRef: 'origin/main',
+      });
+      expect(s.worktreeId).toBeUndefined();
+      expect(s.worktreeMaterialized).toBeUndefined();
+
+      // 1. Read-only tools & read-only git status must NOT materialize a worktree
+      const r1 = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s.id,
+        toolName: 'read_file',
+        toolInput: { path: 'README.md' },
+      });
+      expect(r1.allow).toBe(true);
+      expect(r1.materializedWorktree).toBeUndefined();
+
+      const r2 = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s.id,
+        toolName: 'bash',
+        toolInput: { command: 'git status' },
+      });
+      expect(r2.allow).toBe(true);
+      expect(materializedCalls).toHaveLength(0);
+
+      // 2. First mutating write tool triggers on-demand worktree materialization
+      const w1 = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s.id,
+        toolName: 'write_file',
+        toolInput: { path: 'src/app.ts' },
+      });
+      expect(w1.allow).toBe(true);
+      expect(w1.materializedWorktree?.workingDir).toBe(wtDir);
+      expect(w1.materializedWorktree?.worktreeId).toBe('wt_lazy_01');
+      expect(w1.materializedWorktree?.branch).toBe('rakko/lazy-wt');
+      expect(materializedCalls).toEqual([{ baseRef: 'origin/main', workingDir: tmpDir }]);
+
+      const after = await svc.getSession(ctx, { sessionId: s.id });
+      expect(after.workingDir).toBe(wtDir);
+      expect(after.worktreeId).toBe('wt_lazy_01');
+      expect(after.worktreeMaterialized).toBe(true);
+
+      const events = await svc.listEvents(ctx, { sessionId: s.id });
+      expect(events.some((e) => e.topic === 'session.workspace_materialized')).toBe(true);
+
+      // 3. Subsequent mutating tool must NOT materialize again
+      const w2 = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s.id,
+        toolName: 'edit_file',
+        toolInput: { path: 'src/app.ts' },
+      });
+      expect(w2.allow).toBe(true);
+      expect(w2.materializedWorktree).toBeUndefined();
+      expect(materializedCalls).toHaveLength(1);
+
+      // 4. Approval-gated call must NOT materialize before human approval; absolute-path write inside prevDir must NOT false-trigger escape approval
+      const s2 = await svc.createSession(ctx, {
+        title: 'Approval Guarded Lazy Session',
+        harness: 'pi',
+        workingDir: tmpDir,
+        projectId: 'prj_demo',
+        worktreePolicy: 'on_demand',
+      });
+      const sensitive = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s2.id,
+        toolName: 'write_file',
+        toolInput: { path: path.join(tmpDir, '.env.local') },
+      });
+      expect(sensitive.allow).toBe(false);
+      expect(sensitive.approval).toBeDefined();
+      expect(sensitive.materializedWorktree).toBeUndefined();
+      expect(materializedCalls).toHaveLength(1);
+      expect((await svc.getSession(ctx, { sessionId: s2.id })).worktreeId).toBeUndefined();
+
+      // First absolute-path write inside original workingDir succeeds directly & materializes cleanly
+      const absWrite = await svc.evaluateAndRecordToolCall(ctx, {
+        sessionId: s2.id,
+        toolName: 'write_file',
+        toolInput: { path: path.join(tmpDir, 'src', 'index.ts') },
+      });
+      expect(absWrite.allow).toBe(true);
+      expect(absWrite.materializedWorktree?.workingDir).toBe(wtDir);
+      expect(materializedCalls).toHaveLength(2);
+
+      // 5. Non-Git directory no-op prepare must NOT emit fake session.workspace_materialized event
+      const plainSvc = createSessionRuntimeService({
+        repository: new SessionRuntimeRepository(':memory:'),
+        adapters: { pi: new FakeHarnessAdapter({ kind: 'pi' }) },
+        materializeWorkspace: async (_ctx, req) => ({ workingDir: req.workingDir }),
+      });
+      try {
+        const sPlain = await plainSvc.createSession(ctx, {
+          title: 'Non-Git Lazy Session',
+          harness: 'pi',
+          workingDir: tmpDir,
+          worktreePolicy: 'on_demand',
+        });
+        const pWrite = await plainSvc.evaluateAndRecordToolCall(ctx, {
+          sessionId: sPlain.id,
+          toolName: 'write_file',
+          toolInput: { path: 'notes.md' },
+        });
+        expect(pWrite.allow).toBe(true);
+        expect(pWrite.materializedWorktree).toBeUndefined();
+        const plainEvs = await plainSvc.listEvents(ctx, { sessionId: sPlain.id });
+        expect(plainEvs.some((e) => e.topic === 'session.workspace_materialized')).toBe(false);
+      } finally {
+        await plainSvc.close();
+      }
+
+      // 6. Pi bridge extension must gate !verdict.allow BEFORE process.chdir and rewrite bash command + relative paths
+      const extSrc = buildPiBridgeExtensionSource('test-model');
+      expect(extSrc.indexOf('if (!verdict.allow)')).toBeLessThan(extSrc.indexOf('process.chdir(nextDir)'));
+      expect(extSrc).toContain('typeof inp.command === "string"');
+    } finally {
+      await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists structured model-switch, enriched handover, and compaction preview events for Cindy timeline pills', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-timeline-ev-'));
+    const piFake = new FakeHarnessAdapter({
+      kind: 'pi',
+      scripts: [{ deltas: ['Completed initial refactor of router.ts'] }],
+    });
+    const claudeFake = new FakeHarnessAdapter({
+      kind: 'claude-code',
+      scripts: [{ deltas: ['Continued on Claude'] }],
+    });
+    const svc = createSessionRuntimeService({
+      repository: new SessionRuntimeRepository(':memory:'),
+      adapters: { pi: piFake, 'claude-code': claudeFake },
+    });
+    const ctx = makeCtx();
+    try {
+      const s = await svc.createSession(ctx, {
+        title: 'Timeline Event Check',
+        harness: 'pi',
+        modelGroup: 'standard',
+        workingDir: tmpDir,
+      });
+      await svc.sendTurn(ctx, { sessionId: s.id, prompt: 'Refactor router' });
+
+      // 1. Model switch emits session.model.switched
+      await svc.updateSession(ctx, { sessionId: s.id, modelGroup: 'expert' });
+
+      // 2. Manual compact emits structured eventKind='compaction' with ledger & token fields
+      await svc.compactSession(ctx, { sessionId: s.id });
+
+      // 3. Harness handover with simultaneous modelGroup change emits enriched session.handover.completed
+      const ho = await svc.switchHarnessHandover(ctx, {
+        sessionId: s.id,
+        toHarness: 'claude-code',
+        toModelGroup: 'fast',
+      });
+      expect(ho.session.harness).toBe('claude-code');
+      expect(ho.session.modelGroup).toBe('fast');
+
+      const events = await svc.listEvents(ctx, { sessionId: s.id });
+      const switchEv = events.find((e) => e.topic === 'session.model.switched');
+      expect(switchEv?.data).toMatchObject({
+        fromModelGroup: 'standard',
+        toModelGroup: 'expert',
+        harness: 'pi',
+      });
+
+      const compactEv = events.find(
+        (e) =>
+          e.topic === 'session.event.appended' &&
+          (e.data as Record<string, unknown>)?.eventKind === 'compaction',
+      );
+      expect(compactEv?.data).toMatchObject({
+        eventKind: 'compaction',
+        autoCompacted: false,
+        compactedCount: 1,
+      });
+
+      const handoverEv = events.find((e) => e.topic === 'session.handover.completed');
+      expect(handoverEv?.data).toMatchObject({
+        fromHarness: 'pi',
+        toHarness: 'claude-code',
+        modelGroup: 'fast',
+      });
+      expect(typeof (handoverEv?.data as Record<string, unknown>).handoverPreview).toBe('string');
+      expect(Number((handoverEv?.data as Record<string, unknown>).ledgerItemCount)).toBeGreaterThan(0);
+    } finally {
+      await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

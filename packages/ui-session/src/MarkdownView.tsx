@@ -1,11 +1,17 @@
 import { useState, type ReactNode } from 'react';
 
+export interface MarkdownListItem {
+  text: string;
+  children?: MarkdownBlock[];
+}
+
 export interface MarkdownBlock {
   kind: 'heading' | 'code' | 'ul' | 'ol' | 'quote' | 'table' | 'hr' | 'paragraph';
   level?: number;
   lang?: string;
   text: string;
   items?: string[];
+  nestedItems?: MarkdownListItem[];
   headers?: string[];
   alignments?: Array<'left' | 'center' | 'right'>;
   rows?: string[][];
@@ -43,6 +49,54 @@ function parseTableSeparator(line: string): Array<'left' | 'center' | 'right'> |
     else aligns.push('left');
   }
   return aligns;
+}
+
+const LIST_LINE_RE = /^([ \t]*)(?:([-*])|(\d+)\.)\s+(.*)$/;
+
+function getIndentWidth(ws: string): number {
+  let width = 0;
+  for (const ch of ws) width += ch === '\t' ? 2 : 1;
+  return width;
+}
+
+function parseListBlock(lines: string[], startIdx: number): { block: MarkdownBlock; nextIdx: number } {
+  const firstMatch = lines[startIdx]!.match(LIST_LINE_RE)!;
+  const baseIndent = getIndentWidth(firstMatch[1] ?? '');
+  const kind: 'ul' | 'ol' = firstMatch[2] ? 'ul' : 'ol';
+  const nestedItems: MarkdownListItem[] = [];
+  let i = startIdx;
+
+  while (i < lines.length) {
+    const m = lines[i]!.match(LIST_LINE_RE);
+    if (!m) break;
+    const indent = getIndentWidth(m[1] ?? '');
+    const itemKind: 'ul' | 'ol' = m[2] ? 'ul' : 'ol';
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) {
+      const child = parseListBlock(lines, i);
+      if (nestedItems.length > 0) {
+        const prev = nestedItems[nestedItems.length - 1]!;
+        prev.children = prev.children ? [...prev.children, child.block] : [child.block];
+      } else {
+        nestedItems.push({ text: '', children: [child.block] });
+      }
+      i = child.nextIdx;
+      continue;
+    }
+    if (itemKind !== kind) break;
+    nestedItems.push({ text: m[4] ?? '' });
+    i += 1;
+  }
+
+  return {
+    block: {
+      kind,
+      text: '',
+      items: nestedItems.map((it) => it.text),
+      nestedItems,
+    },
+    nextIdx: i > startIdx ? i : startIdx + 1,
+  };
 }
 
 export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
@@ -115,25 +169,11 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Unordered list
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]!)) {
-        items.push(lines[i]!.replace(/^\s*[-*]\s+/, ''));
-        i += 1;
-      }
-      blocks.push({ kind: 'ul', text: '', items });
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
-        items.push(lines[i]!.replace(/^\s*\d+\.\s+/, ''));
-        i += 1;
-      }
-      blocks.push({ kind: 'ol', text: '', items });
+    // Unordered or ordered list (with nested indentation support)
+    if (LIST_LINE_RE.test(line)) {
+      const parsed = parseListBlock(lines, i);
+      blocks.push(parsed.block);
+      i = parsed.nextIdx;
       continue;
     }
 
@@ -289,7 +329,23 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-/** XSS-safe Markdown renderer with GFM tables, inline formatting, token highlighting, and one-click copy (A3-04). */
+function renderListBlock(block: MarkdownBlock, key: number, depth = 0): ReactNode {
+  const Tag = block.kind === 'ol' ? 'ol' : 'ul';
+  const listItems: MarkdownListItem[] =
+    block.nestedItems ?? (block.items ?? []).map((text) => ({ text }));
+  return (
+    <Tag key={key} className="rk-md-list" data-depth={depth}>
+      {listItems.map((it, j) => (
+        <li key={j}>
+          {renderInline(it.text)}
+          {it.children?.map((child, ci) => renderListBlock(child, ci, depth + 1))}
+        </li>
+      ))}
+    </Tag>
+  );
+}
+
+/** XSS-safe Markdown renderer with GFM tables, nested lists, inline formatting, token highlighting, and one-click copy (A3-04). */
 export function MarkdownView({ content }: { content: string }) {
   const blocks = parseMarkdownBlocks(content);
   return (
@@ -345,23 +401,8 @@ export function MarkdownView({ content }: { content: string }) {
             </blockquote>
           );
         }
-        if (b.kind === 'ul') {
-          return (
-            <ul key={idx} className="rk-md-list">
-              {(b.items ?? []).map((it, j) => (
-                <li key={j}>{renderInline(it)}</li>
-              ))}
-            </ul>
-          );
-        }
-        if (b.kind === 'ol') {
-          return (
-            <ol key={idx} className="rk-md-list">
-              {(b.items ?? []).map((it, j) => (
-                <li key={j}>{renderInline(it)}</li>
-              ))}
-            </ol>
-          );
+        if (b.kind === 'ul' || b.kind === 'ol') {
+          return renderListBlock(b, idx, 0);
         }
         return (
           <p key={idx} className="rk-md-p">

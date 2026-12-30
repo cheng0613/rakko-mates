@@ -32,6 +32,58 @@ export type SessionKind = z.infer<typeof SessionKindSchema>;
 export const WorkspaceDriverKindSchema = z.enum(['local_worktree', 'docker_sandbox', 'cloud_runner', 'ssh']);
 export type WorkspaceDriverKind = z.infer<typeof WorkspaceDriverKindSchema>;
 
+export const WorktreeCreationPolicySchema = z.enum(['on_demand', 'eager', 'direct']);
+export type WorktreeCreationPolicy = z.infer<typeof WorktreeCreationPolicySchema>;
+
+export const GitBranchEntrySchema = z.object({
+  name: z.string().min(1),
+  isRemote: z.boolean(),
+  isCurrent: z.boolean().default(false),
+  isRecommended: z.boolean().default(false),
+  commitSha: z.string().optional(),
+  aheadCount: z.number().int().nonnegative().optional(),
+  behindCount: z.number().int().nonnegative().optional(),
+});
+export type GitBranchEntry = z.infer<typeof GitBranchEntrySchema>;
+
+export const GitExistingWorktreeEntrySchema = z.object({
+  path: z.string().min(1),
+  relPath: z.string().min(1),
+  branch: z.string().min(1),
+  commitSha: z.string().optional(),
+  dirtyCount: z.number().int().nonnegative(),
+  isMain: z.boolean().default(false),
+  worktreeId: z.string().optional(),
+});
+export type GitExistingWorktreeEntry = z.infer<typeof GitExistingWorktreeEntrySchema>;
+
+export const GitWorkspaceSyncStatusSchema = z.enum(['up_to_date', 'behind', 'ahead', 'diverged', 'no_remote', 'unknown']);
+export type GitWorkspaceSyncStatus = z.infer<typeof GitWorkspaceSyncStatusSchema>;
+
+export const GitWorkspaceInspectionSchema = z.object({
+  isGit: z.boolean(),
+  repoRoot: z.string().optional(),
+  currentBranch: z.string().optional(),
+  defaultRemoteRef: z.string().optional(),
+  hasRemote: z.boolean(),
+  syncStatus: GitWorkspaceSyncStatusSchema,
+  aheadCount: z.number().int().nonnegative().default(0),
+  behindCount: z.number().int().nonnegative().default(0),
+  existingWorktrees: z.array(GitExistingWorktreeEntrySchema),
+  remoteBranches: z.array(GitBranchEntrySchema),
+  localBranches: z.array(GitBranchEntrySchema),
+  checkedAtMs: z.number().int(),
+});
+export type GitWorkspaceInspection = z.infer<typeof GitWorkspaceInspectionSchema>;
+
+export const WorktreePolicyStateSchema = z.object({
+  globalDefault: WorktreeCreationPolicySchema,
+  projectOverride: WorktreeCreationPolicySchema.nullable(),
+  effectivePolicy: WorktreeCreationPolicySchema,
+  defaultBaseRef: z.string().nullable().optional(),
+});
+export type WorktreePolicyState = z.infer<typeof WorktreePolicyStateSchema>;
+
 export interface WorkspaceDriverCapability {
   kind: WorkspaceDriverKind;
   available: boolean;

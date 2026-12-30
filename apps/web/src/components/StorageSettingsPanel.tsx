@@ -29,7 +29,7 @@ const AUTO_ARCHIVE_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 90, label: '90 天' },
 ];
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -37,10 +37,22 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function formatCompactBreadcrumb(fullPath: string): string {
+export function formatCompactBreadcrumb(fullPath: string): string {
   const parts = fullPath.replaceAll('\\', '/').split('/').filter(Boolean);
   if (parts.length <= 2) return fullPath;
   return `${parts[parts.length - 2]} › ${parts[parts.length - 1]}`;
+}
+
+export function computeDbThresholdDisplay(
+  dbBytes: number,
+  thresholdBytes: number,
+): { pctLabel: string; thresholdGb: number; alertLevel: 'normal' | 'warning' | 'danger' } {
+  const safeThreshold = thresholdBytes > 0 ? thresholdBytes : 10 * 1024 * 1024 * 1024;
+  const thresholdGb = Math.max(1, Math.round(safeThreshold / (1024 * 1024 * 1024)));
+  const rawPct = dbBytes > 0 ? (dbBytes / safeThreshold) * 100 : 0;
+  const pctLabel = rawPct > 0 && rawPct < 1 ? '<1%' : `${Math.min(100, Math.round(rawPct))}%`;
+  const alertLevel = rawPct >= 100 ? 'danger' : rawPct >= 80 ? 'warning' : 'normal';
+  return { pctLabel, thresholdGb, alertLevel };
 }
 
 function FolderIcon({ size = 14 }: { size?: number }) {
@@ -267,10 +279,10 @@ export function StorageSettingsPanel({
 
   const usage = overview?.usage;
   const thresholdBytes = overview?.dbAlertThresholdBytes ?? 10 * 1024 * 1024 * 1024;
-  const thresholdGb = Math.max(1, Math.round(thresholdBytes / (1024 * 1024 * 1024)));
-  const dbRawPct = usage ? (usage.dbBytes / thresholdBytes) * 100 : 0;
-  const dbPctLabel = dbRawPct > 0 && dbRawPct < 1 ? '<1%' : `${Math.min(100, Math.round(dbRawPct))}%`;
-  const dbAlertLevel = dbRawPct >= 100 ? 'danger' : dbRawPct >= 80 ? 'warning' : 'normal';
+  const { pctLabel: dbPctLabel, thresholdGb, alertLevel: dbAlertLevel } = computeDbThresholdDisplay(
+    usage?.dbBytes ?? 0,
+    thresholdBytes,
+  );
 
   const barTotal = usage
     ? Math.max(1, usage.dbBytes + usage.assetsBytes + usage.imageCacheBytes + usage.attachmentCacheBytes)

@@ -8,9 +8,11 @@ import {
   SidebarTagColorSchema,
   StorageCacheTargetSchema,
   UpdateWorkspaceStorageSettingsInputSchema,
+  WorktreeCreationPolicySchema,
   createPrefixedId,
   type ClearStorageCacheResult,
   type ExportTaskMarkdownResult,
+  type GitWorkspaceInspection,
   type ProjectDeploymentTarget,
   type ProjectPreferredMode,
   type ProjectSourceKind,
@@ -21,17 +23,22 @@ import {
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
   type WorkspaceStorageOverview,
+  type WorktreeCreationPolicy,
   type WorktreeLocationMode,
+  type WorktreePolicyState,
 } from '@rakko/contracts';
 import type { ServiceRegistry } from '@rakko/service-kit';
 import { WorkspaceNodeRepository, type ProjectRecord, type WorktreeRecord } from '../db/repository.js';
 import {
+  assertSafeGitRef,
   createGitWorkspaceSnapshot,
   createGitWorktree,
   ensureGitInfoExclude,
+  fetchGitRemote,
   generateReadableWorktreeSlug,
   getGitWorktreeDiff,
   initLocalGitRepo,
+  inspectGitWorkspace,
   listWorkspaceDirectory,
   mergeGitWorktree,
   probeGitRepo,
@@ -94,6 +101,8 @@ export interface UpdateProjectInput {
   defaultWorkflowSlug?: string | null;
   deploymentTarget?: ProjectDeploymentTarget;
   defaultBranch?: string | null;
+  worktreePolicyOverride?: WorktreeCreationPolicy | null;
+  defaultBaseRef?: string | null;
   isPinned?: boolean;
   archivedAtMs?: number | null;
   isUnread?: boolean;
@@ -141,6 +150,7 @@ export interface WorkspaceNodeService {
   listNodes(ctx: RequestContext): Promise<Array<{ nodeId: string; kind: 'local'; ownership: 'personal'; status: 'online' }>>;
   getDriverCapabilities(ctx: RequestContext, input?: { forceRefresh?: boolean }): Promise<WorkspaceDriverCapability[]>;
   getStorageOverview(ctx: RequestContext): Promise<WorkspaceStorageOverview>;
+  ensureDefaultStorageDirs(ctx: RequestContext): Promise<void>;
   updateStorageSettings(ctx: RequestContext, input: UpdateWorkspaceStorageSettingsInput): Promise<WorkspaceStorageOverview>;
   clearStorageCache(ctx: RequestContext, input: { target: StorageCacheTarget }): Promise<ClearStorageCacheResult>;
   allocateTaskWorkspace(ctx: RequestContext, input?: { titleHint?: string }): Promise<{ workingDir: string; isolated: true }>;
@@ -157,6 +167,24 @@ export interface WorkspaceNodeService {
   updateProject(ctx: RequestContext, input: UpdateProjectInput): Promise<ProjectRecord>;
   removeProject(ctx: RequestContext, input: { projectId: string }): Promise<{ removed: boolean }>;
   prepareWorkspaceRun(ctx: RequestContext, input: PrepareWorkspaceRunInput): Promise<PreparedWorkspaceRun>;
+  inspectGitWorkspace(
+    ctx: RequestContext,
+    input: { projectId?: string; workingDir?: string },
+  ): Promise<GitWorkspaceInspection>;
+  fetchGitRemote(
+    ctx: RequestContext,
+    input: { projectId?: string; workingDir?: string },
+  ): Promise<{ ok: boolean; error?: string; inspection: GitWorkspaceInspection }>;
+  getWorktreePolicy(ctx: RequestContext, input?: { projectId?: string }): Promise<WorktreePolicyState>;
+  setWorktreePolicy(
+    ctx: RequestContext,
+    input: {
+      globalDefault?: WorktreeCreationPolicy;
+      projectId?: string;
+      projectOverride?: WorktreeCreationPolicy | null;
+      defaultBaseRef?: string | null;
+    },
+  ): Promise<WorktreePolicyState>;
   listDirectory(
     ctx: RequestContext,
     input: { rootDir: string; relSubdir?: string; maxEntries?: number },
@@ -200,10 +228,17 @@ function assertNotProtectedHostDir(candidatePath: string, appDataDir: string | u
   if (!appDataDir) return;
   const absCand = path.resolve(candidatePath);
   const absData = path.resolve(appDataDir);
-  if (isSameOrChildPath(absCand, absData) || isSameOrChildPath(absData, absCand)) {
+  if (isSameOrChildPath(absCand, absData)) {
     throw new RakkoError(
       'FORBIDDEN',
-      `Directory "${absCand}" overlaps with Rakko Mates host data directory ("${absData}") and cannot be used as a project workspace.`,
+      `不能将应用数据目录或其子目录（"${absData}"）用作项目工作区`,
+      ...(traceId ? [{ traceId }] : []),
+    );
+  }
+  if (isSameOrChildPath(absData, absCand)) {
+    throw new RakkoError(
+      'FORBIDDEN',
+      `不能选择包含应用数据目录的上级目录（"${absCand}"，例如用户主目录或磁盘根目录）作为项目工作区`,
       ...(traceId ? [{ traceId }] : []),
     );
   }
@@ -369,14 +404,6 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
   const buildStorageOverview = (workspaceId: string): WorkspaceStorageOverview => {
     const settings = readStorageSettings(workspaceId);
-    // Materialize the three default folders eagerly so "open folder" always works (Cindy parity).
-    for (const dir of [settings.defaultProjectsDir, settings.tasksScratchDir, settings.teammatesWorkspaceDir]) {
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-      } catch {
-        // Read-only / unavailable custom volume: leave to explicit allocation errors
-      }
-    }
     const dbFiles = [
       path.join(appDataDir, 'solo.sqlite'),
       path.join(appDataDir, 'solo.sqlite-wal'),
@@ -445,6 +472,17 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
     async getStorageOverview(ctx) {
       return buildStorageOverview(ctx.workspaceId);
+    },
+
+    async ensureDefaultStorageDirs(ctx) {
+      const settings = readStorageSettings(ctx.workspaceId);
+      for (const dir of [settings.defaultProjectsDir, settings.tasksScratchDir, settings.teammatesWorkspaceDir]) {
+        try {
+          fs.mkdirSync(dir, { recursive: true });
+        } catch {
+          // Read-only / unavailable volume: leave to explicit allocation errors
+        }
+      }
     },
 
     async updateStorageSettings(ctx, rawInput) {
@@ -675,6 +713,8 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         ...(input.defaultWorkflowSlug !== undefined ? { defaultWorkflowSlug: input.defaultWorkflowSlug } : {}),
         ...(input.deploymentTarget !== undefined ? { deploymentTarget: input.deploymentTarget } : {}),
         ...(input.defaultBranch !== undefined ? { defaultBranch: input.defaultBranch } : {}),
+        ...(input.worktreePolicyOverride !== undefined ? { worktreePolicyOverride: input.worktreePolicyOverride } : {}),
+        ...(input.defaultBaseRef !== undefined ? { defaultBaseRef: input.defaultBaseRef } : {}),
         ...(input.isPinned !== undefined ? { isPinned: input.isPinned } : {}),
         ...(input.archivedAtMs !== undefined ? { archivedAtMs: input.archivedAtMs } : {}),
         ...(input.isUnread !== undefined ? { isUnread: input.isUnread } : {}),
@@ -770,6 +810,74 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         ...(worktree ? { worktreeId: worktree.id, branch: worktree.branch } : {}),
         ...(containerId ? { containerId } : {}),
         ...(containerAgentDir ? { containerAgentDir } : {}),
+      };
+    },
+
+    async inspectGitWorkspace(ctx, input) {
+      const project = input.projectId ? repository.getProject(ctx.workspaceId, input.projectId) : undefined;
+      const targetDir = input.workingDir?.trim() || project?.rootPath || '';
+      const managed = repository.listWorktrees(ctx.workspaceId).filter((w) => w.status === 'active');
+      return inspectGitWorkspace(targetDir, managed);
+    },
+
+    async fetchGitRemote(ctx, input) {
+      const project = input.projectId ? repository.getProject(ctx.workspaceId, input.projectId) : undefined;
+      const targetDir = input.workingDir?.trim() || project?.rootPath || '';
+      const managed = repository.listWorktrees(ctx.workspaceId).filter((w) => w.status === 'active');
+      return fetchGitRemote(targetDir, managed);
+    },
+
+    async getWorktreePolicy(ctx, input) {
+      const stored = repository.getSetting<{ globalDefault?: WorktreeCreationPolicy }>(ctx.workspaceId, 'worktree_policy');
+      const parsedGlobal = WorktreeCreationPolicySchema.safeParse(stored?.globalDefault);
+      const globalDefault: WorktreeCreationPolicy = parsedGlobal.success ? parsedGlobal.data : 'on_demand';
+      const project = input?.projectId ? repository.getProject(ctx.workspaceId, input.projectId) : undefined;
+      const projectOverride = project?.worktreePolicyOverride ?? null;
+      return {
+        globalDefault,
+        projectOverride,
+        effectivePolicy: projectOverride ?? globalDefault,
+        defaultBaseRef: project?.defaultBaseRef ?? null,
+      };
+    },
+
+    async setWorktreePolicy(ctx, input) {
+      const stored = repository.getSetting<{ globalDefault?: WorktreeCreationPolicy }>(ctx.workspaceId, 'worktree_policy');
+      const parsedPrev = WorktreeCreationPolicySchema.safeParse(stored?.globalDefault);
+      let globalDefault: WorktreeCreationPolicy = parsedPrev.success ? parsedPrev.data : 'on_demand';
+      if (input.globalDefault !== undefined) {
+        globalDefault = WorktreeCreationPolicySchema.parse(input.globalDefault);
+        repository.setSetting(ctx.workspaceId, 'worktree_policy', { globalDefault });
+      }
+      let projectOverride: WorktreeCreationPolicy | null = null;
+      let defaultBaseRef: string | null = null;
+      if (input.projectId) {
+        const patch: {
+          worktreePolicyOverride?: WorktreeCreationPolicy | null;
+          defaultBaseRef?: string | null;
+        } = {};
+        if (input.projectOverride !== undefined) {
+          patch.worktreePolicyOverride =
+            input.projectOverride === null ? null : WorktreeCreationPolicySchema.parse(input.projectOverride);
+        }
+        if (input.defaultBaseRef !== undefined) {
+          patch.defaultBaseRef = input.defaultBaseRef ? assertSafeGitRef(input.defaultBaseRef) : null;
+        }
+        const updated =
+          Object.keys(patch).length > 0
+            ? repository.updateProject(ctx.workspaceId, input.projectId, patch)
+            : repository.getProject(ctx.workspaceId, input.projectId);
+        if (!updated) {
+          throw new RakkoError('NOT_FOUND', `Project "${input.projectId}" not found`, { traceId: ctx.traceId });
+        }
+        projectOverride = updated.worktreePolicyOverride ?? null;
+        defaultBaseRef = updated.defaultBaseRef ?? null;
+      }
+      return {
+        globalDefault,
+        projectOverride,
+        effectivePolicy: projectOverride ?? globalDefault,
+        defaultBaseRef,
       };
     },
 
@@ -998,6 +1106,26 @@ export function registerWorkspaceNodeEndpoints(registry: ServiceRegistry, servic
   );
   registry.register('workspace-node', 'prepareWorkspaceRun', (ctx, i) =>
     service.prepareWorkspaceRun(ctx, i as PrepareWorkspaceRunInput),
+  );
+  registry.register('workspace-node', 'inspectGitWorkspace', (ctx, i) =>
+    service.inspectGitWorkspace(ctx, i as { projectId?: string; workingDir?: string }),
+  );
+  registry.register('workspace-node', 'fetchGitRemote', (ctx, i) =>
+    service.fetchGitRemote(ctx, i as { projectId?: string; workingDir?: string }),
+  );
+  registry.register('workspace-node', 'getWorktreePolicy', (ctx, i) =>
+    service.getWorktreePolicy(ctx, i as { projectId?: string } | undefined),
+  );
+  registry.register('workspace-node', 'setWorktreePolicy', (ctx, i) =>
+    service.setWorktreePolicy(
+      ctx,
+      i as {
+        globalDefault?: WorktreeCreationPolicy;
+        projectId?: string;
+        projectOverride?: WorktreeCreationPolicy | null;
+        defaultBaseRef?: string | null;
+      },
+    ),
   );
   registry.register('workspace-node', 'listDirectory', (ctx, i) =>
     service.listDirectory(ctx, i as { rootDir: string; relSubdir?: string; maxEntries?: number }),

@@ -101,7 +101,9 @@ flowchart TD
 
 ## 3. Monorepo 仓库结构与包边界
 
-共 **6 个纯共享与 UI 基座包 + 7 个独立自治模块 UI 包 + 9 个可独立部署的业务服务模块 + 6 个装配应用入口**（详见 [方案 6](./specs/06-web-workbench-ux.md) 与 [方案 7：开源复用与可独立服务化架构](./specs/07-open-source-landscape-and-modular-services.md)），采用「**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**」布局——单机同进程零配置启动，团队版后端可按需拆为独立微服务，任意单个 `services/<x>` + `packages/ui-<x>` + `apps/standalone-shell` 未来亦可独立打包发布为单品应用：
+目标全景共 **6 个纯共享与 UI 基座包 + 7 个独立自治模块 UI 包 + 9 个可独立部署的业务服务模块 + 6 个装配应用入口**（详见 [方案 6](./specs/06-web-workbench-ux.md) 与 [方案 7：开源复用与可独立服务化架构](./specs/07-open-source-landscape-and-modular-services.md)），采用「**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**」布局——单机同进程零配置启动，团队版后端可按需拆为独立微服务，任意单个 `services/<x>` + `packages/ui-<x>` + `apps/standalone-shell` 未来亦可独立打包发布为单品应用：
+
+> **当前实施进度对齐（Stage A–C）**：仓库已落地 **6 个纯共享基座包 + 4 个自治 UI 包**（`ui-session`、`ui-orca`、`ui-workflow`、`ui-app-hosting`）+ **8 个自治业务服务**（除 `cua-sandbox` 外全部就绪）+ **3 个应用入口**（`solo-daemon`、`web`、`desktop`）。知识库与设置视图当前暂挂在 `apps/web` 内，将与 `services/cua-sandbox`、`packages/ui-{cua,knowledge,settings-team}`、`apps/{standalone-shell,api-gateway,node-agent}` 一并按 Stage B3/D 路线拆出收口。
 
 ```text
 rakko-mates/

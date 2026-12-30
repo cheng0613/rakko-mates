@@ -9,13 +9,23 @@ export interface ScrubberTurnItem {
   sourceLabel: string;
 }
 
-/** Pure Gaussian fisheye curve (8px baseline -> 30px peak) matching Cindy's left-edge ruler. */
+/** Pure Gaussian fisheye curve (6px baseline -> 26px peak). */
 export function computeFisheyeFactor(distancePx: number, sigmaPx = 26): number {
   return Math.exp(-(distancePx * distancePx) / (2 * sigmaPx * sigmaPx));
 }
 
-export function computeFisheyeWidthPx(distancePx: number, basePx = 8, extraPx = 22, sigmaPx = 26): number {
+export function computeFisheyeWidthPx(distancePx: number, basePx = 6, extraPx = 20, sigmaPx = 26): number {
   return basePx + extraPx * computeFisheyeFactor(distancePx, sigmaPx);
+}
+
+/** Symmetric discrete step widths matching Cindy's crisp left-edge ruler (6 / 10 / 14 / 20 / 26px). */
+export function computeScrubberStepWidthPx(stepDistance: number): number {
+  const d = Math.abs(Math.round(stepDistance));
+  if (d === 0) return 26;
+  if (d === 1) return 20;
+  if (d === 2) return 14;
+  if (d === 3) return 10;
+  return 6;
 }
 
 export interface TurnScrubberProps {
@@ -25,7 +35,6 @@ export interface TurnScrubberProps {
 }
 
 export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps) {
-  const [pointerY, setPointerY] = useState<number | null>(null);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [previewTop, setPreviewTop] = useState(16);
   const railRef = useRef<HTMLElement | null>(null);
@@ -48,7 +57,6 @@ export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps
   const scheduleHide = useCallback(() => {
     cancelHide();
     hideTimerRef.current = setTimeout(() => {
-      setPointerY(null);
       setHoveredIdx(null);
     }, 150);
   }, [cancelHide]);
@@ -56,7 +64,6 @@ export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps
   const handlePointerMove = useCallback(
     (clientY: number) => {
       cancelHide();
-      setPointerY(clientY);
       const railRect = railRef.current?.getBoundingClientRect();
       let closest = 0;
       let minDist = Infinity;
@@ -75,8 +82,8 @@ export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps
       }
       setHoveredIdx(closest);
       if (railRect) {
-        const relY = closestCenterY - railRect.top - 78;
-        setPreviewTop(Math.max(8, Math.min(relY, Math.max(8, railRect.height - 176))));
+        const relY = closestCenterY - railRect.top - 72;
+        setPreviewTop(Math.max(8, Math.min(relY, Math.max(8, railRect.height - 160))));
       }
     },
     [cancelHide, items.length],
@@ -84,31 +91,32 @@ export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps
 
   if (items.length === 0) return null;
 
+  const isHovering = hoveredIdx !== null;
   const previewItem = hoveredIdx !== null ? items[hoveredIdx] : null;
 
   return (
     <>
       <nav
         ref={railRef}
-        className="rk-scrubber"
+        className={`rk-scrubber${isHovering ? ' hovering' : ''}`}
         aria-label="对话轮次快捷跳转"
         onPointerMove={(e) => handlePointerMove(e.clientY)}
         onPointerLeave={scheduleHide}
       >
         <div className="rk-scrubber-track">
           {items.map((item, idx) => {
-            let widthPx = idx === activeIndex ? 14 : 8;
-            let tone: 'peak' | 'mid' | 'base' = idx === activeIndex ? 'mid' : 'base';
-            if (pointerY !== null) {
-              const btn = tickRefs.current[idx];
-              if (btn) {
-                const r = btn.getBoundingClientRect();
-                const dist = Math.abs(pointerY - (r.top + r.height / 2));
-                const factor = computeFisheyeFactor(dist);
-                widthPx = computeFisheyeWidthPx(dist);
-                tone = factor > 0.85 ? 'peak' : factor > 0.35 ? 'mid' : 'base';
-              }
-            }
+            const widthPx = isHovering
+              ? computeScrubberStepWidthPx(idx - hoveredIdx)
+              : idx === activeIndex
+                ? 10
+                : 6;
+            const tone: 'peak' | 'active' | 'idle' = isHovering
+              ? idx === hoveredIdx
+                ? 'peak'
+                : 'idle'
+              : idx === activeIndex
+                ? 'active'
+                : 'idle';
             return (
               <button
                 key={item.id}
@@ -126,7 +134,7 @@ export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps
                 <span
                   className="rk-scrubber-bar"
                   data-tone={tone}
-                  style={{ width: `${widthPx.toFixed(1)}px` }}
+                  style={{ width: `${widthPx}px` }}
                 />
               </button>
             );
@@ -149,18 +157,10 @@ export function TurnScrubber({ items, activeIndex, onJumpTo }: TurnScrubberProps
           <div className="rk-sp-meta tabular-nums">
             <span>你</span>
             <span className="rk-sp-sep">·</span>
-            <span>{previewItem.sourceLabel}</span>
-            <span className="rk-sp-sep">·</span>
             <span>{previewItem.timeLabel}</span>
           </div>
           <div className="rk-sp-prompt">{previewItem.prompt}</div>
           <div className="rk-sp-reply">{previewItem.reply || '等待助手回复…'}</div>
-          <div className="rk-sp-foot tabular-nums">
-            <span>
-              第 {previewItem.index + 1} / {items.length} 轮
-            </span>
-            <span>点击立即跳转 ↵</span>
-          </div>
         </div>
       )}
     </>

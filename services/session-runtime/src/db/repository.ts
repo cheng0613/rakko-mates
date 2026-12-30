@@ -17,6 +17,7 @@ import {
   type SidebarTagColor,
   type WorkflowCapabilityOverlay,
   type WorkspaceDriverKind,
+  type WorktreeCreationPolicy,
 } from '@rakko/contracts';
 
 export type SessionStatus = 'idle' | 'running' | 'hibernated' | 'closed' | 'error';
@@ -38,6 +39,9 @@ export interface SessionRecord {
   sandboxAgentDir?: string;
   workingDir: string;
   worktreeId?: string;
+  worktreePolicy?: WorktreeCreationPolicy;
+  pendingWorktreeBaseRef?: string;
+  worktreeMaterialized?: boolean;
   projectId?: string;
   sessionKind?: SessionKind;
   teammateSlug?: string;
@@ -306,6 +310,9 @@ export class SessionRuntimeRepository {
       'ALTER TABLE sr_sessions ADD COLUMN teammate_slug TEXT',
       'ALTER TABLE sr_sessions ADD COLUMN capability_overlay_json TEXT',
       'ALTER TABLE sr_sessions ADD COLUMN context_snapshot_id TEXT',
+      'ALTER TABLE sr_sessions ADD COLUMN worktree_policy TEXT',
+      'ALTER TABLE sr_sessions ADD COLUMN pending_worktree_base_ref TEXT',
+      'ALTER TABLE sr_sessions ADD COLUMN worktree_materialized INTEGER NOT NULL DEFAULT 0',
     ];
     for (const sql of extraCols) {
       try {
@@ -364,9 +371,10 @@ export class SessionRuntimeRepository {
         `INSERT INTO sr_sessions(
            id, org_id, workspace_id, actor_user_id, title, harness, harness_version, native_session_id,
            model_group, reasoning_effort, node_id, workspace_driver, sandbox_container_id, sandbox_agent_dir, working_dir, worktree_id,
+           worktree_policy, pending_worktree_base_ref, worktree_materialized,
            project_id, session_kind, teammate_slug, capability_overlay_json, context_snapshot_id, is_pinned, archived_at_ms, is_unread, is_muted, tag_color,
            permission_mode, status, last_seq, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         rec.id,
@@ -385,6 +393,9 @@ export class SessionRuntimeRepository {
         rec.sandboxAgentDir ?? null,
         rec.workingDir,
         rec.worktreeId ?? null,
+        rec.worktreePolicy ?? null,
+        rec.pendingWorktreeBaseRef ?? null,
+        rec.worktreeMaterialized ? 1 : 0,
         rec.projectId ?? null,
         rec.sessionKind ?? 'chat',
         rec.teammateSlug ?? null,
@@ -436,8 +447,13 @@ export class SessionRuntimeRepository {
         | 'modelGroup'
         | 'reasoningEffort'
         | 'workspaceDriver'
+        | 'sandboxContainerId'
+        | 'sandboxAgentDir'
         | 'workingDir'
         | 'worktreeId'
+        | 'worktreePolicy'
+        | 'pendingWorktreeBaseRef'
+        | 'worktreeMaterialized'
         | 'permissionMode'
         | 'isPinned'
         | 'isUnread'
@@ -461,11 +477,14 @@ export class SessionRuntimeRepository {
       patch.workspaceDriver !== undefined ||
       patch.workingDir !== undefined ||
       patch.worktreeId !== undefined ||
+      patch.worktreeMaterialized !== undefined ||
       patch.permissionMode !== undefined;
     this.db
       .prepare(
         `UPDATE sr_sessions
-         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, workspace_driver = ?, working_dir = ?, worktree_id = ?,
+         SET title = ?, status = ?, harness = ?, native_session_id = ?, model_group = ?, reasoning_effort = ?, workspace_driver = ?,
+             sandbox_container_id = ?, sandbox_agent_dir = ?, working_dir = ?, worktree_id = ?,
+             worktree_policy = ?, pending_worktree_base_ref = ?, worktree_materialized = ?,
              project_id = ?, is_pinned = ?, archived_at_ms = ?, is_unread = ?, is_muted = ?, tag_color = ?,
              permission_mode = ?, updated_at_ms = ?
          WHERE id = ?`,
@@ -478,8 +497,21 @@ export class SessionRuntimeRepository {
         patch.modelGroup ?? cur.modelGroup,
         patch.reasoningEffort !== undefined ? patch.reasoningEffort || null : (cur.reasoningEffort ?? null),
         patch.workspaceDriver !== undefined ? patch.workspaceDriver || null : (cur.workspaceDriver ?? null),
+        patch.sandboxContainerId !== undefined ? patch.sandboxContainerId || null : (cur.sandboxContainerId ?? null),
+        patch.sandboxAgentDir !== undefined ? patch.sandboxAgentDir || null : (cur.sandboxAgentDir ?? null),
         patch.workingDir ?? cur.workingDir,
         patch.worktreeId !== undefined ? patch.worktreeId || null : (cur.worktreeId ?? null),
+        patch.worktreePolicy !== undefined ? patch.worktreePolicy || null : (cur.worktreePolicy ?? null),
+        patch.pendingWorktreeBaseRef !== undefined
+          ? patch.pendingWorktreeBaseRef || null
+          : (cur.pendingWorktreeBaseRef ?? null),
+        patch.worktreeMaterialized !== undefined
+          ? patch.worktreeMaterialized
+            ? 1
+            : 0
+          : cur.worktreeMaterialized
+            ? 1
+            : 0,
         patch.projectId !== undefined ? patch.projectId || null : (cur.projectId ?? null),
         patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : (cur.isPinned ? 1 : 0),
         patch.archivedAtMs !== undefined ? patch.archivedAtMs : (cur.archivedAtMs ?? null),
@@ -1118,6 +1150,9 @@ export class SessionRuntimeRepository {
       ...(row.sandbox_agent_dir ? { sandboxAgentDir: String(row.sandbox_agent_dir) } : {}),
       workingDir: String(row.working_dir),
       ...(row.worktree_id ? { worktreeId: String(row.worktree_id) } : {}),
+      ...(row.worktree_policy ? { worktreePolicy: row.worktree_policy as WorktreeCreationPolicy } : {}),
+      ...(row.pending_worktree_base_ref ? { pendingWorktreeBaseRef: String(row.pending_worktree_base_ref) } : {}),
+      ...(Number(row.worktree_materialized) === 1 ? { worktreeMaterialized: true } : {}),
       ...(row.project_id ? { projectId: String(row.project_id) } : {}),
       ...(row.session_kind ? { sessionKind: row.session_kind as SessionKind } : {}),
       ...(row.teammate_slug ? { teammateSlug: String(row.teammate_slug) } : {}),

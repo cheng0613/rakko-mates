@@ -9,6 +9,7 @@ import {
   type ProjectSourceKind,
   type SidebarTagColor,
   type WorkspaceDriverKind,
+  type WorktreeCreationPolicy,
 } from '@rakko/contracts';
 
 export interface WorktreeRecord {
@@ -43,6 +44,8 @@ export interface ProjectRecord {
   deploymentTarget?: ProjectDeploymentTarget;
   isGit: boolean;
   defaultBranch?: string;
+  worktreePolicyOverride?: WorktreeCreationPolicy;
+  defaultBaseRef?: string;
   isPinned?: boolean;
   archivedAtMs?: number;
   isUnread?: boolean;
@@ -149,6 +152,8 @@ export class WorkspaceNodeRepository {
     safeAlter('ALTER TABLE wn_projects ADD COLUMN preferred_mode TEXT');
     safeAlter('ALTER TABLE wn_projects ADD COLUMN default_workflow_slug TEXT');
     safeAlter("ALTER TABLE wn_projects ADD COLUMN deployment_target TEXT NOT NULL DEFAULT 'local'");
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN worktree_policy_override TEXT');
+    safeAlter('ALTER TABLE wn_projects ADD COLUMN default_base_ref TEXT');
   }
 
   findWorktreeByReqId(reqId: string): WorktreeRecord | undefined {
@@ -291,6 +296,8 @@ export class WorkspaceNodeRepository {
       defaultWorkflowSlug?: string | null;
       deploymentTarget?: ProjectDeploymentTarget;
       defaultBranch?: string | null;
+      worktreePolicyOverride?: WorktreeCreationPolicy | null;
+      defaultBaseRef?: string | null;
       isPinned?: boolean;
       archivedAtMs?: number | null;
       isUnread?: boolean;
@@ -307,12 +314,14 @@ export class WorkspaceNodeRepository {
       patch.preferredMode !== undefined ||
       patch.defaultWorkflowSlug !== undefined ||
       patch.deploymentTarget !== undefined ||
-      patch.defaultBranch !== undefined;
+      patch.defaultBranch !== undefined ||
+      patch.worktreePolicyOverride !== undefined ||
+      patch.defaultBaseRef !== undefined;
     this.db
       .prepare(
         `UPDATE wn_projects
          SET name = ?, repo_url = ?, default_driver = ?, preferred_mode = ?, default_workflow_slug = ?,
-             deployment_target = ?, default_branch = ?,
+             deployment_target = ?, default_branch = ?, worktree_policy_override = ?, default_base_ref = ?,
              is_pinned = ?, archived_at_ms = ?, is_unread = ?, is_muted = ?, tag_color = ?,
              updated_at_ms = ?
          WHERE workspace_id = ? AND id = ?`,
@@ -325,6 +334,10 @@ export class WorkspaceNodeRepository {
         patch.defaultWorkflowSlug !== undefined ? patch.defaultWorkflowSlug : (cur.defaultWorkflowSlug ?? null),
         patch.deploymentTarget ?? cur.deploymentTarget ?? 'local',
         patch.defaultBranch !== undefined ? patch.defaultBranch : (cur.defaultBranch ?? null),
+        patch.worktreePolicyOverride !== undefined
+          ? patch.worktreePolicyOverride
+          : (cur.worktreePolicyOverride ?? null),
+        patch.defaultBaseRef !== undefined ? patch.defaultBaseRef : (cur.defaultBaseRef ?? null),
         patch.isPinned !== undefined ? (patch.isPinned ? 1 : 0) : (cur.isPinned ? 1 : 0),
         patch.archivedAtMs !== undefined ? patch.archivedAtMs : (cur.archivedAtMs ?? null),
         patch.isUnread !== undefined ? (patch.isUnread ? 1 : 0) : (cur.isUnread ? 1 : 0),
@@ -384,6 +397,8 @@ export class WorkspaceNodeRepository {
       deploymentTarget: (r.deployment_target as ProjectDeploymentTarget | undefined) ?? 'local',
       isGit: Number(r.is_git) === 1,
       ...(r.default_branch ? { defaultBranch: String(r.default_branch) } : {}),
+      ...(r.worktree_policy_override ? { worktreePolicyOverride: r.worktree_policy_override as WorktreeCreationPolicy } : {}),
+      ...(r.default_base_ref ? { defaultBaseRef: String(r.default_base_ref) } : {}),
       ...(Number(r.is_pinned) === 1 ? { isPinned: true } : {}),
       ...(r.archived_at_ms !== null && r.archived_at_ms !== undefined ? { archivedAtMs: Number(r.archived_at_ms) } : {}),
       ...(Number(r.is_unread) === 1 ? { isUnread: true } : {}),

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   copyDataDirForMigration,
+  executeRelocateDataDirTransaction,
   resolveDesktopDataDir,
   saveDesktopCustomDataDir,
 } from './bootstrap-paths.js';
@@ -213,24 +214,55 @@ describe('@rakko/desktop (Stage C · C1-01..C1-03)', () => {
     expect(insecure.updateAvailable).toBe(false);
     expect(insecure.error).toContain('https://');
 
-    const res = await checkUpdateManifest({
+    // Non-HTTP protocols even on localhost (e.g. ftp://localhost) must be rejected
+    const ftpLocal = await checkUpdateManifest({
+      currentVersion: '0.1.0-alpha.0',
+      manifestUrl: 'ftp://localhost/latest.json',
+    });
+    expect(ftpLocal.updateAvailable).toBe(false);
+    expect(ftpLocal.error).toContain('https://');
+
+    // HTTPS -> HTTP downgrade redirect must be blocked
+    const downgrade = await checkUpdateManifest({
+      currentVersion: '0.1.0-alpha.0',
+      manifestUrl: 'https://releases.rakko.dev/desktop/latest.json',
+      fetchImpl: (async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://evil.example.com/latest.json' },
+        })) as typeof fetch,
+    });
+    expect(downgrade.updateAvailable).toBe(false);
+    expect(downgrade.error).toContain('Blocked insecure redirect');
+
+    // Valid HTTPS -> HTTPS redirect is followed safely
+    let hops = 0;
+    const redirected = await checkUpdateManifest({
       currentVersion: '0.1.0-alpha.0',
       manifestUrl: 'https://releases.rakko.dev/desktop/latest.json',
       platform: 'win32',
       arch: 'x64',
-      fetchImpl: (async () =>
-        new Response(
+      fetchImpl: (async () => {
+        hops += 1;
+        if (hops === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn.rakko.dev/desktop/latest.json' },
+          });
+        }
+        return new Response(
           JSON.stringify({
             version: '0.2.0',
             notes: 'Signed Windows/macOS release',
             downloads: { 'win32-x64': 'https://releases.rakko.dev/desktop/rakko-0.2.0-x64.exe' },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
-        )) as typeof fetch,
+        );
+      }) as typeof fetch,
     });
-    expect(res.updateAvailable).toBe(true);
-    expect(res.latestVersion).toBe('0.2.0');
-    expect(res.downloadUrl).toBe('https://releases.rakko.dev/desktop/rakko-0.2.0-x64.exe');
+    expect(redirected.updateAvailable).toBe(true);
+    expect(redirected.latestVersion).toBe('0.2.0');
+    expect(redirected.downloadUrl).toBe('https://releases.rakko.dev/desktop/rakko-0.2.0-x64.exe');
   });
 
   it('C2-02: resolves bootstrap-paths.json custom dataDir and migrates data safely without deleting source or self/child loops', () => {
@@ -269,6 +301,96 @@ describe('@rakko/desktop (Stage C · C1-01..C1-03)', () => {
       // Saving pointer updates bootstrap-paths.json and resolveDesktopDataDir returns custom path
       saveDesktopCustomDataDir(userDataDir, migratedDir);
       expect(resolveDesktopDataDir(userDataDir)).toBe(path.resolve(migratedDir));
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('C2-02: executeRelocateDataDirTransaction validates inputs, rolls back daemon on startup failure, and persists pointer only on success', async () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-desktop-reloc-tx-'));
+    const userDataDir = path.join(sandbox, 'userData');
+    const prevDir = path.join(userDataDir, 'data');
+    const nextDir = path.join(sandbox, 'NewData');
+    fs.mkdirSync(prevDir, { recursive: true });
+    fs.writeFileSync(path.join(prevDir, 'solo.sqlite'), 'DB_V1', 'utf8');
+
+    try {
+      let stops = 0;
+      const activations: string[] = [];
+
+      // 1. Invalid mode & blank targetDir are rejected BEFORE stopping the daemon
+      const badMode = await executeRelocateDataDirTransaction({
+        userDataDir,
+        previousDataDir: prevDir,
+        targetDir: nextDir,
+        mode: 'wipe_all',
+        stopCurrent: async () => {
+          stops += 1;
+        },
+        activateDir: async (dir) => {
+          activations.push(dir);
+          return dir;
+        },
+      });
+      expect(badMode.ok).toBe(false);
+      expect(stops).toBe(0);
+
+      const blankDir = await executeRelocateDataDirTransaction({
+        userDataDir,
+        previousDataDir: prevDir,
+        targetDir: '   ',
+        mode: 'switch',
+        stopCurrent: async () => {
+          stops += 1;
+        },
+        activateDir: async (dir) => {
+          activations.push(dir);
+          return dir;
+        },
+      });
+      expect(blankDir.ok).toBe(false);
+      expect(stops).toBe(0);
+
+      // 2. Startup failure on new dir rolls back by restarting prevDir and NEVER writes bootstrap-paths.json
+      const failedBoot = await executeRelocateDataDirTransaction({
+        userDataDir,
+        previousDataDir: prevDir,
+        targetDir: nextDir,
+        mode: 'migrate',
+        stopCurrent: async () => {
+          stops += 1;
+        },
+        activateDir: async (dir) => {
+          activations.push(dir);
+          if (path.resolve(dir) === path.resolve(nextDir)) {
+            throw new Error('Port bind failed on candidate');
+          }
+          return { activeDir: dir };
+        },
+      });
+      expect(failedBoot.ok).toBe(false);
+      expect(failedBoot.error).toContain('Port bind failed on candidate');
+      expect(activations).toEqual([path.resolve(nextDir), path.resolve(prevDir)]);
+      expect(resolveDesktopDataDir(userDataDir)).toBe(prevDir);
+
+      // 3. Successful switch persists bootstrap-paths.json AFTER activateDir resolves
+      const succeeded = await executeRelocateDataDirTransaction({
+        userDataDir,
+        previousDataDir: prevDir,
+        targetDir: nextDir,
+        mode: 'switch',
+        stopCurrent: async () => {
+          stops += 1;
+        },
+        activateDir: async (dir) => {
+          // Pointer must NOT be written yet while activating
+          expect(resolveDesktopDataDir(userDataDir)).toBe(prevDir);
+          return { activeDir: dir };
+        },
+      });
+      expect(succeeded.ok).toBe(true);
+      expect(succeeded.bootstrap).toEqual({ activeDir: path.resolve(nextDir) });
+      expect(resolveDesktopDataDir(userDataDir)).toBe(path.resolve(nextDir));
     } finally {
       fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }

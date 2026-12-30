@@ -13,6 +13,7 @@ import {
   microsToUsd,
   type AttentionInboxItem,
   type DesktopBootstrap,
+  type GitWorkspaceInspection,
   type HostedAppInstallSummary,
   type OrcaSavedTeamRecord,
   type OrcaTeamRecord,
@@ -38,6 +39,8 @@ import {
   type WorkspaceDriverCapability,
   type WorkspaceDriverKind,
   type WorkspaceStorageOverview,
+  type WorktreeCreationPolicy,
+  type WorktreePolicyState,
 } from '@rakko/contracts';
 import type { ThemeMode } from '@rakko/design-system';
 import {
@@ -68,6 +71,7 @@ import {
 import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
 import { KnowledgeHubView } from './components/KnowledgeHubView.js';
+import { WindowControls } from './components/WindowControls.js';
 import {
   filterStandaloneSessions,
   normalizePathKey,
@@ -121,6 +125,8 @@ interface ProjectSummary {
   deploymentTarget?: ProjectDeploymentTarget;
   isGit: boolean;
   defaultBranch?: string;
+  worktreePolicyOverride?: WorktreeCreationPolicy;
+  defaultBaseRef?: string;
   isPinned?: boolean;
   archivedAtMs?: number;
   isUnread?: boolean;
@@ -339,6 +345,17 @@ export function App() {
   const [newProjectDriver, setNewProjectDriver] = useState<WorkspaceDriverKind>('local_worktree');
   const [newProjectDeployment, setNewProjectDeployment] = useState<ProjectDeploymentTarget>('local');
   const [newProjectDraftMode, setNewProjectDraftMode] = useState(false);
+  const [gitInspection, setGitInspection] = useState<GitWorkspaceInspection | null>(null);
+  const [gitInspectLoading, setGitInspectLoading] = useState(false);
+  const [gitFetching, setGitFetching] = useState(false);
+  const [worktreePolicyState, setWorktreePolicyState] = useState<WorktreePolicyState>({
+    globalDefault: 'on_demand',
+    projectOverride: null,
+    effectivePolicy: 'on_demand',
+    defaultBaseRef: null,
+  });
+  const [selectedBaseRef, setSelectedBaseRef] = useState('');
+  const [draftProjectDir, setDraftProjectDir] = useState('');
   const [addingProject, setAddingProject] = useState(false);
   const [wizardStep, setWizardStep] = useState<1 | 2>(1);
   const [wizardBusy, setWizardBusy] = useState(false);
@@ -1029,6 +1046,14 @@ export function App() {
       ) {
         scheduleApprovalsRefresh();
       }
+      if (ev.topic === 'session.workspace_materialized') {
+        const d = (ev.data ?? {}) as { branch?: string; workingDir?: string };
+        showToast(`已按需创建独立副本 worktree${d.branch ? ` (${d.branch})` : ''}`);
+        void Promise.all([
+          client.rpc<SessionSummary[]>('session-runtime.listSessions', { limit: 40 }).then(setSessions),
+          client.rpc<WorktreeSummary[]>('workspace-node.listWorktrees').then(setWorktrees),
+        ]).catch(() => {});
+      }
       if (ev.topic === 'session.event.appended') {
         setStreamingText('');
         setStreamingThinking('');
@@ -1326,7 +1351,12 @@ export function App() {
 
   const handleCreateTask = (keepProject = false) => {
     setNewProjectDraftMode(false);
-    if (!keepProject) setActiveProjectId('');
+    setDraftProjectDir('');
+    if (!keepProject) {
+      setActiveProjectId('');
+      setGitInspection(null);
+      setSelectedBaseRef('');
+    }
     setMainView('session');
     setActiveSessionId('');
     unsubRef.current?.();
@@ -1343,6 +1373,136 @@ export function App() {
     setOrcaWorkers([]);
     setOrcaSplitOpen(false);
   };
+
+  // Inspect Git branches / existing worktrees & resolve Worktree policy when selecting a project or drafting a new project
+  useEffect(() => {
+    if (!clientRef.current || wsState !== 'connected' || activeSessionId) return;
+    const targetProjectId = activeProject?.id;
+    const targetDir = activeProject?.rootPath || (newProjectDraftMode ? draftProjectDir.trim() : '');
+    let cancelled = false;
+
+    const loadPolicyAndGit = async () => {
+      try {
+        const policy = await clientRef.current!.rpc<WorktreePolicyState>('workspace-node.getWorktreePolicy', {
+          ...(targetProjectId ? { projectId: targetProjectId } : {}),
+        });
+        if (!cancelled) setWorktreePolicyState(policy);
+
+        if (!targetProjectId && !targetDir) {
+          if (!cancelled) {
+            setGitInspection(null);
+            setSelectedBaseRef(policy.defaultBaseRef ?? '');
+          }
+          return;
+        }
+
+        if (!cancelled) setGitInspectLoading(true);
+        const insp = await clientRef.current!.rpc<GitWorkspaceInspection>('workspace-node.inspectGitWorkspace', {
+          ...(targetProjectId ? { projectId: targetProjectId } : {}),
+          ...(targetDir ? { workingDir: targetDir } : {}),
+        });
+        if (cancelled) return;
+        setGitInspection(insp);
+        const preferredRef =
+          policy.defaultBaseRef ||
+          insp.defaultRemoteRef ||
+          insp.currentBranch ||
+          activeProject?.defaultBranch ||
+          '';
+        setSelectedBaseRef(preferredRef);
+      } catch {
+        if (!cancelled) setGitInspection(null);
+      } finally {
+        if (!cancelled) setGitInspectLoading(false);
+      }
+    };
+
+    void loadPolicyAndGit();
+    return () => {
+      cancelled = true;
+    };
+  }, [wsState, activeSessionId, activeProject?.id, activeProject?.rootPath, activeProject?.defaultBranch, newProjectDraftMode, draftProjectDir]);
+
+  const handleFetchGitRemote = useCallback(async () => {
+    if (!clientRef.current || wsState !== 'connected') return;
+    const targetProjectId = activeProject?.id;
+    const targetDir = activeProject?.rootPath || (newProjectDraftMode ? draftProjectDir.trim() : '');
+    if (!targetProjectId && !targetDir) return;
+    setGitFetching(true);
+    try {
+      const res = await clientRef.current.rpc<{
+        ok: boolean;
+        error?: string;
+        inspection: GitWorkspaceInspection;
+      }>('workspace-node.fetchGitRemote', {
+        ...(targetProjectId ? { projectId: targetProjectId } : {}),
+        ...(targetDir ? { workingDir: targetDir } : {}),
+      });
+      const insp = res.inspection;
+      setGitInspection(insp);
+      if (insp.defaultRemoteRef && !selectedBaseRef) {
+        setSelectedBaseRef(insp.defaultRemoteRef);
+      }
+      if (!res.ok) {
+        showToast(`检查更新未完成：${res.error ?? '请检查远程连接'}`);
+      } else {
+        showToast(
+          insp.syncStatus === 'behind'
+            ? `已同步远程：当前本地落后 ${insp.behindCount} 个提交`
+            : '已检查云端最新分支状态',
+        );
+      }
+    } catch (err) {
+      showToast(`检查更新失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setGitFetching(false);
+    }
+  }, [wsState, activeProject?.id, activeProject?.rootPath, newProjectDraftMode, draftProjectDir, selectedBaseRef, showToast]);
+
+  const handleChangeWorktreePolicy = useCallback(
+    async (patch: {
+      globalDefault?: WorktreeCreationPolicy;
+      projectOverride?: WorktreeCreationPolicy | null;
+      defaultBaseRef?: string | null;
+    }) => {
+      if (!clientRef.current || wsState !== 'connected') return;
+      try {
+        const next = await clientRef.current.rpc<WorktreePolicyState>('workspace-node.setWorktreePolicy', {
+          ...(activeProject?.id ? { projectId: activeProject.id } : {}),
+          ...(patch.globalDefault !== undefined ? { globalDefault: patch.globalDefault } : {}),
+          ...(patch.projectOverride !== undefined ? { projectOverride: patch.projectOverride } : {}),
+          ...(patch.defaultBaseRef !== undefined ? { defaultBaseRef: patch.defaultBaseRef } : {}),
+        });
+        setWorktreePolicyState(next);
+        if (activeProject?.id && (patch.projectOverride !== undefined || patch.defaultBaseRef !== undefined)) {
+          setProjects((prev) =>
+            prev.map((p) => {
+              if (p.id !== activeProject.id) return p;
+              const copy = { ...p };
+              if (patch.projectOverride !== undefined) {
+                if (patch.projectOverride === null) {
+                  delete copy.worktreePolicyOverride;
+                } else {
+                  copy.worktreePolicyOverride = patch.projectOverride;
+                }
+              }
+              if (patch.defaultBaseRef !== undefined) {
+                if (patch.defaultBaseRef === null) {
+                  delete copy.defaultBaseRef;
+                } else {
+                  copy.defaultBaseRef = patch.defaultBaseRef;
+                }
+              }
+              return copy;
+            }),
+          );
+        }
+      } catch (err) {
+        showToast(`保存工作区策略失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [wsState, activeProject?.id, showToast],
+  );
 
   const handleSelectSession = (sid: string) => {
     setMainView('session');
@@ -1702,6 +1862,8 @@ export function App() {
     reasoningEffort?: ReasoningEffort;
     workingDir: string;
     useWorktree: boolean;
+    worktreePolicy?: WorktreeCreationPolicy;
+    baseRef?: string;
     workspaceDriver?: WorkspaceDriverKind;
     permissionMode: PermissionMode;
     attachments: PromptAttachment[];
@@ -1735,12 +1897,69 @@ export function App() {
         await clientRef.current
           .rpc('knowledge-memory.wikiEnsureIndex', { projectId: proj.id, projectName: proj.name })
           .catch(() => {});
+
+        const chosenPolicy: WorktreeCreationPolicy =
+          opts.worktreePolicy ?? (opts.useWorktree ? 'eager' : worktreePolicyState.globalDefault);
+        if (chosenPolicy !== worktreePolicyState.globalDefault || opts.baseRef) {
+          await clientRef.current
+            .rpc('workspace-node.setWorktreePolicy', {
+              projectId: proj.id,
+              ...(chosenPolicy !== worktreePolicyState.globalDefault ? { projectOverride: chosenPolicy } : {}),
+              ...(opts.baseRef ? { defaultBaseRef: opts.baseRef } : {}),
+            })
+            .catch(() => {});
+        }
+
+        let ctrlWorkingDir = proj.rootPath || '.';
+        let ctrlDriver: WorkspaceDriverKind = opts.workspaceDriver ?? proj.defaultDriver ?? 'local_worktree';
+        let ctrlWorktreeId: string | undefined;
+        let ctrlSandboxContainerId: string | undefined;
+        let ctrlSandboxAgentDir: string | undefined;
+        if (chosenPolicy === 'eager' || ctrlDriver === 'docker_sandbox') {
+          const prepared = await clientRef.current
+            .rpc<{
+              workingDir: string;
+              driver: WorkspaceDriverKind;
+              worktreeId?: string;
+              containerId?: string;
+              containerAgentDir?: string;
+            }>('workspace-node.prepareWorkspaceRun', {
+              projectId: proj.id,
+              workingDir: ctrlWorkingDir,
+              driver: ctrlDriver,
+              useWorktree: chosenPolicy === 'eager',
+              ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
+              workerLabel: opts.harness,
+            })
+            .catch(() => null);
+          if (prepared) {
+            ctrlWorkingDir = prepared.workingDir;
+            ctrlDriver = prepared.driver;
+            ctrlWorktreeId = prepared.worktreeId;
+            ctrlSandboxContainerId = prepared.containerId;
+            ctrlSandboxAgentDir = prepared.containerAgentDir;
+            if (prepared.worktreeId) {
+              const wts = await clientRef.current.rpc<WorktreeSummary[]>('workspace-node.listWorktrees');
+              setWorktrees(wts);
+            }
+          }
+        }
+
         const ctrl = await clientRef.current
           .rpc<SessionSummary>('session-runtime.createSession', {
             title: `${proj.name} · 项目主控`,
             harness: opts.harness,
             modelGroup: opts.modelGroup,
-            workingDir: proj.rootPath || '.',
+            ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+            workspaceDriver: ctrlDriver,
+            ...(ctrlSandboxContainerId ? { sandboxContainerId: ctrlSandboxContainerId } : {}),
+            ...(ctrlSandboxAgentDir ? { sandboxAgentDir: ctrlSandboxAgentDir } : {}),
+            workingDir: ctrlWorkingDir,
+            ...(ctrlWorktreeId ? { worktreeId: ctrlWorktreeId } : {}),
+            worktreePolicy: chosenPolicy,
+            ...(chosenPolicy === 'on_demand' && !ctrlWorktreeId && opts.baseRef
+              ? { pendingWorktreeBaseRef: opts.baseRef }
+              : {}),
             permissionMode: opts.permissionMode,
             projectId: proj.id,
             sessionKind: 'project_control',
@@ -1751,6 +1970,7 @@ export function App() {
         setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
         setNewProjectDraftMode(false);
         setNewProjectName('');
+        setDraftProjectDir('');
         effectiveProject = proj;
         if (ctrl) {
           setSessions((prev) => [ctrl, ...prev.filter((x) => x.id !== ctrl.id)]);
@@ -1874,8 +2094,12 @@ export function App() {
           effectiveDir = allocated.workingDir;
         }
       }
+      const resolvedWorktreePolicy: WorktreeCreationPolicy = effectiveProject
+        ? opts.worktreePolicy ?? (opts.useWorktree ? 'eager' : 'direct')
+        : 'direct';
+      const wantsEagerWorktree = resolvedWorktreePolicy === 'eager';
       const needsPrepare =
-        opts.useWorktree || effectiveDriver === 'docker_sandbox' || effectiveProject?.sourceKind === 'git_repo';
+        wantsEagerWorktree || effectiveDriver === 'docker_sandbox' || effectiveProject?.sourceKind === 'git_repo';
       if (needsPrepare) {
         const prepared = await clientRef.current.rpc<{
           workingDir: string;
@@ -1889,7 +2113,8 @@ export function App() {
           ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
           workingDir: effectiveDir,
           driver: effectiveDriver,
-          useWorktree: opts.useWorktree,
+          useWorktree: wantsEagerWorktree,
+          ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
           workerLabel: opts.harness,
         });
         effectiveDir = prepared.workingDir;
@@ -1914,6 +2139,10 @@ export function App() {
         ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
         workingDir: effectiveDir,
         ...(createdWorktreeId ? { worktreeId: createdWorktreeId } : {}),
+        worktreePolicy: resolvedWorktreePolicy,
+        ...(resolvedWorktreePolicy === 'on_demand' && !createdWorktreeId && opts.baseRef
+          ? { pendingWorktreeBaseRef: opts.baseRef }
+          : {}),
         permissionMode: opts.permissionMode,
       });
       setSessions((prev) => [created, ...prev]);
@@ -2072,11 +2301,12 @@ export function App() {
     await clientRef.current.rpc('session-runtime.interruptTurn', { sessionId: activeSession.id });
   };
 
-  const handleSwitchHarness = async (toHarness: RuntimeKind) => {
+  const handleSwitchHarness = async (toHarness: RuntimeKind, toModelGroup?: string) => {
     if (!clientRef.current || !activeSession) return;
     const res = await clientRef.current.rpc<{ session: SessionSummary }>('session-runtime.switchHarnessHandover', {
       sessionId: activeSession.id,
       toHarness,
+      ...(toModelGroup ? { toModelGroup } : {}),
     });
     setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
   };
@@ -2395,7 +2625,7 @@ export function App() {
               ? '应用托管与 Space 空间'
               : activeSession
                 ? activeSession.title
-                : '新建任务';
+                : '';
 
   const topbarBranch = activeWorktree?.branch ?? (activeProject?.isGit ? activeProject.defaultBranch : undefined);
 
@@ -2854,7 +3084,12 @@ export function App() {
 
   if (mainView === 'settings') {
     return (
-      <div className="rk-shell">
+      <div
+        className="rk-shell"
+        data-desktop={desktopBridge ? 'true' : undefined}
+        data-desktop-platform={desktopBoot?.runtime.platform}
+      >
+        <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
         <SettingsView
           connected={wsState === 'connected'}
           initialSection={settingsInitialSection}
@@ -2895,7 +3130,13 @@ export function App() {
   }
 
   return (
-    <div className="rk-shell">
+    <div
+      className="rk-shell"
+      data-desktop={desktopBridge ? 'true' : undefined}
+      data-desktop-platform={desktopBoot?.runtime.platform}
+      data-rp-open={rpOpen && !isNoRightPanelView ? 'true' : undefined}
+    >
+      <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
       {/* ================= LEFT SIDEBAR (Resizable 210..380px + 64px Mini Rail) ================= */}
       <aside
         className={`rk-sidebar${sbMini ? ' mini' : ''}${sbResizing ? ' resizing' : ''}`}
@@ -2984,7 +3225,7 @@ export function App() {
                   <circle cx="12" cy="12" r="9" />
                   <path d="M12 8v8M8 12h8" />
                 </svg>
-                <span>新建任务</span>
+                <span>新建</span>
               </button>
               <button
                 type="button"
@@ -3344,7 +3585,7 @@ export function App() {
 
         {/* MINI RAIL BODY (64px · Exact Cindy Image 6 + Hover Flyouts) */}
         <div className="rk-sb-mini-body">
-          <button type="button" className="rk-mini-icon-btn" title="新建任务" onClick={() => handleCreateTask()}>
+          <button type="button" className="rk-mini-icon-btn" title="新建" onClick={() => handleCreateTask()}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
               <circle cx="12" cy="12" r="9" />
               <path d="M12 8v8M8 12h8" />
@@ -3751,7 +3992,7 @@ export function App() {
           </div>
 
           <div className="rk-topbar-right">
-            {mainView === 'session' && wsState === 'connected' && (
+            {mainView === 'session' && Boolean(activeSession) && wsState === 'connected' && (
               <button
                 type="button"
                 className="rk-btn-ghost-sm"
@@ -3788,25 +4029,23 @@ export function App() {
                 </span>
               </button>
             )}
-            {!isNoRightPanelView && (
-              <button
-                type="button"
-                className={`rk-icon-btn${rpOpen ? ' active' : ''}`}
-                title={rpOpen ? '关闭右侧栏' : '打开右侧面板 / 应用栏'}
-                aria-label="切换右侧面板"
-                onClick={() => {
-                  if (rpOpen) setRpOpen(false);
-                  else openRightTab(rpOpenTabs.length > 0 ? rpActiveTab : 'launcher');
-                }}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <rect x="3" y="4" width="18" height="16" rx="2" />
-                  <path d="M15 4v16" />
-                </svg>
-              </button>
-            )}
           </div>
         </header>
+
+        {!isNoRightPanelView && !rpOpen && (
+          <button
+            type="button"
+            className="rk-icon-btn rk-stage-panel-toggle"
+            title="打开右侧面板 / 应用栏"
+            aria-label="切换右侧面板"
+            onClick={() => openRightTab(rpOpenTabs.length > 0 ? rpActiveTab : 'launcher')}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M15 4v16" />
+            </svg>
+          </button>
+        )}
 
         {wsState !== 'connected' && (
           <div className="rk-connect-banner">
@@ -4046,7 +4285,7 @@ export function App() {
         ) : (
           <div className={`rk-stage-split${orcaSplitOpen ? ' split-open' : ''}`}>
             <div className="rk-stage-lead-pane">
-              {(activeProject?.id || activeSession?.projectId) && (
+              {Boolean(activeSession) && (activeProject?.id || activeSession?.projectId) && (
                 <ProjectSopControlCard
                   connected={wsState === 'connected'}
                   projectId={activeProject?.id ?? activeSession!.projectId!}
@@ -4077,6 +4316,43 @@ export function App() {
                 {...(activeProject?.repoUrl ? { defaultRepoUrl: activeProject.repoUrl } : {})}
                 driverCapabilities={driverCapabilities}
                 {...(activeProject?.name ? { activeProjectName: activeProject.name } : {})}
+                activeProjectId={activeProject?.id ?? null}
+                availableProjects={activeProjects.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  rootPath: p.rootPath,
+                  ...(p.repoUrl ? { repoUrl: p.repoUrl } : {}),
+                  ...(p.sourceKind ? { sourceKind: p.sourceKind } : {}),
+                  ...(p.deploymentTarget ? { deploymentTarget: p.deploymentTarget } : {}),
+                  isGit: p.isGit,
+                  ...(p.defaultBranch ? { defaultBranch: p.defaultBranch } : {}),
+                }))}
+                onSelectProject={(pid) => {
+                  setNewProjectDraftMode(false);
+                  setDraftProjectDir('');
+                  setActiveProjectId(pid ?? '');
+                  if (!pid) {
+                    setGitInspection(null);
+                    setSelectedBaseRef('');
+                  }
+                }}
+                onOpenNewProject={() => {
+                  setActiveProjectId('');
+                  setNewProjectDraftMode(true);
+                  setNewProjectName('');
+                  setDraftProjectDir('');
+                  setGitInspection(null);
+                  setSelectedBaseRef('');
+                }}
+                gitInspection={gitInspection}
+                gitInspectLoading={gitInspectLoading}
+                gitFetching={gitFetching}
+                onFetchGitRemote={handleFetchGitRemote}
+                worktreePolicyState={worktreePolicyState}
+                selectedBaseRef={selectedBaseRef}
+                onSelectBaseRef={setSelectedBaseRef}
+                onChangeWorktreePolicy={handleChangeWorktreePolicy}
+                onDraftWorkingDirChange={setDraftProjectDir}
                 {...(topbarBranch ? { worktreeBranch: topbarBranch } : {})}
                 newProjectMode={newProjectDraftMode}
                 newProjectName={newProjectName}

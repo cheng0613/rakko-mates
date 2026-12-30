@@ -5,9 +5,16 @@ import {
   buildSparklineSvgPaths,
   computeAnchoredPopoverPos,
   computeFisheyeWidthPx,
+  computeScrubberStepWidthPx,
+  filterContextProjects,
   formatCompactTokens,
   formatDurationMinSec,
+  formatModelSwitchLabel,
+  formatTokenCountShort,
   formatTpsCompact,
+  formatWorktreePolicyLabel,
+  groupEventsIntoTurns,
+  isRemoteProjectItem,
   parseMarkdownBlocks,
   tokenizeCode,
 } from './index.js';
@@ -19,13 +26,15 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
     expect(UI_SESSION_MANIFEST.rightSidebarTabs?.map((t) => t.id)).toEqual(['diff', 'terminal']);
   });
 
-  it('computes monotonic Gaussian fisheye widths and pairs user turns with assistant excerpts for TurnScrubber', () => {
+  it('computes symmetric discrete steps and monotonic Gaussian fisheye widths for TurnScrubber', () => {
     const peak = computeFisheyeWidthPx(0);
     const mid = computeFisheyeWidthPx(24);
     const far = computeFisheyeWidthPx(140);
-    expect(peak).toBeCloseTo(30, 1);
+    expect(peak).toBeCloseTo(26, 1);
     expect(mid).toBeGreaterThan(far);
-    expect(far).toBeCloseTo(8, 0);
+    expect(far).toBeCloseTo(6, 0);
+
+    expect([0, 1, 2, 3, 4, -2].map(computeScrubberStepWidthPx)).toEqual([26, 20, 14, 10, 6, 14]);
 
     const items = buildScrubberItems(
       [
@@ -72,6 +81,13 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
     const diffTokens = tokenizeCode('@@ -1 +1 @@\n-old\n+new', 'diff');
     expect(diffTokens.some((t) => t.kind === 'del' && t.text.startsWith('-old'))).toBe(true);
     expect(diffTokens.some((t) => t.kind === 'add' && t.text.startsWith('+new'))).toBe(true);
+
+    // Nested bullet list hierarchy
+    const nested = parseMarkdownBlocks(['- Top A', '  - Child A1', '  - Child A2', '- Top B'].join('\n'));
+    expect(nested).toHaveLength(1);
+    expect(nested[0]?.kind).toBe('ul');
+    expect(nested[0]?.nestedItems).toHaveLength(2);
+    expect(nested[0]?.nestedItems?.[0]?.children?.[0]?.items).toEqual(['Child A1', 'Child A2']);
   });
 
   it('never stalls or loops on streaming partial headings, complex code fences, or any character prefix', () => {
@@ -168,5 +184,124 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
     expect(chatPos.side).toBe('above');
     expect(chatPos.top).toBe(820 - 8 - 410);
     expect(chatPos.left).toBe(980 - 416);
+  });
+
+  it('filters local vs remote projects and formats worktree creation policies cleanly', () => {
+    const sample = [
+      { id: 'p1', name: 'rakko-mates', rootPath: 'C:/dev/rakko-mates', sourceKind: 'local_dir' as const, isGit: true },
+      {
+        id: 'p2',
+        name: 'cloud-portal',
+        rootPath: 'C:/cache/cloud-portal',
+        repoUrl: 'https://github.com/org/cloud-portal.git',
+        sourceKind: 'git_repo' as const,
+        isGit: true,
+      },
+      {
+        id: 'p3',
+        name: 'hybrid-app',
+        rootPath: 'C:/dev/hybrid-app',
+        sourceKind: 'local_dir' as const,
+        deploymentTarget: 'cloud_ready' as const,
+        isGit: true,
+      },
+    ];
+    expect(isRemoteProjectItem(sample[0]!)).toBe(false);
+    expect(isRemoteProjectItem(sample[1]!)).toBe(true);
+    expect(isRemoteProjectItem(sample[2]!)).toBe(true);
+    expect(filterContextProjects(sample, '', 'local').map((p) => p.id)).toEqual(['p1']);
+    expect(filterContextProjects(sample, '', 'remote').map((p) => p.id)).toEqual(['p2', 'p3']);
+    expect(filterContextProjects(sample, 'portal', 'all').map((p) => p.id)).toEqual(['p2']);
+    expect(formatWorktreePolicyLabel('on_demand')).toBe('按需创建');
+    expect(formatWorktreePolicyLabel('eager')).toBe('立即创建');
+    expect(formatWorktreePolicyLabel('direct')).toBe('直接在主目录');
+  });
+
+  it('formats Cindy model-switch, handover, and compaction timeline pills with expandable preview metadata', () => {
+    expect(formatTokenCountShort(950)).toBe('950');
+    expect(formatTokenCountShort(70_500)).toBe('70.5k');
+    expect(formatTokenCountShort(518_900)).toBe('518.9k');
+    expect(formatTokenCountShort(1_250_000)).toBe('1.25M');
+
+    const catalog = [
+      { providerId: 'google', protocol: 'openai-compatible', modelId: 'gemini-4-neon', modelGroup: 'expert' },
+      { providerId: 'anthropic', protocol: 'anthropic', modelId: 'claude-sonnet-4-5', modelGroup: 'standard' },
+    ];
+    expect(formatModelSwitchLabel('expert', catalog)).toBe('Google Gemini · gemini-4-neon');
+    expect(formatModelSwitchLabel('standard', catalog)).toBe('Anthropic · claude-sonnet-4-5');
+    expect(formatModelSwitchLabel('fast', catalog)).toBe('fast');
+
+    const turns = groupEventsIntoTurns([
+      {
+        subscriptionId: 'sub_1',
+        seq: 1,
+        topic: 'session.model.switched',
+        data: { fromModelGroup: 'standard', toModelGroup: 'expert', harness: 'pi' },
+      },
+      {
+        subscriptionId: 'sub_1',
+        seq: 2,
+        topic: 'session.handover.completed',
+        data: {
+          fromHarness: 'pi',
+          toHarness: 'claude-code',
+          modelGroup: 'expert',
+          atSeq: 12,
+          ledgerItemCount: 10,
+          filesTouched: ['src/App.tsx'],
+          handoverPreview: '[Rakko Cross-Harness Handover: pi -> claude-code]',
+        },
+      },
+      {
+        subscriptionId: 'sub_1',
+        seq: 3,
+        topic: 'session.event.appended',
+        data: {
+          role: 'system',
+          eventKind: 'compaction',
+          autoCompacted: true,
+          tokensBefore: 518_900,
+          tokensAfter: 70_500,
+          compactedCount: 2,
+          summary: '保留了核心 UI 重构与测试记录。',
+          ledgerItemCount: 4,
+          filesTouched: ['apps/web/src/styles.css'],
+          text: '上下文使用率达 85%，已自动压缩',
+        },
+      },
+      {
+        subscriptionId: 'sub_1',
+        seq: 4,
+        topic: 'session.event.appended',
+        data: {
+          role: 'system',
+          text: '会话上下文已压缩（第 1 次 · 已同步工作台账）。',
+        },
+      },
+    ]);
+
+    expect(turns).toHaveLength(4);
+    expect(turns[0]?.timeline).toMatchObject({
+      type: 'model_switch',
+      fromModelGroup: 'standard',
+      toModelGroup: 'expert',
+    });
+    expect(turns[1]?.timeline).toMatchObject({
+      type: 'handover',
+      fromHarness: 'pi',
+      toHarness: 'claude-code',
+      ledgerItemCount: 10,
+    });
+    expect(turns[2]?.timeline).toMatchObject({
+      type: 'compaction',
+      autoCompacted: true,
+      tokensBefore: 518_900,
+      tokensAfter: 70_500,
+      summary: '保留了核心 UI 重构与测试记录。',
+    });
+    expect(turns[3]?.timeline).toMatchObject({
+      type: 'compaction',
+      autoCompacted: false,
+    });
   });
 });

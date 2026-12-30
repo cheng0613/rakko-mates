@@ -48,6 +48,8 @@ export const DESIGN_SYSTEM_TOKENS = [
   '--tooltip-fg',
   '--tooltip-border',
   '--shadow-tooltip',
+  '--scrubber-idle',
+  '--scrubber-muted',
 ] as const;
 
 export const DESIGN_SYSTEM_SIZE_TOKENS = [
@@ -105,6 +107,7 @@ export const DESIGN_SYSTEM_SIZE_TOKENS = [
   '--tooltip-pad-y',
   '--tooltip-pad-x',
   '--tooltip-max-w',
+  '--size-win-ctrl-w',
 ] as const;
 
 export const DESIGN_SYSTEM_MOTION_TOKENS = [
@@ -114,6 +117,7 @@ export const DESIGN_SYSTEM_MOTION_TOKENS = [
   '--motion-transition-switch',
   '--motion-transition-color',
   '--motion-transition-tooltip',
+  '--motion-transition-scrubber',
 ] as const;
 
 export type DesignTokenName = (typeof DESIGN_SYSTEM_TOKENS)[number];
@@ -131,6 +135,7 @@ export const MOTION_TOKENS: MotionTokenMap = {
   '--motion-transition-switch': 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
   '--motion-transition-color': 'color 180ms ease, background 160ms cubic-bezier(0.22, 1, 0.36, 1)',
   '--motion-transition-tooltip': 'opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1)',
+  '--motion-transition-scrubber': 'width 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, opacity 180ms ease',
 };
 
 export const SIZE_TOKENS: SizeTokenMap = {
@@ -187,6 +192,7 @@ export const SIZE_TOKENS: SizeTokenMap = {
   '--tooltip-pad-y': '6px',
   '--tooltip-pad-x': '12px',
   '--tooltip-max-w': '280px',
+  '--size-win-ctrl-w': '132px',
 };
 
 export const LIGHT_TOKENS: ThemeTokenMap = {
@@ -239,6 +245,8 @@ export const LIGHT_TOKENS: ThemeTokenMap = {
   '--tooltip-fg': '#FAFAFA',
   '--tooltip-border': 'rgba(255, 255, 255, 0.08)',
   '--shadow-tooltip': '0 8px 22px rgba(56, 58, 66, 0.18), 0 2px 6px rgba(56, 58, 66, 0.10)',
+  '--scrubber-idle': 'rgba(56, 58, 66, 0.22)',
+  '--scrubber-muted': 'rgba(56, 58, 66, 0.48)',
 };
 
 export const DARK_TOKENS: ThemeTokenMap = {
@@ -291,6 +299,8 @@ export const DARK_TOKENS: ThemeTokenMap = {
   '--tooltip-fg': '#ECEFF4',
   '--tooltip-border': 'rgba(255, 255, 255, 0.12)',
   '--shadow-tooltip': '0 10px 26px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.32)',
+  '--scrubber-idle': 'rgba(220, 223, 228, 0.22)',
+  '--scrubber-muted': 'rgba(220, 223, 228, 0.48)',
 };
 
 export const THEME_TOKENS: Record<ThemeMode, ThemeTokenMap> = {

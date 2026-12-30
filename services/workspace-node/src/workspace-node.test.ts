@@ -382,15 +382,20 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
     });
 
     try {
-      // 1. Default storage overview reports project_local worktrees, autoGitInit=true, and non-zero usage
+      // 1. Default storage overview is strictly read-only (no mkdirSync side effect); ensureDefaultStorageDirs materializes the 3 default folders
       const ov0 = await svc.getStorageOverview(ctx);
       expect(ov0.defaultProjectsDir).toBe(path.resolve(projectsRoot1).replaceAll('\\', '/'));
       expect(ov0.tasksScratchDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'dialogues').replaceAll('\\', '/'));
       expect(ov0.teammatesWorkspaceDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'bots').replaceAll('\\', '/'));
-      // Cindy parity: all three default folders physically exist right after first overview read
+      expect(fs.existsSync(ov0.tasksScratchDir)).toBe(false);
+      expect(fs.existsSync(ov0.teammatesWorkspaceDir)).toBe(false);
+
+      await svc.ensureDefaultStorageDirs(ctx);
       expect(fs.existsSync(ov0.defaultProjectsDir)).toBe(true);
       expect(fs.existsSync(ov0.tasksScratchDir)).toBe(true);
       expect(fs.existsSync(ov0.teammatesWorkspaceDir)).toBe(true);
+      // Whitespace-only paths must be rejected by Zod schema (.trim().min(1))
+      await expect(svc.updateStorageSettings(ctx, { defaultProjectsDir: '   ' })).rejects.toThrow();
       expect(ov0.isTasksScratchDirDefault).toBe(true);
       expect(ov0.isTeammatesWorkspaceDirDefault).toBe(true);
       expect(ov0.isDefaultProjectsDirDefault).toBe(true);
@@ -595,6 +600,90 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       expect(ovReset.isTasksScratchDirDefault).toBe(true);
       expect(ovReset.isTeammatesWorkspaceDirDefault).toBe(true);
       expect(ovReset.taskExportDir).toBeNull();
+    } finally {
+      await svc.close().catch(() => {});
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('inspects Git branches, linked worktree dirty counts, remote fetch, and global/project worktree policy overrides', async () => {
+    const ctx = makeCtx();
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-git-inspect-'));
+    const bareRemote = path.join(sandbox, 'origin.git');
+    const localRepo = path.join(sandbox, 'app-repo');
+    const wtRoot = path.join(sandbox, 'wt');
+    const svc = createWorkspaceNodeService({
+      repository: new WorkspaceNodeRepository(':memory:'),
+      worktreesRoot: wtRoot,
+      dataDir: path.join(sandbox, 'data'),
+      defaultProjectsDir: path.join(sandbox, 'projects'),
+    });
+
+    try {
+      fs.mkdirSync(bareRemote, { recursive: true });
+      execFileSync('git', ['init', '--bare'], { cwd: bareRemote, stdio: 'ignore' });
+      fs.mkdirSync(localRepo, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: localRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@rakko.dev'], { cwd: localRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: localRepo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(localRepo, 'README.md'), '# hello\n', 'utf8');
+      execFileSync('git', ['add', '-A'], { cwd: localRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: localRepo, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: localRepo, stdio: 'ignore' });
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: localRepo, stdio: 'ignore' });
+      execFileSync('git', ['branch', 'feat/demo'], { cwd: localRepo, stdio: 'ignore' });
+
+      const proj = await svc.registerProject(ctx, { rootPath: localRepo, name: 'AppRepo' });
+      const wt = await svc.createWorktree(ctx, { repoRoot: localRepo, branch: 'rakko/test-wt', baseRef: 'origin/main' });
+      fs.writeFileSync(path.join(wt.path, 'dirty-1.txt'), 'a\n', 'utf8');
+      fs.writeFileSync(path.join(wt.path, 'dirty-2.txt'), 'b\n', 'utf8');
+
+      const insp = await svc.inspectGitWorkspace(ctx, { projectId: proj.id });
+      expect(insp.isGit).toBe(true);
+      expect(insp.hasRemote).toBe(true);
+      expect(insp.defaultRemoteRef).toBe('origin/main');
+      expect(insp.syncStatus).toBe('up_to_date');
+      expect(insp.remoteBranches.some((b) => b.name === 'origin/main' && b.isRecommended)).toBe(true);
+      expect(insp.localBranches.some((b) => b.name === 'feat/demo')).toBe(true);
+      const foundWt = insp.existingWorktrees.find((w) => w.branch === 'rakko/test-wt');
+      expect(foundWt).toBeDefined();
+      expect(foundWt?.dirtyCount).toBe(2);
+      expect(foundWt?.worktreeId).toBe(wt.id);
+
+      const fetched = await svc.fetchGitRemote(ctx, { projectId: proj.id });
+      expect(fetched.ok).toBe(true);
+      expect(fetched.inspection.syncStatus).toBe('up_to_date');
+
+      // Worktree policy: default on_demand -> global eager -> project direct -> reset null follows global eager
+      const p0 = await svc.getWorktreePolicy(ctx, { projectId: proj.id });
+      expect(p0.globalDefault).toBe('on_demand');
+      expect(p0.projectOverride).toBeNull();
+      expect(p0.effectivePolicy).toBe('on_demand');
+
+      const p1 = await svc.setWorktreePolicy(ctx, { globalDefault: 'eager', projectId: proj.id });
+      expect(p1.globalDefault).toBe('eager');
+      expect(p1.effectivePolicy).toBe('eager');
+
+      const p2 = await svc.setWorktreePolicy(ctx, {
+        projectId: proj.id,
+        projectOverride: 'direct',
+        defaultBaseRef: 'origin/main',
+      });
+      expect(p2.projectOverride).toBe('direct');
+      expect(p2.effectivePolicy).toBe('direct');
+      expect(p2.defaultBaseRef).toBe('origin/main');
+
+      const p3 = await svc.setWorktreePolicy(ctx, { projectId: proj.id, projectOverride: null });
+      expect(p3.projectOverride).toBeNull();
+      expect(p3.effectivePolicy).toBe('eager');
+
+      // Git ref option injection & malformed refs must be rejected cleanly
+      await expect(
+        svc.setWorktreePolicy(ctx, { projectId: proj.id, defaultBaseRef: '--upload-pack=evil' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      await expect(
+        svc.createWorktree(ctx, { repoRoot: localRepo, baseRef: '--all' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
     } finally {
       await svc.close().catch(() => {});
       fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });

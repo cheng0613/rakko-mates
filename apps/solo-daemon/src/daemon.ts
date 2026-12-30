@@ -580,6 +580,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     runtimeManager: piRuntimeManager,
     managedPiInstalled: Boolean(resolvedPi),
     ...(resolvedPi ? { managedPiVersion: resolvedPi.version } : {}),
+    materializeWorkspace: async (ctx, req) => {
+      const prepared = await workspaceNode.prepareWorkspaceRun(ctx, {
+        ...(req.projectId ? { projectId: req.projectId } : {}),
+        workingDir: req.workingDir,
+        driver: req.driver,
+        useWorktree: true,
+        ...(req.baseRef ? { baseRef: req.baseRef } : {}),
+        ...(req.workerLabel ? { workerLabel: req.workerLabel } : {}),
+      });
+      return {
+        workingDir: prepared.workingDir,
+        ...(prepared.worktreeId ? { worktreeId: prepared.worktreeId } : {}),
+        ...(prepared.branch ? { branch: prepared.branch } : {}),
+        ...(prepared.containerId ? { containerId: prepared.containerId } : {}),
+        ...(prepared.containerAgentDir ? { containerAgentDir: prepared.containerAgentDir } : {}),
+      };
+    },
     resolveRuntimeBindings: async (ctx, session) => {
       const { sessionToken } = await modelGateway.issueSessionToken(ctx, {
         sessionId: session.id,
@@ -1748,13 +1765,30 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           });
           if (evalRes.allow) {
             res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ allow: true }));
+            res.end(
+              JSON.stringify({
+                allow: true,
+                ...(evalRes.materializedWorktree ? { materializedWorktree: evalRes.materializedWorktree } : {}),
+              }),
+            );
             return;
           }
           if (evalRes.approval) {
             const verdict = await sessionRuntime.waitForApprovalDecision(evalRes.approval.id);
+            const materializedWorktree = verdict.allow
+              ? await sessionRuntime.ensureOnDemandWorktreeForApprovedTool(ctx, {
+                  sessionId: tokenRec.sessionId,
+                  toolName: body.toolName,
+                  toolInput: body.input,
+                })
+              : undefined;
             res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify(verdict));
+            res.end(
+              JSON.stringify({
+                ...verdict,
+                ...(materializedWorktree ? { materializedWorktree } : {}),
+              }),
+            );
             return;
           }
           res.writeHead(200, { 'content-type': 'application/json' });
@@ -3019,6 +3053,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   });
   let autoArchiveTimer: ReturnType<typeof setInterval> | null = null;
   if (opts.dataDir) {
+    void workspaceNode.ensureDefaultStorageDirs(db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)));
     knowledgeMemory.startSchedulerLoop(() => db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)), 15_000);
     const runAutoArchiveSweep = async () => {
       try {
