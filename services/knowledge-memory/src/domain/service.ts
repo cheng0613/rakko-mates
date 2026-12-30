@@ -2198,7 +2198,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
           const llmOut = await opts.fastSummarize(ctx, {
             systemPrompt: [
               'You are compiling an immutable raw/ source into a concise, accurate Markdown summary page for a mainstream LLM Wiki (Karpathy style).',
-              'Rules: preserve concrete names, numbers, requirements, API paths, and constraints verbatim; cite the source asset URI; add relevant [[wikilinks]]; do NOT invent facts.',
+              'Rules: preserve concrete names, numbers, requirements, API paths, and constraints verbatim; cite the source asset URI; add relevant [[wikilinks]]; NEVER invent dates, numbers, or facts not present in the raw source; keep the first summary sentence concise without repeating asset:// URI.',
               schemaPage ? `[SCHEMA.md]\n${schemaPage.content.slice(0, 1000)}` : '',
               indexPage ? `[Current wiki/index.md]\n${indexPage.content.slice(0, 1200)}` : '',
             ]
@@ -2275,7 +2275,13 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         const idxPage = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/index.md');
         const linkToken = `[[sources/${slug}]]`;
         if (idxPage && !idxPage.content.includes(linkToken)) {
-          const entryLine = `- ${linkToken} — ${oneLineSummary.slice(0, 90)} (\`${asset.uri}\`)`;
+          const cleanSummary = oneLineSummary
+            .replace(/`?asset:\/\/[^\s`)]+`?/g, '')
+            .replace(/`/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 90);
+          const entryLine = `- ${linkToken} — ${cleanSummary || asset.name} (\`${asset.uri}\`)`;
           const marker = '## Sources (原典摘要)';
           const nextIdxContent = idxPage.content.includes(marker)
             ? idxPage.content.replace(marker, `${marker}\n${entryLine}`)

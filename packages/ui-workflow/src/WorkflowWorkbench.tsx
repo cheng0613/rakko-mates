@@ -1496,7 +1496,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
       const archivedAssetUris: string[] = [];
       if (projectId && attachedImgs.length > 0) {
         for (const img of attachedImgs) {
-          const put = await invokeRpc<{ asset?: { uri?: string } }>('knowledge-memory.assetPut', {
+          const put = await invokeRpc<{ uri?: string; asset?: { uri?: string } }>('knowledge-memory.assetPut', {
             projectId,
             name: img.name,
             kind: 'image',
@@ -1504,7 +1504,8 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
             dataBase64: img.dataBase64,
             tags: ['copilot', 'diagram'],
           }).catch(() => null);
-          if (put?.asset?.uri) archivedAssetUris.push(put.asset.uri);
+          const putUri = put?.uri ?? put?.asset?.uri;
+          if (putUri) archivedAssetUris.push(putUri);
         }
       }
       const currentDslSummary = JSON.stringify({
@@ -1537,7 +1538,13 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
         sessionId: sid,
         prompt: wrappedPrompt,
         ...(attachedImgs.length > 0
-          ? { images: attachedImgs.map((i) => ({ type: 'image' as const, data: i.dataBase64, mimeType: i.mimeType })) }
+          ? {
+              attachments: attachedImgs.map((i) => ({
+                name: i.name,
+                mimeType: i.mimeType,
+                dataUrl: `data:${i.mimeType};base64,${i.dataBase64}`,
+              })),
+            }
           : {}),
       });
       if (turn?.text && !subscribeSession) {
