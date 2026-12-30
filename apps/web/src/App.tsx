@@ -69,6 +69,11 @@ import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
 import { KnowledgeHubView } from './components/KnowledgeHubView.js';
 import {
+  filterStandaloneSessions,
+  normalizePathKey,
+  sessionMatchesProject,
+} from './sidebar-grouping.js';
+import {
   SettingsView,
   type SettingsProviderItem,
   type SettingsRouteSummary,
@@ -229,10 +234,6 @@ function formatRelativeTime(ms?: number): string {
   return `${Math.floor(hr / 24)} 天`;
 }
 
-function normalizePathKey(p: string): string {
-  return p.replace(/[\\/]+$/, '').toLowerCase();
-}
-
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [mainView, setMainView] = useState<'session' | 'mates' | 'flows' | 'schedules' | 'project_wiki' | 'apps' | 'settings'>('session');
@@ -243,7 +244,6 @@ export function App() {
   const [workflowTargetRunId, setWorkflowTargetRunId] = useState<string>('');
   const [workflowOpenCanvasNonce, setWorkflowOpenCanvasNonce] = useState<number>(0);
   const [workflowsMounted, setWorkflowsMounted] = useState<boolean>(false);
-  const [showInternalSessions, setShowInternalSessions] = useState<boolean>(false);
 
   const isWorkflowSectionView = mainView === 'mates' || mainView === 'flows' || mainView === 'schedules';
   const isNoRightPanelView = isWorkflowSectionView || mainView === 'project_wiki';
@@ -482,7 +482,7 @@ export function App() {
   }, [ctxMenu]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
+  const activeProject = activeProjectId ? (projects.find((p) => p.id === activeProjectId) ?? null) : null;
   const defaultWorkspaceRoot = storageOverview?.defaultProjectsDir ?? '';
   const currentWorkingDir = activeSession?.workingDir ?? activeProject?.rootPath ?? (defaultWorkspaceRoot || '.');
   const activeWorktree = activeSession?.worktreeId
@@ -788,10 +788,24 @@ export function App() {
             lines.push(`- Tool \`${String(d.toolName ?? 'tool')}\``);
           }
         }
-        const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+        const safeName = s.title.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 48) || s.id;
+        const markdownBody = lines.join('\n');
+        // C2.1: When a fixed Task Export Directory is configured in Settings -> 存储空间, write directly without overwriting
+        if (storageOverview?.taskExportDir) {
+          const savedRes = await clientRef.current
+            .rpc<{ saved: boolean; filePath?: string }>('workspace-node.exportTaskMarkdown', {
+              filename: `${safeName}.md`,
+              content: markdownBody,
+            })
+            .catch(() => null);
+          if (savedRes?.saved && savedRes.filePath) {
+            showToast(`已导出 Markdown 至 ${savedRes.filePath}`);
+            return;
+          }
+        }
+        const blob = new Blob([markdownBody], { type: 'text/markdown;charset=utf-8' });
         const href = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        const safeName = s.title.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 48) || s.id;
         a.href = href;
         a.download = `${safeName}.md`;
         document.body.appendChild(a);
@@ -803,7 +817,7 @@ export function App() {
         showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [showToast],
+    [showToast, storageOverview?.taskExportDir],
   );
 
   const scheduleCloseMiniFlyout = () => {
@@ -1310,8 +1324,9 @@ export function App() {
     [theme, inboxItems, openRightTab],
   );
 
-  const handleCreateTask = () => {
+  const handleCreateTask = (keepProject = false) => {
     setNewProjectDraftMode(false);
+    if (!keepProject) setActiveProjectId('');
     setMainView('session');
     setActiveSessionId('');
     unsubRef.current?.();
@@ -1335,6 +1350,10 @@ export function App() {
     setMiniFlyout(null);
     setOrcaSplitOpen(Boolean(activeOrcaLeadIds[sid]));
     const target = sessions.find((x) => x.id === sid);
+    if (target) {
+      const matchedProj = projects.find((p) => !p.archivedAtMs && sessionMatchesProject(target, p));
+      setActiveProjectId(matchedProj ? matchedProj.id : '');
+    }
     if (target?.isUnread) {
       void patchSessionOrg(sid, { isUnread: false });
     }
@@ -1802,11 +1821,23 @@ export function App() {
             })
             .catch(() => {});
         }
+        let tmWorkingDir = opts.workingDir || effectiveProject?.rootPath || defaultWorkspaceRoot || '.';
+        if (
+          !effectiveProject &&
+          (!opts.workingDir?.trim() || opts.workingDir.trim() === '.' || opts.workingDir.trim() === defaultWorkspaceRoot)
+        ) {
+          const allocatedTm = await clientRef.current
+            .rpc<{ workingDir: string; isolated: boolean }>('workspace-node.allocateTeammateWorkspace', {
+              teammateSlug: matchedTm.slug,
+            })
+            .catch(() => null);
+          if (allocatedTm?.workingDir) tmWorkingDir = allocatedTm.workingDir;
+        }
         const tmSes = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
           title: `${effectiveProject ? `${effectiveProject.name} · ` : ''}@${matchedTm.displayName}`,
           harness: matchedTm.defaultHarness,
           modelGroup: matchedTm.modelPolicy.primaryRoute || opts.modelGroup,
-          workingDir: opts.workingDir || effectiveProject?.rootPath || defaultWorkspaceRoot || '.',
+          workingDir: tmWorkingDir,
           permissionMode: matchedTm.permissionMode,
           teammateSlug: matchedTm.slug,
           ...(effectiveProject?.id ? { projectId: effectiveProject.id } : {}),
@@ -2279,13 +2310,9 @@ export function App() {
   );
 
   const activeSessions = useMemo(() => sessions.filter((s) => !s.archivedAtMs), [sessions]);
-  const internalSessionCount = useMemo(
-    () => activeSessions.filter((s) => isInternalExecutionSession(s)).length,
-    [activeSessions, isInternalExecutionSession],
-  );
   const visibleActiveSessions = useMemo(
-    () => (showInternalSessions ? activeSessions : activeSessions.filter((s) => !isInternalExecutionSession(s))),
-    [activeSessions, showInternalSessions, isInternalExecutionSession],
+    () => activeSessions.filter((s) => !isInternalExecutionSession(s)),
+    [activeSessions, isInternalExecutionSession],
   );
   const archivedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archivedAtMs)), [sessions]);
   const activeProjects = useMemo(() => projects.filter((p) => !p.archivedAtMs), [projects]);
@@ -2293,11 +2320,7 @@ export function App() {
 
   const sessionsForProject = useCallback(
     (proj: ProjectSummary) => {
-      const key = normalizePathKey(proj.rootPath);
-      const list = visibleActiveSessions.filter((s) => {
-        if (s.projectId) return s.projectId === proj.id;
-        return normalizePathKey(s.workingDir).startsWith(key);
-      });
+      const list = visibleActiveSessions.filter((s) => sessionMatchesProject(s, proj));
       return [...list].sort((a, b) => {
         const aCtrl = a.sessionKind === 'project_control' ? 1 : 0;
         const bCtrl = b.sessionKind === 'project_control' ? 1 : 0;
@@ -2314,9 +2337,13 @@ export function App() {
     () => visibleActiveSessions.filter((s) => Boolean(s.isPinned)),
     [visibleActiveSessions],
   );
+  const standaloneSessions = useMemo(
+    () => filterStandaloneSessions(visibleActiveSessions, activeProjects),
+    [visibleActiveSessions, activeProjects],
+  );
   const unpinnedSessions = useMemo(
-    () => visibleActiveSessions.filter((s) => !s.isPinned && s.sessionKind !== 'project_control'),
-    [visibleActiveSessions],
+    () => standaloneSessions.filter((s) => !s.isPinned),
+    [standaloneSessions],
   );
 
   const filteredCmdSessions = useMemo(() => {
@@ -2951,7 +2978,7 @@ export function App() {
               <button
                 type="button"
                 className={`rk-sb-nav-item${mainView === 'session' && !activeSessionId ? ' active' : ''}`}
-                onClick={handleCreateTask}
+                onClick={() => handleCreateTask()}
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
                   <circle cx="12" cy="12" r="9" />
@@ -3116,7 +3143,7 @@ export function App() {
               )}
             </div>
 
-            {/* 2. 会话 (Independent Section) */}
+            {/* 2. 会话 (Standalone Sessions Only — Project Sessions Live Inside Project Folders) */}
             <div aria-label="任务会话列表">
               <div className="rk-sb-sec-head">
                 <button
@@ -3127,19 +3154,6 @@ export function App() {
                   <span>会话</span>
                   {secChevronSvg}
                 </button>
-                <span className="rk-capsules" style={{ gap: 4 }}>
-                  {internalSessionCount > 0 && (
-                    <button
-                      type="button"
-                      className="rk-sb-sec-action"
-                      title={showInternalSessions ? '折叠节点/Worker 内部子会话' : '显示隐藏的 SOP 节点与 Worker 子会话'}
-                      onClick={() => setShowInternalSessions((v) => !v)}
-                    >
-                      {showInternalSessions ? '隐子会话' : `子会话·${internalSessionCount}`}
-                    </button>
-                  )}
-                  <span className="tabular-nums">Solo · {unpinnedSessions.length}</span>
-                </span>
               </div>
               {!collapsedSections.sessions && unpinnedSessions.length > 0 && (
                 <div className="rk-sb-list">
@@ -3330,7 +3344,7 @@ export function App() {
 
         {/* MINI RAIL BODY (64px · Exact Cindy Image 6 + Hover Flyouts) */}
         <div className="rk-sb-mini-body">
-          <button type="button" className="rk-mini-icon-btn" title="新建任务" onClick={handleCreateTask}>
+          <button type="button" className="rk-mini-icon-btn" title="新建任务" onClick={() => handleCreateTask()}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
               <circle cx="12" cy="12" r="9" />
               <path d="M12 8v8M8 12h8" />
@@ -3574,7 +3588,7 @@ export function App() {
                         onClick={() => {
                           if (proj) setActiveProjectId(proj.id);
                           setMiniFlyout(null);
-                          handleCreateTask();
+                          handleCreateTask(true);
                         }}
                       >
                         <span style={{ color: 'var(--text-secondary)', fontSize: 13 }}>+ 在此项目新建任务</span>
@@ -3623,13 +3637,9 @@ export function App() {
             <>
               <div className="rk-mf-head">
                 <span className="rk-mf-title">会话</span>
-                <span className="rk-mf-meta tabular-nums">{activeSessions.length} 个会话</span>
               </div>
               <div className="rk-mf-list">
-                {activeSessions.length === 0 ? (
-                  <div className="rk-sb-empty-hint">暂无历史任务</div>
-                ) : (
-                  activeSessions.map((s) => (
+                {standaloneSessions.map((s) => (
                     <button
                       key={s.id}
                       type="button"
@@ -3645,8 +3655,7 @@ export function App() {
                       </div>
                       {s.updatedAtMs && <span className="rk-mf-row-right tabular-nums">{formatRelativeTime(s.updatedAtMs)}</span>}
                     </button>
-                  ))
-                )}
+                  ))}
               </div>
             </>
           )}
@@ -3949,11 +3958,20 @@ export function App() {
             onStartChatWithTeammate={(tm: TeammateRecord) => {
               void (async () => {
                 if (!clientRef.current) return;
+                let tmDir = activeProject?.rootPath ?? '';
+                if (!tmDir) {
+                  const alloc = await clientRef.current
+                    .rpc<{ workingDir: string; isolated: boolean }>('workspace-node.allocateTeammateWorkspace', {
+                      teammateSlug: tm.slug,
+                    })
+                    .catch(() => null);
+                  tmDir = alloc?.workingDir || currentWorkingDir;
+                }
                 const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
                   title: `与 ${tm.displayName} 对话`,
                   harness: tm.defaultHarness,
                   modelGroup: tm.modelPolicy.primaryRoute,
-                  workingDir: currentWorkingDir,
+                  workingDir: tmDir,
                   permissionMode: tm.permissionMode,
                   teammateSlug: tm.slug,
                   ...(activeProject?.id ? { projectId: activeProject.id } : {}),
@@ -4145,7 +4163,7 @@ export function App() {
                 onOpenHostedApp={openHostedAppInSidePanel}
                 onOpenModelSettings={() => openSettingsPage('providers')}
                 onSelectSessionRef={handleSelectSession}
-                onNewTask={handleCreateTask}
+                onNewTask={() => handleCreateTask()}
                 orcaMode={{
                   pendingEnabled: pendingOrcaMode,
                   teamActive: Boolean(orcaTeam && orcaTeam.status === 'active'),

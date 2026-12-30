@@ -516,6 +516,28 @@ export class SessionRuntimeRepository {
     }
   }
 
+  archiveInactiveSessions(workspaceId: string, cutoffMs: number, excludeIds: Set<string>, nowMs = Date.now()): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM sr_sessions
+         WHERE workspace_id = ?
+           AND archived_at_ms IS NULL
+           AND is_pinned = 0
+           AND status != 'running'
+           AND (session_kind IS NULL OR session_kind NOT IN ('project_control', 'orca_worker', 'workflow_node', 'flow_copilot'))
+           AND updated_at_ms < ?`,
+      )
+      .all(workspaceId, cutoffMs) as Array<{ id: string }>;
+    const archivedIds: string[] = [];
+    const stmt = this.db.prepare('UPDATE sr_sessions SET archived_at_ms = ? WHERE id = ? AND archived_at_ms IS NULL');
+    for (const r of rows) {
+      if (excludeIds.has(r.id)) continue;
+      const res = stmt.run(nowMs, r.id);
+      if (Number(res.changes) > 0) archivedIds.push(r.id);
+    }
+    return archivedIds;
+  }
+
   listPendingQuestions(sessionId?: string): AsyncQuestionRecord[] {
     const rows = (
       sessionId

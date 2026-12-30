@@ -609,7 +609,10 @@ if (gotSingleInstanceLock) {
             await new Promise(r => setTimeout(r, 350));
             const storagePageText = document.body.textContent ?? '';
             const storagePanelReady =
-              storagePageText.includes('存储空间与工作区目录') &&
+              storagePageText.includes('本地存储空间') &&
+              storagePageText.includes('媒体文件') &&
+              storagePageText.includes('存储位置') &&
+              storagePageText.includes('自动归档') &&
               storagePageText.includes('.rakko-worktrees/');
 
             const ok =

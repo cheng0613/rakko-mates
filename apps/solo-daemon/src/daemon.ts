@@ -3017,8 +3017,23 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     port: opts.sandboxPort ?? (opts.port === 0 || opts.port === undefined ? 0 : port + 1),
     host,
   });
+  let autoArchiveTimer: ReturnType<typeof setInterval> | null = null;
   if (opts.dataDir) {
     knowledgeMemory.startSchedulerLoop(() => db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent)), 15_000);
+    const runAutoArchiveSweep = async () => {
+      try {
+        const ctx = db.createRequestContext(createPrefixedId(ID_PREFIXES.sessionEvent));
+        const ov = await workspaceNode.getStorageOverview(ctx);
+        if (ov.autoArchiveAfterDays > 0) {
+          await sessionRuntime.archiveInactiveSessions(ctx, { olderThanDays: ov.autoArchiveAfterDays });
+        }
+      } catch {
+        // Ignore transient sweep errors
+      }
+    };
+    void runAutoArchiveSweep();
+    autoArchiveTimer = setInterval(() => void runAutoArchiveSweep(), 60 * 60 * 1000);
+    autoArchiveTimer.unref();
   }
   logger.info('Solo daemon started', { host, port, sandboxPort: sandboxHandle.port, dbPath });
 
@@ -3044,6 +3059,10 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     eventBus,
     appendSessionEvent,
     async close() {
+      if (autoArchiveTimer) {
+        clearInterval(autoArchiveTimer);
+        autoArchiveTimer = null;
+      }
       knowledgeMemory.stopSchedulerLoop();
       for (const ws of wss.clients) {
         ws.terminate();

@@ -476,4 +476,102 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
+
+  it('Stage C2.1 (C2-05): supports Cindy-parity cache clearing, 4 independent storage locations, teammate workspaces, and collision-free task exports', async () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-c21-storage-'));
+    const dataDir = path.join(sandbox, 'app-data');
+    const projectsRoot = path.join(sandbox, 'RakkoProjects');
+    const customDialogues = path.join(sandbox, 'CustomDialogues');
+    const customTeammates = path.join(sandbox, 'CustomBots');
+    const customExports = path.join(sandbox, 'Exports');
+    const wtRoot = path.join(dataDir, 'worktrees');
+    const dbFile = path.join(dataDir, 'solo.sqlite');
+    fs.mkdirSync(path.join(dataDir, 'project-assets'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'project-assets', 'raw-keep.md'), '# keep me\n', 'utf8');
+    fs.mkdirSync(path.join(dataDir, 'cache', 'images'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'cache', 'images', 'shot.png'), Buffer.alloc(4096, 1));
+    fs.mkdirSync(path.join(dataDir, 'cache', 'attachments'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'cache', 'attachments', 'spec.pdf'), Buffer.alloc(2048, 2));
+    fs.mkdirSync(path.join(dataDir, 'cache', 'remote-images'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'cache', 'remote-images', 'avatar.webp'), Buffer.alloc(1024, 3));
+
+    const ctx = makeCtx();
+    const svc = createWorkspaceNodeService({
+      repository: new WorkspaceNodeRepository(dbFile),
+      worktreesRoot: wtRoot,
+      dataDir,
+      defaultProjectsDir: projectsRoot,
+    });
+
+    try {
+      const ov0 = await svc.getStorageOverview(ctx);
+      expect(ov0.usage.imageCacheBytes).toBe(4096);
+      expect(ov0.usage.attachmentCacheBytes).toBe(2048);
+      expect(ov0.usage.remoteImageCacheBytes).toBe(1024);
+      expect(ov0.dbAlertThresholdBytes).toBe(10 * 1024 * 1024 * 1024);
+      expect(ov0.taskExportDir).toBeNull();
+      expect(ov0.autoArchiveAfterDays).toBe(0);
+      expect(ov0.isTasksScratchDirDefault).toBe(true);
+      expect(ov0.isTeammatesWorkspaceDirDefault).toBe(true);
+
+      // Exporting before taskExportDir is set reports saved=false so UI prompts user
+      expect(await svc.exportTaskMarkdown(ctx, { filename: 'note.md', content: '# hi' })).toEqual({ saved: false });
+
+      // Clear ONLY image_cache -> leaves attachment_cache, remote_image_cache, and project-assets intact
+      const cleared = await svc.clearStorageCache(ctx, { target: 'image_cache' });
+      expect(cleared.freedBytes).toBe(4096);
+      expect(cleared.removedEntries).toBe(1);
+      expect(cleared.overview.usage.imageCacheBytes).toBe(0);
+      expect(cleared.overview.usage.attachmentCacheBytes).toBe(2048);
+      expect(cleared.overview.usage.remoteImageCacheBytes).toBe(1024);
+      expect(fs.existsSync(path.join(dataDir, 'project-assets', 'raw-keep.md'))).toBe(true);
+
+      // Customizing all 3 independent paths + autoArchiveAfterDays (while blocking appDataDir)
+      await expect(svc.updateStorageSettings(ctx, { taskExportDir: dataDir })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      const ov1 = await svc.updateStorageSettings(ctx, {
+        tasksScratchDir: customDialogues,
+        teammatesWorkspaceDir: customTeammates,
+        taskExportDir: customExports,
+        autoArchiveAfterDays: 30,
+      });
+      expect(ov1.tasksScratchDir).toBe(path.resolve(customDialogues).replaceAll('\\', '/'));
+      expect(ov1.teammatesWorkspaceDir).toBe(path.resolve(customTeammates).replaceAll('\\', '/'));
+      expect(ov1.taskExportDir).toBe(path.resolve(customExports).replaceAll('\\', '/'));
+      expect(ov1.isTasksScratchDirDefault).toBe(false);
+      expect(ov1.isTeammatesWorkspaceDirDefault).toBe(false);
+      expect(ov1.autoArchiveAfterDays).toBe(30);
+
+      // Allocate dialogue & teammate workspaces inside their custom roots
+      const dlg = await svc.allocateTaskWorkspace(ctx, { titleHint: 'Weekly Plan' });
+      expect(dlg.workingDir.startsWith(ov1.tasksScratchDir + '/')).toBe(true);
+      const tmWs = await svc.allocateTeammateWorkspace(ctx, { teammateSlug: 'code-reviewer' });
+      expect(tmWs.workingDir).toBe(`${ov1.teammatesWorkspaceDir}/code-reviewer`);
+      expect(fs.existsSync(tmWs.workingDir)).toBe(true);
+
+      // Non-overwriting Markdown export into taskExportDir
+      const exp1 = await svc.exportTaskMarkdown(ctx, { filename: 'weekly.md', content: '# V1\r\n' });
+      const exp2 = await svc.exportTaskMarkdown(ctx, { filename: 'weekly.md', content: '# V2\n' });
+      expect(exp1.saved).toBe(true);
+      expect(exp2.saved).toBe(true);
+      expect(exp1.filePath).toMatch(/\/weekly\.md$/);
+      expect(exp2.filePath).toMatch(/\/weekly-2\.md$/);
+      expect(fs.readFileSync(exp1.filePath!, 'utf8')).toBe('# V1\n');
+      expect(fs.readFileSync(exp2.filePath!, 'utf8')).toBe('# V2\n');
+
+      // Reset overrides cleanly back to defaults
+      const ovReset = await svc.updateStorageSettings(ctx, {
+        tasksScratchDir: null,
+        teammatesWorkspaceDir: null,
+        taskExportDir: null,
+      });
+      expect(ovReset.isTasksScratchDirDefault).toBe(true);
+      expect(ovReset.isTeammatesWorkspaceDirDefault).toBe(true);
+      expect(ovReset.taskExportDir).toBeNull();
+    } finally {
+      await svc.close().catch(() => {});
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
 });

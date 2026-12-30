@@ -939,6 +939,7 @@ export function SettingsView({
               invokeRpc={invokeRpc}
               onStorageOverviewChange={(next) => onStorageOverviewChange?.(next)}
               {...(onDesktopBootChange ? { onDesktopBootChange } : {})}
+              onSessionsArchived={onRefreshProviders}
               showToast={showToast}
             />
           ) : section === 'general' || section === 'shortcuts' || section === 'about' ? (
