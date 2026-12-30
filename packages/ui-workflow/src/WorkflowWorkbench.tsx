@@ -61,6 +61,7 @@ import {
   type WorkflowCanvasNodeData,
 } from './graph-codec.js';
 import { GateEvidenceCard } from './GateEvidenceCard.js';
+import { LiveStepSessionTelemetry } from './ProjectSopControlCard.js';
 
 export type WorkflowWorkbenchTab = 'designer' | 'runs' | 'teammates' | 'scheduler';
 
@@ -80,6 +81,7 @@ export interface WorkflowWorkbenchProps {
   onStartChatWithTeammate?: (teammate: TeammateRecord) => void;
   onLaunchBlueprintInOrca?: (blueprint: TeamBlueprintRecord) => void;
   onOpenPreviewUrl?: (url: string) => void;
+  onOpenSession?: (sessionId: string) => void;
 }
 
 interface CopilotMessage {
@@ -203,6 +205,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     onStartChatWithTeammate,
     onLaunchBlueprintInOrca,
     onOpenPreviewUrl,
+    onOpenSession,
   } = props;
 
   const availableGroups = modelGroups.length > 0 ? modelGroups : ['standard', 'fast', 'expert'];
@@ -2280,8 +2283,17 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                             <span>#{s.attempt}</span>
                             <span>${microsToUsd(s.costMicros).toFixed(4)}</span>
                             {s.startedAtMs && s.finishedAtMs && <span>{formatDurationMs(s.finishedAtMs - s.startedAtMs)}</span>}
-                            {s.reusedFromStepId && <span>{s.reusedFromStepId === 'pin_mock' ? '📌 Mock' : '复用 $0'}</span>}
+                            {s.reusedFromStepId && <span>{s.reusedFromStepId === 'pin_mock' ? 'Mock' : '复用 $0'}</span>}
                           </div>
+                          {s.sessionId && s.status === 'running' && (
+                            <LiveStepSessionTelemetry
+                              sessionId={s.sessionId}
+                              running
+                              startedAtMs={s.startedAtMs}
+                              {...(subscribeSession ? { subscribeSession } : {})}
+                              {...(onOpenSession ? { onOpenSession } : {})}
+                            />
+                          )}
                           {s.error && <div className="rk-orca-error-banner">{s.error}</div>}
                           {s.output !== undefined && (
                             <pre className="rk-diff-pre font-mono" style={{ maxHeight: 110 }}>
@@ -2289,6 +2301,15 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                             </pre>
                           )}
                           <div className="rk-capsules">
+                            {s.sessionId && s.status !== 'running' && onOpenSession && (
+                              <button
+                                type="button"
+                                className="rk-btn-ghost-sm"
+                                onClick={() => onOpenSession(s.sessionId!)}
+                              >
+                                查看会话 ↗
+                              </button>
+                            )}
                             {s.status === 'succeeded' && (
                               <button
                                 type="button"
@@ -2557,6 +2578,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                           }
                         >
                           <option value="resume_on_rework">resume_on_rework（打回返工续接原会话）</option>
+                          <option value="share_run_session">share_run_session（同 Run 串联节点共享上下文）</option>
                           <option value="fresh">fresh（每次新建干净上下文）</option>
                         </select>
                       </label>
@@ -3175,15 +3197,35 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                             {s.reusedFromStepId ? ' (复用 Checkpoint $0)' : ''}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          className="rk-btn-ghost-sm"
-                          disabled={busy}
-                          onClick={() => void handleReplayNode(s.nodeId)}
-                        >
-                          从此重跑 ($0 复用上游)
-                        </button>
+                        <div className="rk-capsules">
+                          {s.sessionId && s.status !== 'running' && onOpenSession && (
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => onOpenSession(s.sessionId!)}
+                            >
+                              查看会话 ↗
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            disabled={busy}
+                            onClick={() => void handleReplayNode(s.nodeId)}
+                          >
+                            从此重跑 ($0 复用上游)
+                          </button>
+                        </div>
                       </div>
+                      {s.sessionId && s.status === 'running' && (
+                        <LiveStepSessionTelemetry
+                          sessionId={s.sessionId}
+                          running
+                          startedAtMs={s.startedAtMs}
+                          {...(subscribeSession ? { subscribeSession } : {})}
+                          {...(onOpenSession ? { onOpenSession } : {})}
+                        />
+                      )}
                       {s.error && <div className="rk-orca-error-banner">{s.error}</div>}
                       {s.output !== undefined && (
                         <pre className="rk-diff-pre font-mono" style={{ maxHeight: 140 }}>

@@ -860,6 +860,9 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           input.teammate?.personaPrompt
             ? `[Teammate: ${input.teammate.displayName} (${input.teammate.slug})]\n${input.teammate.personaPrompt}`
             : '',
+          mergedCaps.effectivePermissionMode === 'read-only'
+            ? '[Permission Mode: read-only — Do NOT call write/edit/bash tools; return your complete structured deliverable directly as Markdown text in your reply.]'
+            : '',
           mergedCaps.promptAppendix ? `[Node Overlay Instructions]\n${mergedCaps.promptAppendix}` : '',
         ].filter(Boolean);
         const persona = personaParts.length > 0 ? `${personaParts.join('\n\n')}\n\n` : '';
@@ -869,19 +872,26 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           return rows.filter((r) => r.sessionId === sid).reduce((acc, r) => acc + r.costMicros, 0);
         };
 
-        // B2.5: resume_on_rework reuses this node's own prior session so the agent never loses rework context
-        if (input.resumeSessionId && input.contextMode === 'resume_on_rework') {
+        // B2.5 / B2.7: resume_on_rework or share_run_session reuses an existing session so context stays continuous
+        if (
+          input.resumeSessionId &&
+          (input.contextMode === 'resume_on_rework' || input.contextMode === 'share_run_session')
+        ) {
           const existingSes = await sessionRuntime
             .getSession(ctx, { sessionId: input.resumeSessionId })
             .catch(() => null);
           if (existingSes) {
+            input.onSessionBound?.(existingSes.id);
             const beforeMicros = await sumSessionCostMicros(existingSes.id);
-            const reworkPrefix = input.reworkReason
-              ? `[Human Gate Rework Request]\nReason: ${input.reworkReason}\nPlease refine your prior output in this same context.\n\n`
-              : '[Rework Continuation]\n';
+            const prefix =
+              input.contextMode === 'share_run_session'
+                ? `${persona}[SOP Step: ${input.nodeId}]\n`
+                : input.reworkReason
+                  ? `[Human Gate Rework Request]\nReason: ${input.reworkReason}\nPlease refine your prior output in this same context.\n\n`
+                  : '[Rework Continuation]\n';
             const turn = await sessionRuntime.sendTurn(ctx, {
               sessionId: existingSes.id,
-              prompt: `${reworkPrefix}${input.prompt}`,
+              prompt: `${prefix}${input.prompt}`,
             });
             const afterMicros = await sumSessionCostMicros(existingSes.id);
             return { text: turn.text, sessionId: existingSes.id, costMicros: Math.max(0, afterMicros - beforeMicros) };
@@ -926,6 +936,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               ...(input.capabilityOverlay ? { capabilityOverlay: input.capabilityOverlay } : {}),
               ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
             });
+            input.onSessionBound?.(ses.id);
             const turn = await sessionRuntime.sendTurn(ctx, {
               sessionId: ses.id,
               prompt: `${persona}${input.prompt}`,
@@ -946,7 +957,9 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           permissionMode: 'workspace-write',
           workingDir: input.workingDir,
           ...(input.projectId ? { projectId: input.projectId } : {}),
+          sessionKind: 'workflow_node',
         });
+        input.onSessionBound?.(leadSes.id);
         const started = await orcaCoordinator.startTeam(ctx, {
           leadSessionId: leadSes.id,
           title: `SOP ${input.nodeId}`,
@@ -993,6 +1006,9 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           toolName: input.toolName,
           ...(input.arguments ? { arguments: input.arguments } : {}),
         }),
+      interruptSession: async (ctx, sessionId) => {
+        await sessionRuntime.interruptTurn(ctx, { sessionId }).catch(() => {});
+      },
       putProjectAsset: async (ctx, input) => {
         const asset = await knowledgeMemory.assetPut(ctx, {
           projectId: input.projectId,

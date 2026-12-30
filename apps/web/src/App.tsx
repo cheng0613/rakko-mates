@@ -46,7 +46,7 @@ import {
 } from '@rakko/ui-host-sdk';
 import { AppHostingWorkbench, HostedAppSidePanelRunner } from '@rakko/ui-app-hosting';
 import { OrcaSplitView } from '@rakko/ui-orca';
-import { WorkflowWorkbench, type WorkflowWorkbenchTab } from '@rakko/ui-workflow';
+import { ProjectSopControlCard, WorkflowWorkbench, type WorkflowWorkbenchTab } from '@rakko/ui-workflow';
 import {
   SessionWorkbench,
   type AsyncQuestionItem,
@@ -232,6 +232,7 @@ export function App() {
   const [mainView, setMainView] = useState<'session' | 'workflows' | 'project_wiki' | 'apps'>('session');
   const [workflowWorkbenchTab, setWorkflowWorkbenchTab] = useState<WorkflowWorkbenchTab>('designer');
   const [workflowTargetRunId, setWorkflowTargetRunId] = useState<string>('');
+  const [showInternalSessions, setShowInternalSessions] = useState<boolean>(false);
   const [waitingWfRuns, setWaitingWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [appWorkbenchTab, setAppWorkbenchTab] = useState<'market' | 'space' | 'publish' | 'manage'>('market');
   const [sandboxOrigin, setSandboxOrigin] = useState('');
@@ -1262,6 +1263,23 @@ export function App() {
         .rpc('knowledge-memory.wikiEnsureIndex', { projectId: proj.id, projectName: proj.name })
         .catch(() => {});
 
+      // Auto-create the single Project Control Session that manages all SOP runs & node telemetry for this project
+      const controlSes = await clientRef.current
+        .rpc<SessionSummary>('session-runtime.createSession', {
+          title: `${proj.name} · 项目主控`,
+          harness: 'pi',
+          modelGroup: routes[0]?.group ?? 'standard',
+          workingDir: proj.rootPath || '.',
+          permissionMode: 'workspace-write',
+          projectId: proj.id,
+          sessionKind: 'project_control',
+        })
+        .catch(() => null);
+      if (controlSes) {
+        setSessions((prev) => [controlSes, ...prev.filter((x) => x.id !== controlSes.id)]);
+        setActiveSessionId(controlSes.id);
+      }
+
       setProjects((prev) => [proj, ...prev.filter((x) => x.id !== proj.id)]);
       setActiveProjectId(proj.id);
       setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
@@ -1276,9 +1294,9 @@ export function App() {
       if (preferredMode === 'workflow') {
         setWorkflowWorkbenchTab('designer');
         setMainView('workflows');
-        showToast(`已创建项目「${proj.name}」并初始化 LLM Wiki，可在右侧编排助手描述流程`);
+        showToast(`已创建项目「${proj.name}」，已就绪项目主控会话与 LLM Wiki`);
       } else {
-        handleCreateTask();
+        setMainView('session');
         setPendingOrcaMode(true);
         showToast(`已创建项目「${proj.name}」并开启 Orca 协同模式，直接输入目标即可启动`);
       }
@@ -1482,10 +1500,16 @@ export function App() {
               async: true,
             },
           );
-          showToast(`已通过 @${matchedWf.slug} 启动 SOP 运行 ${started.run.id.slice(-8)}（可切至流程画布追踪）`);
           setWorkflowTargetRunId(started.run.id);
-          setMainView('workflows');
-          setWorkflowWorkbenchTab('runs');
+          if (activeProject?.id) {
+            // Stay right inside the Project Control Session so all node statuses are managed in one unified conversation!
+            showToast(`已在项目主控启动 @${matchedWf.slug} (${started.run.id.slice(-8)})，节点状态实时汇总中`);
+            setMainView('session');
+          } else {
+            showToast(`已通过 @${matchedWf.slug} 启动 SOP 运行 ${started.run.id.slice(-8)}（可切至流程画布追踪）`);
+            setMainView('workflows');
+            setWorkflowWorkbenchTab('runs');
+          }
           return;
         } catch (err) {
           showToast(`启动 @${matchedWf.slug} 失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1894,7 +1918,58 @@ export function App() {
     return out;
   }, [routes]);
 
+  const isInternalExecutionSession = useCallback((s: SessionSummary): boolean => {
+    if (s.sessionKind === 'project_control') return false;
+    if (s.sessionKind === 'workflow_node' || s.sessionKind === 'orca_worker' || s.sessionKind === 'flow_copilot') {
+      return true;
+    }
+    // Legacy pre-B2.7 internal worker/node sessions stored with default session_kind='chat'
+    return /^(\[[^\]]+\]\s|SOP\s)/.test(s.title);
+  }, []);
+
+  const ensureAndOpenProjectControlSession = useCallback(
+    async (proj: ProjectSummary) => {
+      setActiveProjectId(proj.id);
+      setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
+      const existing = sessions.find(
+        (s) => !s.archivedAtMs && s.projectId === proj.id && s.sessionKind === 'project_control',
+      );
+      if (existing) {
+        handleSelectSession(existing.id);
+        return;
+      }
+      if (!clientRef.current || wsState !== 'connected') {
+        setMainView('session');
+        return;
+      }
+      try {
+        const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
+          title: `${proj.name} · 项目主控`,
+          harness: 'pi',
+          modelGroup: routes[0]?.group ?? 'standard',
+          workingDir: proj.rootPath || '.',
+          permissionMode: 'workspace-write',
+          projectId: proj.id,
+          sessionKind: 'project_control',
+        });
+        setSessions((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
+        handleSelectSession(created.id);
+      } catch {
+        setMainView('session');
+      }
+    },
+    [sessions, wsState, routes, handleSelectSession],
+  );
+
   const activeSessions = useMemo(() => sessions.filter((s) => !s.archivedAtMs), [sessions]);
+  const internalSessionCount = useMemo(
+    () => activeSessions.filter((s) => isInternalExecutionSession(s)).length,
+    [activeSessions, isInternalExecutionSession],
+  );
+  const visibleActiveSessions = useMemo(
+    () => (showInternalSessions ? activeSessions : activeSessions.filter((s) => !isInternalExecutionSession(s))),
+    [activeSessions, showInternalSessions, isInternalExecutionSession],
+  );
   const archivedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archivedAtMs)), [sessions]);
   const activeProjects = useMemo(() => projects.filter((p) => !p.archivedAtMs), [projects]);
   const archivedProjects = useMemo(() => projects.filter((p) => Boolean(p.archivedAtMs)), [projects]);
@@ -1902,18 +1977,30 @@ export function App() {
   const sessionsForProject = useCallback(
     (proj: ProjectSummary) => {
       const key = normalizePathKey(proj.rootPath);
-      return activeSessions.filter((s) => {
+      const list = visibleActiveSessions.filter((s) => {
         if (s.projectId) return s.projectId === proj.id;
         return normalizePathKey(s.workingDir).startsWith(key);
       });
+      return [...list].sort((a, b) => {
+        const aCtrl = a.sessionKind === 'project_control' ? 1 : 0;
+        const bCtrl = b.sessionKind === 'project_control' ? 1 : 0;
+        if (aCtrl !== bCtrl) return bCtrl - aCtrl;
+        return (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0);
+      });
     },
-    [activeSessions],
+    [visibleActiveSessions],
   );
 
   const pinnedProjects = useMemo(() => activeProjects.filter((p) => Boolean(p.isPinned)), [activeProjects]);
   const unpinnedProjects = useMemo(() => activeProjects.filter((p) => !p.isPinned), [activeProjects]);
-  const pinnedSessions = useMemo(() => activeSessions.filter((s) => Boolean(s.isPinned)), [activeSessions]);
-  const unpinnedSessions = useMemo(() => activeSessions.filter((s) => !s.isPinned), [activeSessions]);
+  const pinnedSessions = useMemo(
+    () => visibleActiveSessions.filter((s) => Boolean(s.isPinned)),
+    [visibleActiveSessions],
+  );
+  const unpinnedSessions = useMemo(
+    () => visibleActiveSessions.filter((s) => !s.isPinned && s.sessionKind !== 'project_control'),
+    [visibleActiveSessions],
+  );
 
   const filteredCmdSessions = useMemo(() => {
     const q = cmdQuery.trim().toLowerCase();
@@ -2162,6 +2249,13 @@ export function App() {
         {isExpanded && (
           <div className="rk-sb-nested">
             <div className="rk-sb-proj-shortcuts">
+              <button
+                type="button"
+                className="rk-btn-ghost-sm"
+                onClick={() => void ensureAndOpenProjectControlSession(p)}
+              >
+                主控
+              </button>
               <button
                 type="button"
                 className="rk-btn-ghost-sm"
@@ -2478,7 +2572,19 @@ export function App() {
                   <span>会话</span>
                   {secChevronSvg}
                 </button>
-                <span className="tabular-nums">Solo · {unpinnedSessions.length}</span>
+                <span className="rk-capsules" style={{ gap: 4 }}>
+                  {internalSessionCount > 0 && (
+                    <button
+                      type="button"
+                      className="rk-sb-sec-action"
+                      title={showInternalSessions ? '折叠节点/Worker 内部子会话' : '显示隐藏的 SOP 节点与 Worker 子会话'}
+                      onClick={() => setShowInternalSessions((v) => !v)}
+                    >
+                      {showInternalSessions ? '隐子会话' : `子会话·${internalSessionCount}`}
+                    </button>
+                  )}
+                  <span className="tabular-nums">Solo · {unpinnedSessions.length}</span>
+                </span>
               </div>
               {!collapsedSections.sessions && (
                 <div className="rk-sb-list">
@@ -3091,9 +3197,9 @@ export function App() {
               <button
                 type="button"
                 className={mainView === 'session' ? 'rk-btn-solid' : 'rk-btn-outline'}
-                onClick={() => setMainView('session')}
+                onClick={() => void ensureAndOpenProjectControlSession(activeProject)}
               >
-                对话 / Orca
+                项目主控 / Orca
               </button>
               <button
                 type="button"
@@ -3123,6 +3229,7 @@ export function App() {
             invokeRpc={invokeAppRpc}
             subscribeWorkflowRun={subscribeChildWorkflowRun}
             subscribeSession={subscribeChildSession}
+            onOpenSession={(sid) => handleSelectSession(sid)}
             onBorrowWorkspace={(dir, runId) => {
               void (async () => {
                 if (!clientRef.current) return;
@@ -3230,6 +3337,26 @@ export function App() {
         ) : (
           <div className={`rk-stage-split${orcaSplitOpen ? ' split-open' : ''}`}>
             <div className="rk-stage-lead-pane">
+              {(activeProject?.id || activeSession?.projectId) && (
+                <ProjectSopControlCard
+                  connected={wsState === 'connected'}
+                  projectId={activeProject?.id ?? activeSession!.projectId!}
+                  {...(activeProject?.name ? { projectName: activeProject.name } : {})}
+                  workingDir={activeProject?.rootPath ?? activeSession?.workingDir ?? '.'}
+                  {...(workflowTargetRunId ? { focusRunId: workflowTargetRunId } : {})}
+                  invokeRpc={invokeAppRpc}
+                  subscribeWorkflowRun={subscribeChildWorkflowRun}
+                  subscribeSession={subscribeChildSession}
+                  onOpenSession={(sid) => handleSelectSession(sid)}
+                  onOpenWorkflowCanvas={(runId) => {
+                    if (runId) setWorkflowTargetRunId(runId);
+                    setWorkflowWorkbenchTab('designer');
+                    setMainView('workflows');
+                  }}
+                  onOpenPreviewUrl={(url) => window.open(url, '_blank', 'noopener')}
+                  onNotify={(msg) => showToast(msg)}
+                />
+              )}
               <SessionWorkbench
                 bridge={bridge}
                 connected={wsState === 'connected'}

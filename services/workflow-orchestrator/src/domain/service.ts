@@ -60,6 +60,7 @@ export interface WorkflowRuntimeDeps {
       contextMode?: WorkflowNodeContextMode;
       reworkReason?: string;
       callContext: CallContext;
+      onSessionBound?: (sessionId: string) => void;
     },
   ): Promise<{ text: string; output?: unknown; costMicros?: number; sessionId?: string; previewAssetUris?: string[] }>;
   runOrcaTeamNode?(
@@ -74,8 +75,10 @@ export interface WorkflowRuntimeDeps {
       blueprint?: TeamBlueprintRecord | null;
       initialTasks?: unknown[];
       callContext: CallContext;
+      onSessionBound?: (sessionId: string) => void;
     },
   ): Promise<{ teamId: string; summary: string; worktreeBranches?: string[]; costMicros?: number }>;
+  interruptSession?(ctx: RequestContext, sessionId: string): Promise<void>;
   runShellCommand?(
     ctx: RequestContext,
     input: { command: string; cwd: string; timeoutSec?: number },
@@ -330,6 +333,22 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
   const { repository, eventBus, onRunStreamEvent } = opts;
   const runtime: WorkflowRuntimeDeps = opts.runtime ?? {};
   const cancelledRuns = new Set<string>();
+  const activeRunSessions = new Map<string, Set<string>>();
+
+  const trackRunSession = (runId: string, sessionId: string) => {
+    let set = activeRunSessions.get(runId);
+    if (!set) {
+      set = new Set<string>();
+      activeRunSessions.set(runId, set);
+    }
+    set.add(sessionId);
+  };
+  const untrackRunSession = (runId: string, sessionId: string) => {
+    const set = activeRunSessions.get(runId);
+    if (!set) return;
+    set.delete(sessionId);
+    if (set.size === 0) activeRunSessions.delete(runId);
+  };
 
   const emitRunUpdated = (ctx: RequestContext, run: WorkflowRunRecord, currentStepIds: string[]) => {
     const payload = {
@@ -621,7 +640,11 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           const prompt = contextChunks.length > 0 ? `${contextChunks.join('\n\n')}\n\n${basePrompt}` : basePrompt;
 
           const contextMode: WorkflowNodeContextMode =
-            resolvedConfig.contextMode === 'resume_on_rework' ? 'resume_on_rework' : 'fresh';
+            resolvedConfig.contextMode === 'resume_on_rework'
+              ? 'resume_on_rework'
+              : resolvedConfig.contextMode === 'share_run_session'
+                ? 'share_run_session'
+                : 'fresh';
           const reworkInfo =
             run.inputs.__rework && typeof run.inputs.__rework === 'object'
               ? (run.inputs.__rework as { reason?: string })
@@ -633,34 +656,52 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
               .filter((s) => s.nodeId === node.id && Boolean(s.sessionId))
               .pop();
             resumeSessionId = priorWithSession?.sessionId;
+          } else if (contextMode === 'share_run_session') {
+            const priorShared = repository
+              .listStepRuns(run.id)
+              .filter((s) => s.nodeType === 'teammate_agent' && Boolean(s.sessionId))
+              .pop();
+            resumeSessionId = priorShared?.sessionId;
           }
           if (!runtime.runAgentNode) {
             output = { text: `[Simulated agent ${slug || 'default'}] ${prompt}`, simulated: true };
           } else {
-            const res = await runtime.runAgentNode(ctx, {
-              runId: run.id,
-              nodeId: node.id,
-              prompt,
-              workingDir: run.workingDir,
-              ...(run.projectId ? { projectId: run.projectId } : {}),
-              teammate,
-              ...(capabilityOverlay ? { capabilityOverlay } : {}),
-              ...(contextConfig ? { contextConfig } : {}),
-              ...(run.contextSnapshotId ? { contextSnapshotId: run.contextSnapshotId } : {}),
-              ...(typeof resolvedConfig.modelGroup === 'string'
-                ? { modelGroup: resolvedConfig.modelGroup }
-                : capabilityOverlay?.modelGroup
-                  ? { modelGroup: capabilityOverlay.modelGroup }
-                  : {}),
-              ...(resumeSessionId ? { resumeSessionId } : {}),
-              contextMode,
-              ...(reworkInfo?.reason ? { reworkReason: reworkInfo.reason } : {}),
-              callContext,
-            });
-            costMicros = res.costMicros ?? 0;
-            stepSessionId = res.sessionId;
-            output = res.output ?? { text: res.text, sessionId: res.sessionId };
-            if (res.previewAssetUris) previewAssetUris.push(...res.previewAssetUris);
+            let boundSid: string | undefined;
+            try {
+              const res = await runtime.runAgentNode(ctx, {
+                runId: run.id,
+                nodeId: node.id,
+                prompt,
+                workingDir: run.workingDir,
+                ...(run.projectId ? { projectId: run.projectId } : {}),
+                teammate,
+                ...(capabilityOverlay ? { capabilityOverlay } : {}),
+                ...(contextConfig ? { contextConfig } : {}),
+                ...(run.contextSnapshotId ? { contextSnapshotId: run.contextSnapshotId } : {}),
+                ...(typeof resolvedConfig.modelGroup === 'string'
+                  ? { modelGroup: resolvedConfig.modelGroup }
+                  : capabilityOverlay?.modelGroup
+                    ? { modelGroup: capabilityOverlay.modelGroup }
+                    : {}),
+                ...(resumeSessionId ? { resumeSessionId } : {}),
+                contextMode,
+                ...(reworkInfo?.reason ? { reworkReason: reworkInfo.reason } : {}),
+                callContext,
+                onSessionBound: (sid) => {
+                  boundSid = sid;
+                  stepSessionId = sid;
+                  trackRunSession(run.id, sid);
+                  const boundStep = repository.updateStepRun(step.id, { sessionId: sid });
+                  if (boundStep) emitStepUpdated(run.id, boundStep);
+                },
+              });
+              costMicros = res.costMicros ?? 0;
+              stepSessionId = res.sessionId ?? boundSid;
+              output = res.output ?? { text: res.text, sessionId: stepSessionId };
+              if (res.previewAssetUris) previewAssetUris.push(...res.previewAssetUris);
+            } finally {
+              if (boundSid) untrackRunSession(run.id, boundSid);
+            }
           }
 
           // Optional JSON output schema verification
@@ -881,23 +922,35 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           if (!runtime.runOrcaTeamNode) {
             output = { teamId: 'tm_simulated', summary: `Simulated Orca team for: ${goal}`, worktreeBranches: [] };
           } else {
-            const res = await runtime.runOrcaTeamNode(ctx, {
-              runId: run.id,
-              nodeId: node.id,
-              goal,
-              workingDir: run.workingDir,
-              ...(run.projectId ? { projectId: run.projectId } : {}),
-              ...(bpSlug ? { teamBlueprintSlug: bpSlug } : {}),
-              blueprint,
-              ...(initialTasks ? { initialTasks } : {}),
-              callContext: guardedCtx,
-            });
-            costMicros = res.costMicros ?? 0;
-            output = {
-              teamId: res.teamId,
-              summary: res.summary,
-              worktreeBranches: res.worktreeBranches ?? [],
-            };
+            let boundOrcaSid: string | undefined;
+            try {
+              const res = await runtime.runOrcaTeamNode(ctx, {
+                runId: run.id,
+                nodeId: node.id,
+                goal,
+                workingDir: run.workingDir,
+                ...(run.projectId ? { projectId: run.projectId } : {}),
+                ...(bpSlug ? { teamBlueprintSlug: bpSlug } : {}),
+                blueprint,
+                ...(initialTasks ? { initialTasks } : {}),
+                callContext: guardedCtx,
+                onSessionBound: (sid) => {
+                  boundOrcaSid = sid;
+                  stepSessionId = sid;
+                  trackRunSession(run.id, sid);
+                  const boundStep = repository.updateStepRun(step.id, { sessionId: sid });
+                  if (boundStep) emitStepUpdated(run.id, boundStep);
+                },
+              });
+              costMicros = res.costMicros ?? 0;
+              output = {
+                teamId: res.teamId,
+                summary: res.summary,
+                worktreeBranches: res.worktreeBranches ?? [],
+              };
+            } finally {
+              if (boundOrcaSid) untrackRunSession(run.id, boundOrcaSid);
+            }
           }
         } else if (node.type === 'deterministic') {
           const kind = String(resolvedConfig.kind ?? 'script');
@@ -1025,6 +1078,18 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
           );
         }
 
+        // Respect mid-flight cancellation so interrupted turns never overwrite 'cancelled' with 'succeeded'
+        if (cancelledRuns.has(run.id) || repository.getRunById(run.id)?.status === 'cancelled') {
+          const cancelled = repository.updateStepRun(step.id, {
+            status: 'cancelled',
+            ...(stepSessionId ? { sessionId: stepSessionId } : {}),
+            error: 'Cancelled by user',
+            finishedAtMs: Date.now(),
+          })!;
+          emitStepUpdated(run.id, cancelled);
+          return cancelled;
+        }
+
         const finished = repository.updateStepRun(step.id, {
           status: 'succeeded',
           ...(stepSessionId ? { sessionId: stepSessionId } : {}),
@@ -1051,6 +1116,15 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         emitRunUpdated(ctx, repository.getRunById(run.id)!, [node.id]);
         return finished;
       } catch (err) {
+        if (cancelledRuns.has(run.id) || repository.getRunById(run.id)?.status === 'cancelled') {
+          const cancelled = repository.updateStepRun(step.id, {
+            status: 'cancelled',
+            error: 'Cancelled by user',
+            finishedAtMs: Date.now(),
+          })!;
+          emitStepUpdated(run.id, cancelled);
+          return cancelled;
+        }
         const errMsg = err instanceof Error ? err.message : String(err);
         const errCode = err instanceof RakkoError ? err.code : 'INTERNAL_ERROR';
 
@@ -1824,9 +1898,11 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
       const latestMap = repository.getLatestStepMap(run.id);
       const now = Date.now();
       const childRunIds: string[] = [];
+      const sessionIdsToInterrupt = new Set<string>(activeRunSessions.get(run.id) ?? []);
       for (const step of latestMap.values()) {
         if (step.status === 'running' || step.status === 'waiting_human' || step.status === 'queued') {
           if (step.childRunId) childRunIds.push(step.childRunId);
+          if (step.sessionId) sessionIdsToInterrupt.add(step.sessionId);
           repository.updateStepRun(step.id, {
             status: 'cancelled',
             error: input.reason ?? 'Cancelled by user',
@@ -1842,6 +1918,11 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
         updatedAtMs: now,
       })!;
       emitRunUpdated(ctx, updated, []);
+      if (runtime.interruptSession) {
+        for (const sid of sessionIdsToInterrupt) {
+          await runtime.interruptSession(ctx, sid).catch(() => {});
+        }
+      }
       for (const cid of childRunIds) {
         const child = repository.getRunById(cid);
         if (child && (child.status === 'running' || child.status === 'waiting_human' || child.status === 'queued')) {
