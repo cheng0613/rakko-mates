@@ -6,7 +6,7 @@
 
 针对 Stage C 桌面壳落地后的日常使用痛点，从「应用启动 → 新建任务/项目 → 存储与 Worktree 管理」全链路做一次彻底收口：
 1. **彻底淘汰危险的 `.` 目录回退**：防止新建任务/项目在未填路径时意外落入 `rakko-mates` 源码目录或桌面程序安装资源目录；
-2. **对齐 Cindy 隔离工作区理念**：未选目录的临时任务自动分配受管独立空目录；未填路径的新建项目自动在默认项目根目录（默认 `~/RakkoProjects`）下建独立文件夹并默认自动 `git init`（带初始提交），开箱即支持 Worktree、Git Diff 与 Checkpoint 回滚；
+2. **对齐 Cindy 隔离工作区理念**：未选目录的临时任务自动分配受管独立空目录；未填路径的新建项目自动在默认项目根目录下建独立文件夹并默认自动 `git init`（带初始提交），开箱即支持 Worktree、Git Diff 与 Checkpoint 回滚。**默认目录与 Cindy 完全一致（C2-06）**：「对话工作区」默认 `<appDataDir>/owners/<workspaceId>/dialogues`、「伙伴工作区」默认 `<appDataDir>/owners/<workspaceId>/bots`（应用托管、首次读取即自动创建，可一键「打开目录」），「新项目存放位置」默认用户桌面 `~/Desktop`（无桌面目录时回退 `~/RakkoProjects`，标记「推荐」）；三者均可更改并随时「恢复默认」；
 3. **硬防线**：严禁将应用数据目录（`appDataDir`）及其上级目录选作项目工作目录；
 4. **做实「设置 → 存储空间」**：统一管理默认项目根目录、应用数据目录（体积统计 + 打开文件夹 + 桌面端迁移/切换并安全重启本机引擎 + `VACUUM INTO` 一键备份）与 Worktree 存放策略；
 5. **Worktree 迁入项目就近可见**：默认在 Git 仓库内 `.rakko-worktrees/<可读名>` 创建 Worktree 并自动写入 `.git/info/exclude`（绝不污染 `.gitignore` 与 `git status`），会话顶栏提供一键 Diff / 打开目录 / 合回清理。

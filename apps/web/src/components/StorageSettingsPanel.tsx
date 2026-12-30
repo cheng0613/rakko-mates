@@ -676,7 +676,7 @@ export function StorageSettingsPanel({
                 </button>
               </div>
             </div>
-            {renderInlineLocationEditor('defaultProjectsDir', '已更新新项目存放位置', '例如：C:/Users/you/RakkoProjects')}
+            {renderInlineLocationEditor('defaultProjectsDir', '已更新新项目存放位置', '例如：C:/Users/you/Desktop')}
           </div>
 
           {/* 3.4 任务导出位置 */}

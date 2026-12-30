@@ -385,7 +385,15 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       // 1. Default storage overview reports project_local worktrees, autoGitInit=true, and non-zero usage
       const ov0 = await svc.getStorageOverview(ctx);
       expect(ov0.defaultProjectsDir).toBe(path.resolve(projectsRoot1).replaceAll('\\', '/'));
-      expect(ov0.tasksScratchDir).toBe(path.join(projectsRoot1, '_tasks').replaceAll('\\', '/'));
+      expect(ov0.tasksScratchDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'dialogues').replaceAll('\\', '/'));
+      expect(ov0.teammatesWorkspaceDir).toBe(path.join(dataDir, 'owners', ctx.workspaceId, 'bots').replaceAll('\\', '/'));
+      // Cindy parity: all three default folders physically exist right after first overview read
+      expect(fs.existsSync(ov0.defaultProjectsDir)).toBe(true);
+      expect(fs.existsSync(ov0.tasksScratchDir)).toBe(true);
+      expect(fs.existsSync(ov0.teammatesWorkspaceDir)).toBe(true);
+      expect(ov0.isTasksScratchDirDefault).toBe(true);
+      expect(ov0.isTeammatesWorkspaceDirDefault).toBe(true);
+      expect(ov0.isDefaultProjectsDirDefault).toBe(true);
       expect(ov0.appDataDir).toBe(path.resolve(dataDir).replaceAll('\\', '/'));
       expect(ov0.worktreeLocationMode).toBe('project_local');
       expect(ov0.autoGitInitNewProjects).toBe(true);
@@ -542,6 +550,24 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       expect(ov1.isTasksScratchDirDefault).toBe(false);
       expect(ov1.isTeammatesWorkspaceDirDefault).toBe(false);
       expect(ov1.autoArchiveAfterDays).toBe(30);
+
+      // Cindy parity: with no injected defaultProjectsDir, new projects default to the user's Desktop (when present)
+      const bareSvc = createWorkspaceNodeService({
+        repository: new WorkspaceNodeRepository(':memory:'),
+        worktreesRoot: path.join(sandbox, 'bare-data', 'worktrees'),
+        dataDir: path.join(sandbox, 'bare-data'),
+      });
+      try {
+        const desktop = path.join(os.homedir(), 'Desktop');
+        const expectedDefault = fs.existsSync(desktop) ? desktop : path.join(os.homedir(), 'RakkoProjects');
+        const bareOv = await bareSvc.getStorageOverview(ctx);
+        expect(bareOv.defaultProjectsDir).toBe(path.resolve(expectedDefault).replaceAll('\\', '/'));
+        expect(bareOv.isDefaultProjectsDirDefault).toBe(true);
+        expect(bareOv.tasksScratchDir.endsWith(`/owners/${ctx.workspaceId}/dialogues`)).toBe(true);
+        expect(bareOv.teammatesWorkspaceDir.endsWith(`/owners/${ctx.workspaceId}/bots`)).toBe(true);
+      } finally {
+        await bareSvc.close();
+      }
 
       // Allocate dialogue & teammate workspaces inside their custom roots
       const dlg = await svc.allocateTaskWorkspace(ctx, { titleHint: 'Weekly Plan' });
