@@ -13,6 +13,7 @@ import {
   type OnEdgesChange,
   type OnNodesChange,
 } from '@xyflow/react';
+import { Bot, Check, ChevronDown, ICON_STROKE, Pin, Play, Square, User } from '@rakko/design-system/icons';
 import {
   WorkflowDslV1Schema,
   microsToUsd,
@@ -1107,7 +1108,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
       setPinnedOutputs(next);
       setPinJsonError('');
       syncCanvasFromDsl(dsl, activeRunDetail?.steps, { pinned: next });
-      setNotice(`📌 已冻结节点 ${selectedNodeId} 为 Mock 输出（试跑 $0 跳过执行）`);
+      setNotice(`已冻结节点 ${selectedNodeId} 为 Mock 输出（试跑 $0 跳过执行）`);
     } catch (err) {
       setPinJsonError(err instanceof Error ? err.message : 'JSON 格式无效');
     }
@@ -1117,7 +1118,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
     const next = { ...pinnedOutputs, [nodeId]: output ?? { text: '' } };
     setPinnedOutputs(next);
     syncCanvasFromDsl(dsl, activeRunDetail?.steps, { pinned: next });
-    setNotice(`📌 已将节点 ${nodeId} 的实测输出冻结为 Mock（后续调试可直接复用）`);
+    setNotice(`已将节点 ${nodeId} 的实测输出冻结为 Mock（后续调试可直接复用）`);
   };
 
   const handleAddNode = (item: (typeof PALETTE_ITEMS)[number]) => {
@@ -1271,14 +1272,14 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
       syncCanvasFromDsl(latestDsl, detail.steps);
       if (detail.run.status === 'succeeded') {
         setTestRunning(false);
-        setNotice(`✅ 草稿试跑通过 (${detail.run.id.slice(-6)})！现在可点击「✓ 验真发布」`);
+        setNotice(`草稿试跑通过 (${detail.run.id.slice(-6)})！现在可点击「验真发布」`);
       } else if (detail.run.status === 'waiting_human') {
         setTestRunning(false);
         void loadGateEvidence(detail.run.id, detail.run.pendingGateNodeId);
-        setNotice(`⏸ 试跑到达人工审阅关卡「${detail.run.pendingGateNodeId}」，可直接在右侧面板审核证据`);
+        setNotice(`试跑到达人工审阅关卡「${detail.run.pendingGateNodeId}」，可直接在右侧面板审核证据`);
       } else if (detail.run.status === 'failed' || detail.run.status === 'cancelled') {
         setTestRunning(false);
-        setNotice(`❌ 试跑未通过（${detail.run.status}）：${detail.run.error ?? '请查看右侧执行日志或让编排助手修复'}`);
+        setNotice(`试跑未通过（${detail.run.status}）：${detail.run.error ?? '请查看右侧执行日志或让编排助手修复'}`);
       }
       await refreshAll();
     } catch (err) {
@@ -2422,7 +2423,8 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                 title="配置入参、版本历史与项目上下文工程策略"
                 onClick={() => setShowSettingsDrawer((v) => !v)}
               >
-                参数·上下文 ▾
+                <span>参数·上下文</span>
+                <ChevronDown size={12} strokeWidth={ICON_STROKE} />
               </button>
               {dslUndoStack.length > 0 && (
                 <button type="button" className="rk-btn-ghost-sm" onClick={handleUndoDsl}>
@@ -2441,18 +2443,27 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
               </button>
               {testRunning && activeRunDetail ? (
                 <button type="button" className="rk-btn-danger" disabled={busy} onClick={() => void handleCancelActiveRun()}>
-                  ■ 停止
+                  <Square size={11} strokeWidth={ICON_STROKE} fill="currentColor" />
+                  <span>停止</span>
                 </button>
               ) : (
                 <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleTestRunDraft()}>
-                  ▶ 试跑
+                  <Play size={12} strokeWidth={ICON_STROKE} />
+                  <span>试跑</span>
                 </button>
               )}
               <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleSaveWorkflow(false)}>
                 保存草稿
               </button>
               <button type="button" className="rk-btn-outline" disabled={busy} onClick={() => void handleSaveWorkflow(true)}>
-                {lastTestRun?.run.status === 'succeeded' ? '✓ 验真发布' : '发布'}
+                {lastTestRun?.run.status === 'succeeded' ? (
+                  <>
+                    <Check size={13} strokeWidth={ICON_STROKE} />
+                    <span>验真发布</span>
+                  </>
+                ) : (
+                  '发布'
+                )}
               </button>
               <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleRunWorkflow()}>
                 运行
@@ -2504,9 +2515,13 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                       title={tm.kind === 'human' ? `点击添加为真人审批节点 (@${tm.slug})` : `点击添加为 AI 伙伴节点 (@${tm.slug})`}
                       onClick={() => void handleAddTeammateNode(tm)}
                     >
-                      <span className="rk-truncate">
-                        {tm.kind === 'human' ? '👤 ' : '🤖 '}
-                        {tm.displayName}
+                      <span className="rk-truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        {tm.kind === 'human' ? (
+                          <User size={13} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                        ) : (
+                          <Bot size={13} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                        )}
+                        <span className="rk-truncate">{tm.displayName}</span>
                       </span>
                       <span className="font-mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                         {boundTeammateSlugSet.has(tm.slug) ? '本项目' : tm.kind === 'human' ? '审批' : tm.roleCategory}
@@ -2733,7 +2748,10 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                       {microsToUsd((activeRunDetail ?? lastTestRun)!.run.spentMicros).toFixed(4)}
                     </span>
                     {Object.keys(pinnedOutputs).length > 0 && (
-                      <span className="rk-pill">📌 {Object.keys(pinnedOutputs).length} 节点已冻结 Mock</span>
+                      <span className="rk-pill">
+                        <Pin size={11} strokeWidth={ICON_STROKE} />
+                        <span>{Object.keys(pinnedOutputs).length} 节点已冻结 Mock</span>
+                      </span>
                     )}
                     {(activeRunDetail ?? lastTestRun)!.run.error && (
                       <span className="rk-truncate" style={{ fontSize: 11.5, color: 'var(--status-danger)', maxWidth: 280 }}>
@@ -3117,7 +3135,8 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                         <div className="rk-capsules">
                           {activeRunDetail.run.status === 'running' && (
                             <button type="button" className="rk-btn-danger" disabled={busy} onClick={() => void handleCancelActiveRun()}>
-                              ■ 停止
+                              <Square size={11} strokeWidth={ICON_STROKE} fill="currentColor" />
+                              <span>停止</span>
                             </button>
                           )}
                           {onBorrowWorkspace && (
@@ -3200,9 +3219,11 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                               <button
                                 type="button"
                                 className="rk-btn-ghost-sm"
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                                 onClick={() => handlePinRealStepOutput(s.nodeId, s.output)}
                               >
-                                📌 冻结为 Mock
+                                <Pin size={12} strokeWidth={ICON_STROKE} />
+                                <span>冻结为 Mock</span>
                               </button>
                             )}
                             <button
@@ -3218,7 +3239,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                       ))}
                     </>
                   ) : (
-                    <div className="rk-sb-empty-hint">点击顶栏「▶ 试跑测试」或选中节点点击「▶ 仅测此步」，可在此实时追踪执行与同屏审批。</div>
+                    <div className="rk-sb-empty-hint">点击顶栏「试跑」或选中节点点击「仅测此步」，可在此实时追踪执行与同屏审批。</div>
                   )}
                 </div>
               ) : selectedEdge ? (
@@ -3282,7 +3303,8 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                       title="仅独立运行此节点（复用已冻结的上游 Pin Mock，零等待）"
                       onClick={() => void handleRunSingleNode(selectedNode.id)}
                     >
-                      ▶ 仅测此步
+                      <Play size={12} strokeWidth={ICON_STROKE} />
+                      <span>仅测此步</span>
                     </button>
                     <button
                       type="button"
@@ -3307,7 +3329,10 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                   {selectedNode.id in pinnedOutputs && (
                     <div className="rk-wf-section-card">
                       <div className="rk-approval-head">
-                        <strong style={{ fontSize: 11.5 }}>📌 冻结 Mock 数据（仅调试态生效，$0）</strong>
+                        <strong style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <Pin size={12} strokeWidth={ICON_STROKE} />
+                          <span>冻结 Mock 数据（仅调试态生效，$0）</span>
+                        </strong>
                         <button type="button" className="rk-btn-ghost-sm" onClick={() => handleTogglePinSelectedNode(true)}>
                           应用 JSON
                         </button>
@@ -3443,7 +3468,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                           <option value="">默认 Pi 引擎</option>
                           {aiTeammates.map((t) => (
                             <option key={t.id} value={t.slug}>
-                              🤖 {t.displayName} (@{t.slug})
+                              [AI] {t.displayName} (@{t.slug})
                             </option>
                           ))}
                         </select>
@@ -3897,7 +3922,7 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
                           <option value="">按角色（Owner / Admin）</option>
                           {humanTeammates.map((ht) => (
                             <option key={ht.id} value={ht.slug}>
-                              👤 {ht.displayName} (@{ht.slug})
+                              [真人] {ht.displayName} (@{ht.slug})
                             </option>
                           ))}
                         </select>

@@ -103,7 +103,7 @@ flowchart TD
 
 目标全景共 **6 个纯共享与 UI 基座包 + 7 个独立自治模块 UI 包 + 9 个可独立部署的业务服务模块 + 6 个装配应用入口**（详见 [方案 6](./specs/06-web-workbench-ux.md) 与 [方案 7：开源复用与可独立服务化架构](./specs/07-open-source-landscape-and-modular-services.md)），采用「**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**」布局——单机同进程零配置启动，团队版后端可按需拆为独立微服务，任意单个 `services/<x>` + `packages/ui-<x>` + `apps/standalone-shell` 未来亦可独立打包发布为单品应用：
 
-> **当前实施进度对齐（Stage A–C）**：仓库已落地 **6 个纯共享基座包 + 4 个自治 UI 包**（`ui-session`、`ui-orca`、`ui-workflow`、`ui-app-hosting`）+ **8 个自治业务服务**（除 `cua-sandbox` 外全部就绪）+ **3 个应用入口**（`solo-daemon`、`web`、`desktop`）。知识库与设置视图当前暂挂在 `apps/web` 内，将与 `services/cua-sandbox`、`packages/ui-{cua,knowledge,settings-team}`、`apps/{standalone-shell,api-gateway,node-agent}` 一并按 Stage B3/D 路线拆出收口。
+> **当前实施进度对齐（Stage A–C + B2.9）**：仓库已落地 **6 个纯共享基座包 + 5 个自治 UI 包**（`ui-session`、`ui-orca`、`ui-workflow`、`ui-app-hosting`、`ui-knowledge`）+ **8 个自治业务服务**（除 `cua-sandbox` 外全部就绪）+ **3 个应用入口**（`solo-daemon`、`web`、`desktop`）。设置视图当前暂挂在 `apps/web` 内，将与 `services/cua-sandbox`、`packages/ui-{cua,settings-team}`、`apps/{standalone-shell,api-gateway,node-agent}` 一并按 Stage B3/D 路线拆出收口。
 
 ```text
 rakko-mates/
@@ -431,7 +431,7 @@ erDiagram
 
 全套架构已拆解为 **12 份 L2 技术方案 + 2 份 ADR + 1 份源码级依赖核实报告**，统一实行 **SemVer 文档版本号治理（`vMajor.Minor`）**，共沉淀 **90+ 项自动化契约、安全、UX 与架构守卫验收标准**：
 
-- **工程协作宪法**：[AGENTS.md](../AGENTS.md)（`v1.2`）
+- **工程协作宪法**：[AGENTS.md](../AGENTS.md)（`v1.3`）
 - **工程执行主待办清单**：[TODO.md](./TODO.md)（`v2.6` · Stage A–D 可勾选任务表）
 - **架构决策记录（ADR）**：[ADR-0001 受管 Pi 运行时](./adr/0001-managed-pi-runtime-versioning.md)（`v1.0`）· [ADR-0002 双模工作区、桌面壳与 LoopForge 路线重排](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)（`v1.0`）· [ADR-0003 Stage B 项目资产中枢、Pi Orca 与 LoopForge 重排](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md)（`v1.0`）· [ADR-0004 Electron 薄桌面壳与 DesktopBridge 隔离](./adr/0004-electron-thin-desktop-shell-and-bridge.md)（`v1.0`）
 - **UI 设计与提交规范**：[DESIGN.md](./design-rules/DESIGN.md)（`v1.1`）· [git-commit-conventions.md](./contributing/git-commit-conventions.md)（`v1.1`）

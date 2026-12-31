@@ -12,6 +12,7 @@
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",
+    "dev:network": "node scripts/dev.mjs --network",
     "dev:build": "node scripts/dev.mjs --build",
     "desktop": "pnpm --filter @rakko/desktop run start",
     "desktop:stage": "pnpm --filter @rakko/desktop run stage",

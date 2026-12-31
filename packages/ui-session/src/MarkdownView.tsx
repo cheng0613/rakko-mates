@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { FileCode2, ICON_STROKE } from '@rakko/design-system/icons';
 
 export interface MarkdownListItem {
   text: string;
@@ -254,7 +255,7 @@ export function tokenizeCode(code: string, lang: string): CodeToken[] {
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const tokenRe =
-    /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\((?:https?|file):\/\/[^)]+\))/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let k = 0;
@@ -276,13 +277,23 @@ function renderInline(text: string): ReactNode[] {
     } else if (tok.startsWith('*') && tok.endsWith('*')) {
       nodes.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     } else if (tok.startsWith('[')) {
-      const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+      const lm = tok.match(/^\[([^\]]+)\]\(((?:https?|file):\/\/[^)]+)\)$/);
       if (lm) {
-        nodes.push(
-          <a key={k++} href={lm[2]} target="_blank" rel="noreferrer" className="rk-md-link">
-            {lm[1]}
-          </a>,
-        );
+        const href = lm[2]!;
+        if (href.startsWith('file://')) {
+          nodes.push(
+            <span key={k++} className="rk-md-file-ref font-mono" title={href.replace(/^file:\/\/\/?/, '')}>
+              <FileCode2 size={13} strokeWidth={ICON_STROKE} />
+              <span>{lm[1]}</span>
+            </span>,
+          );
+        } else {
+          nodes.push(
+            <a key={k++} href={href} target="_blank" rel="noreferrer" className="rk-md-link">
+              {lm[1]}
+            </a>,
+          );
+        }
       } else {
         nodes.push(tok);
       }

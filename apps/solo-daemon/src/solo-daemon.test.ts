@@ -1023,4 +1023,45 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Wave 1 Security: enforces HTTP request body size limits and Vite server.fs lockdown against .rakko-data exposure', async () => {
+    // 1. Verify apps/web/vite.config.ts explicitly locks server.fs so dev:network cannot serve .rakko-data secrets
+    const viteCfgPath = path.resolve(import.meta.dirname, '..', '..', 'web', 'vite.config.ts');
+    const viteCfgText = fs.readFileSync(viteCfgPath, 'utf8');
+    expect(viteCfgText).toContain('strict: true');
+    expect(viteCfgText).toContain('**/.rakko-data/**');
+    expect(viteCfgText).toContain('**/local_access_token');
+    expect(viteCfgText).toContain('**/*.dpapi');
+
+    // 2. Verify daemon HTTP internal routes reject oversized bodies (>2 MiB on /api/runtime/question)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-body-cap-'));
+    const dataDir = path.join(tmpDir, 'data');
+    const workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(workDir, { recursive: true });
+    const daemon = await createSoloDaemon({ dataDir });
+    try {
+      const ctx = daemon.db.createRequestContext('tr_body_cap');
+      const ses = await daemon.sessionRuntime.createSession(ctx, { title: 'Cap Test', workingDir: workDir });
+      const issued = await daemon.modelGateway.issueSessionToken(ctx, {
+        sessionId: ses.id,
+        allowedGroups: ['standard'],
+      });
+      const hugePayload = JSON.stringify({ prompt: 'x'.repeat(2 * 1024 * 1024 + 4096) });
+      const res = await fetch(`${daemon.baseUrl}/api/runtime/question`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-rakko-session-token': issued.sessionToken,
+        },
+        body: hugePayload,
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { ok: boolean; error?: { code?: string; message?: string } };
+      expect(body.ok).toBe(false);
+      expect(body.error?.message).toMatch(/exceeds .* byte limit/i);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

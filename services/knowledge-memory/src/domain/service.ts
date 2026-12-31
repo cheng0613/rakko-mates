@@ -6,6 +6,8 @@ import {
   ExternalWikiRefSchema,
   ID_PREFIXES,
   KbOwnerKindSchema,
+  KnowledgeVaultOriginSchema,
+  KnowledgeVaultScopeSchema,
   MEMORY_INDEX_HARD_LIMIT_BYTES,
   MEMORY_INDEX_SOFT_LIMIT_BYTES,
   MEMORY_SHARD_HARD_LIMIT_BYTES,
@@ -20,6 +22,7 @@ import {
   ScheduleActionKindSchema,
   ScheduleConcurrencyPolicySchema,
   ScheduleTriggerKindSchema,
+  classifyWikiSection,
   createPrefixedId,
   type ContextSnapshotDiff,
   type ContextSnapshotDiffItem,
@@ -30,6 +33,11 @@ import {
   type KbOwnerKind,
   type KbSearchResult,
   type KnowledgeBaseRecord,
+  type KnowledgeInboxItem,
+  type KnowledgeInboxSummary,
+  type KnowledgeVaultOrigin,
+  type KnowledgeVaultRecord,
+  type KnowledgeVaultScope,
   type McpServerRecord,
   type McpToolCallResult,
   type McpToolFingerprintRecord,
@@ -59,11 +67,16 @@ import {
   type SkillListResult,
   type WikiArchiveResult,
   type WikiDiffResult,
+  type WikiGraphEdge,
+  type WikiGraphNode,
+  type WikiGraphSnapshot,
   type WikiIndexPromptBlock,
   type WikiIngestResult,
   type WikiLintIssue,
   type WikiLintReport,
   type WikiLogEntry,
+  type WikiNeighborEntry,
+  type WikiNeighborsResult,
   type WikiPageRecord,
   type WikiRevisionRecord,
   type WikiSearchHit,
@@ -541,12 +554,68 @@ export interface KnowledgeMemoryService {
       contextSnapshotId?: string | undefined;
       injectReworkLessons?: boolean | undefined;
       maxContextTokens?: number | undefined;
+      expandLinksHops?: 0 | 1 | undefined;
+      summaryFallback?: boolean | undefined;
     },
   ): Promise<string>;
+  wikiGetGraphSnapshot(
+    ctx: RequestContext,
+    input: { projectId: string },
+  ): Promise<WikiGraphSnapshot>;
+  wikiGetNeighbors(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      path: string;
+      depth?: 1 | 2 | undefined;
+      includeBacklinks?: boolean | undefined;
+    },
+  ): Promise<WikiNeighborsResult>;
   listWikiRevisionsForRun(
     ctx: RequestContext,
     input: { projectId: string; runId: string },
   ): Promise<WikiRevisionRecord[]>;
+
+  // B2.10: Multi-Vault Knowledge Spaces & Unified Inbox
+  vaultList(
+    ctx: RequestContext,
+    input?: {
+      scope?: KnowledgeVaultScope | undefined;
+      storageOrigin?: KnowledgeVaultOrigin | undefined;
+    },
+  ): Promise<KnowledgeVaultRecord[]>;
+  vaultCreate(
+    ctx: RequestContext,
+    input: {
+      scope: KnowledgeVaultScope;
+      title: string;
+      description?: string | undefined;
+      storageOrigin?: KnowledgeVaultOrigin | undefined;
+      projectId?: string | undefined;
+      pinned?: boolean | undefined;
+      readonly?: boolean | undefined;
+    },
+  ): Promise<KnowledgeVaultRecord>;
+  vaultUpdate(
+    ctx: RequestContext,
+    input: {
+      vaultId: string;
+      title?: string | undefined;
+      description?: string | undefined;
+      storageOrigin?: KnowledgeVaultOrigin | undefined;
+      pinned?: boolean | undefined;
+      readonly?: boolean | undefined;
+      mountedProjectIds?: string[] | undefined;
+      upsertProjectTitle?: string | undefined;
+    },
+  ): Promise<KnowledgeVaultRecord>;
+  vaultDelete(ctx: RequestContext, input: { vaultId: string }): Promise<{ deleted: boolean }>;
+  vaultInboxSummary(
+    ctx: RequestContext,
+    input?: {
+      knownProjects?: Array<{ id: string; name: string; storageOrigin?: KnowledgeVaultOrigin | undefined }> | undefined;
+    },
+  ): Promise<KnowledgeInboxSummary>;
 
   /** Compact cache-friendly system appendix combining Memory Index + 3KB Skills Roster + External MCP Roster + Project Hub + Project LLM Wiki. */
   buildPromptEcosystemAppendix(
@@ -637,6 +706,69 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
   const secretCipher = opts.secretCipher ?? createEphemeralFallbackCipher();
   const mcpTransport = opts.mcpTransport ?? defaultMcpTransportDriver;
   const getNowMs = opts.nowMs ?? (() => Date.now());
+
+  const defaultPersonalVaultId = (actorUserId: string): string =>
+    `kvl_personal_${actorUserId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+
+  const isPersonalVaultId = (targetId: string): boolean => targetId.startsWith('kvl_personal_');
+
+  const canReadVault = (
+    ctx: RequestContext,
+    vault: KnowledgeVaultRecord | undefined,
+    targetId?: string,
+  ): boolean => {
+    const id = targetId ?? vault?.id ?? '';
+    const isPersonal = vault?.scope === 'personal' || isPersonalVaultId(id);
+    if (!isPersonal) return true;
+    if (ctx.orcaRole === 'worker') return false;
+    if (ctx.channelOrigin && !ctx.channelOrigin.verified) return false;
+    if (vault?.ownerUserId) {
+      if (vault.ownerUserId !== ctx.actorUserId) return false;
+    } else if (isPersonalVaultId(id) && id !== defaultPersonalVaultId(ctx.actorUserId)) {
+      return false;
+    }
+    return true;
+  };
+
+  const assertVaultAccess = (ctx: RequestContext, targetId: string, mode: 'read' | 'write'): void => {
+    const trimmed = targetId.trim();
+    if (!trimmed) return;
+    const vault = repository.getKnowledgeVault(ctx.workspaceId, trimmed);
+    const isPersonal = vault?.scope === 'personal' || isPersonalVaultId(trimmed);
+    if (isPersonal) {
+      if (ctx.orcaRole === 'worker') {
+        throw new RakkoError(
+          'FORBIDDEN',
+          'Orca Worker sessions are isolated from personal knowledge vaults.',
+          { traceId: ctx.traceId },
+        );
+      }
+      if (ctx.channelOrigin && !ctx.channelOrigin.verified) {
+        throw new RakkoError(
+          'FORBIDDEN',
+          'Unverified external sessions cannot access personal knowledge vaults.',
+          { traceId: ctx.traceId },
+        );
+      }
+      if (vault?.ownerUserId) {
+        if (vault.ownerUserId !== ctx.actorUserId) {
+          throw new RakkoError('FORBIDDEN', 'Personal knowledge vault belongs to another user.', {
+            traceId: ctx.traceId,
+          });
+        }
+      } else if (isPersonalVaultId(trimmed) && trimmed !== defaultPersonalVaultId(ctx.actorUserId)) {
+        // Fail closed before the target user's personal vault row has even been materialized
+        throw new RakkoError('FORBIDDEN', 'Personal knowledge vault belongs to another user.', {
+          traceId: ctx.traceId,
+        });
+      }
+    }
+    if (vault && mode === 'write' && vault.readonly) {
+      throw new RakkoError('FORBIDDEN', `Knowledge vault "${vault.title}" is read-only.`, {
+        traceId: ctx.traceId,
+      });
+    }
+  };
 
   const decryptSecrets = (server: StoredMcpServer): McpServerSecrets => {
     if (!server.secretsEnc) return {};
@@ -1442,6 +1574,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (!projectId || !name) {
         throw new RakkoError('INVALID_PARAMS', 'projectId and asset name are required', { traceId: ctx.traceId });
       }
+      assertVaultAccess(ctx, projectId, 'write');
       if (input.textContent === undefined && input.dataBase64 === undefined) {
         throw new RakkoError('INVALID_PARAMS', 'Either textContent or dataBase64 must be provided', {
           traceId: ctx.traceId,
@@ -1537,6 +1670,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
           traceId: ctx.traceId,
         });
       }
+      assertVaultAccess(ctx, stored.projectId, 'read');
       const asset = stripAssetStorage(stored);
       if (input.includeContent === false) {
         return { asset };
@@ -1557,6 +1691,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     },
 
     async assetList(ctx, input) {
+      assertVaultAccess(ctx, input.projectId.trim(), 'read');
       return repository
         .listProjectAssets(ctx.workspaceId, input.projectId, {
           ...(input.kind ? { kind: input.kind } : {}),
@@ -1566,6 +1701,10 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     },
 
     async assetDelete(ctx, input) {
+      const existing = repository.getProjectAssetById(input.assetId);
+      if (existing && existing.workspaceId === ctx.workspaceId) {
+        assertVaultAccess(ctx, existing.projectId, 'write');
+      }
       const res = repository.deleteProjectAsset(ctx.workspaceId, input.assetId);
       if (res.orphanBlobPath) {
         removeBlobIfExists(res.orphanBlobPath);
@@ -1676,6 +1815,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (!projectId || !title) {
         throw new RakkoError('INVALID_PARAMS', 'projectId and title are required', { traceId: ctx.traceId });
       }
+      assertVaultAccess(ctx, projectId, 'write');
       return repository.upsertProjectContextEntry({
         workspaceId: ctx.workspaceId,
         projectId,
@@ -1693,10 +1833,12 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     },
 
     async contextList(ctx, input) {
+      assertVaultAccess(ctx, input.projectId, 'read');
       return repository.listProjectContextEntries(ctx.workspaceId, input.projectId, input.limit ?? 30);
     },
 
     async contextSearch(ctx, input) {
+      assertVaultAccess(ctx, input.projectId, 'read');
       return repository.searchProjectContextEntries(ctx.workspaceId, input.projectId, input.query, input.limit ?? 15);
     },
 
@@ -1707,6 +1849,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (!projectId) {
         throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
       }
+      assertVaultAccess(ctx, projectId, 'write');
       const existing = repository.getWikiPage(ctx.workspaceId, projectId, 'wiki/index.md');
       if (existing) {
         // Ensure SCHEMA.md exists for pre-B2.8 projects without overwriting existing content
@@ -1862,11 +2005,13 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiList(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
       return repository.listWikiPages(ctx.workspaceId, projectId, input.prefix?.trim() || undefined);
     },
 
     async wikiRead(ctx, input) {
       const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'read');
       const pagePath = normalizeWikiPath(input.path);
       if (input.version !== undefined) {
         const rev = repository.getWikiRevision(ctx.workspaceId, projectId, pagePath, input.version);
@@ -1907,6 +2052,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiWrite(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'write');
       const pagePath = normalizeWikiPath(input.path);
       if (!isWikiPathAllowed(pagePath, input.allowedWritePaths)) {
         throw new RakkoError(
@@ -1957,6 +2103,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async wikiDelete(ctx, input) {
       const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'write');
       const pagePath = normalizeWikiPath(input.path);
       if (!isWikiPathAllowed(pagePath, input.allowedWritePaths)) {
         throw new RakkoError(
@@ -1984,18 +2131,21 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiSearch(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
       return repository.searchWikiPages(ctx.workspaceId, projectId, input.query, input.limit ?? 15);
     },
 
     async wikiLog(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
       return repository.listWikiLogs(ctx.workspaceId, projectId, input.limit ?? 50);
     },
 
     async wikiLint(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
       const pages = repository.listWikiPages(ctx.workspaceId, projectId);
       const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
       const pageMap = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
@@ -2086,6 +2236,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiGetPromptIndex(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
       const pages = repository.listWikiPages(ctx.workspaceId, projectId);
       const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
       const referencedAssets = new Set<string>();
@@ -2102,6 +2253,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (!projectId || !input.targetDir.trim()) {
         throw new RakkoError('INVALID_PARAMS', 'projectId and targetDir are required', { traceId: ctx.traceId });
       }
+      assertVaultAccess(ctx, projectId, 'read');
       const exportRoot = path.join(absBase, '.rakko', 'wiki');
       fs.mkdirSync(exportRoot, { recursive: true });
       const pages = repository.listWikiPages(ctx.workspaceId, projectId);
@@ -2163,6 +2315,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiIngestRaw(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'write');
       await service.wikiEnsureIndex(ctx, { projectId });
       const assetContent = await service.assetGet(ctx, {
         uriOrId: input.assetUriOrId.trim(),
@@ -2344,12 +2497,22 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       const q = input.query.trim();
       if (!q) return [];
       const limit = input.limit ?? 30;
+      const vaultsById = new Map(repository.listKnowledgeVaults(ctx.workspaceId).map((v) => [v.id, v]));
+      const allowedExplicitIds =
+        input.projectIds && input.projectIds.length > 0
+          ? input.projectIds.filter((pid) => canReadVault(ctx, vaultsById.get(pid), pid))
+          : undefined;
+      if (allowedExplicitIds && allowedExplicitIds.length === 0) return [];
       const filterOpts = {
-        ...(input.projectIds && input.projectIds.length > 0 ? { projectIds: input.projectIds } : {}),
-        limit,
+        ...(allowedExplicitIds ? { projectIds: allowedExplicitIds } : {}),
+        limit: Math.min(200, Math.max(limit * 4, 60)),
       };
-      const wikiHits = repository.searchWikiAcrossWorkspace(ctx.workspaceId, q, filterOpts);
-      const rawHits = repository.searchRawAssetsAcrossWorkspace(ctx.workspaceId, q, filterOpts);
+      const wikiHits = repository
+        .searchWikiAcrossWorkspace(ctx.workspaceId, q, filterOpts)
+        .filter((w) => canReadVault(ctx, vaultsById.get(w.projectId), w.projectId));
+      const rawHits = repository
+        .searchRawAssetsAcrossWorkspace(ctx.workspaceId, q, filterOpts)
+        .filter((r) => canReadVault(ctx, vaultsById.get(r.projectId), r.projectId));
       const combined: CrossProjectSearchHit[] = [
         ...wikiHits.map((w) => ({
           projectId: w.projectId,
@@ -2379,6 +2542,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiHistory(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
       const normalizedPath = input.path?.trim() ? normalizeWikiPath(input.path) : undefined;
       const revs = repository.listWikiRevisions(ctx.workspaceId, projectId, normalizedPath, input.limit ?? 50);
       // Graceful fallback for legacy pre-B2.6 pages without revision rows yet
@@ -2413,6 +2577,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async wikiReadVersion(ctx, input) {
       const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'read');
       const pagePath = normalizeWikiPath(input.path);
       const rev = repository.getWikiRevision(ctx.workspaceId, projectId, pagePath, input.version);
       if (rev) return rev;
@@ -2445,6 +2610,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async wikiDiff(ctx, input) {
       const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'read');
       const pagePath = normalizeWikiPath(input.path);
       const fromRev = await service.wikiReadVersion(ctx, { projectId, path: pagePath, version: input.fromVersion });
       const toRev = await service.wikiReadVersion(ctx, { projectId, path: pagePath, version: input.toVersion });
@@ -2463,6 +2629,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async wikiRevert(ctx, input) {
       const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'write');
       const pagePath = normalizeWikiPath(input.path);
       const targetRev = await service.wikiReadVersion(ctx, { projectId, path: pagePath, version: input.targetVersion });
       const { page } = await service.wikiWrite(ctx, {
@@ -2484,6 +2651,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async contextSnapshotCreate(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'write');
       const pages = repository.listWikiPages(ctx.workspaceId, projectId);
       const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
       const wikiManifest: Record<string, number> = {};
@@ -2525,7 +2693,9 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     },
 
     async contextSnapshotList(ctx, input) {
-      return repository.listContextSnapshots(ctx.workspaceId, input.projectId.trim(), input.limit ?? 30);
+      const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'read');
+      return repository.listContextSnapshots(ctx.workspaceId, projectId, input.limit ?? 30);
     },
 
     async contextSnapshotGet(ctx, input) {
@@ -2533,11 +2703,13 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       if (!snap) {
         throw new RakkoError('NOT_FOUND', `Context snapshot "${input.snapshotId}" not found`, { traceId: ctx.traceId });
       }
+      assertVaultAccess(ctx, snap.projectId, 'read');
       return snap;
     },
 
     async contextSnapshotDiff(ctx, input) {
       const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'read');
       const fromSnap = await service.contextSnapshotGet(ctx, { snapshotId: input.fromSnapshotId });
       const toSnap = await service.contextSnapshotGet(ctx, { snapshotId: input.toSnapshotId });
       if (fromSnap.projectId !== projectId || toSnap.projectId !== projectId) {
@@ -2574,6 +2746,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async projectContextLocate(ctx, input) {
       const projectId = input.projectId.trim();
+      if (projectId) assertVaultAccess(ctx, projectId, 'read');
       const q = input.query.trim();
       const qLower = q.toLowerCase();
       const limit = Math.max(1, Math.min(40, input.limit ?? 12));
@@ -2680,13 +2853,22 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
             });
           }
 
-          // 1-hop [[wikilink]] neighbor expansion for top 3 hits
+          // 1-hop [[wikilink]] outbound + inbound backlink neighbor expansion for top 3 hits
           if (input.expandLinks !== false) {
+            const backlinksByTarget = new Map<string, WikiPageRecord[]>();
+            for (const p of allPages) {
+              for (const link of p.links) {
+                const targetLower = resolveWikiLinkToPath(link).toLowerCase();
+                const list = backlinksByTarget.get(targetLower) ?? [];
+                list.push(p);
+                backlinksByTarget.set(targetLower, list);
+              }
+            }
             for (const top of matchedPages.slice(0, 3)) {
               for (const link of top.page.links) {
                 const targetPath = resolveWikiLinkToPath(link).toLowerCase();
                 const neighbor = pageByLowerPath.get(targetPath);
-                if (!neighbor) continue;
+                if (!neighbor || neighbor.id === top.page.id) continue;
                 addHit({
                   source: 'wiki',
                   coordinate: `wiki://${neighbor.path}@v${neighbor.version}`,
@@ -2697,7 +2879,28 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
                   score: Math.max(1.5, top.score - 2.2),
                   tags: neighbor.tags,
                   viaLinkFrom: top.page.path,
+                  viaRelation: 'outbound_link',
                   updatedAtMs: neighbor.updatedAtMs,
+                });
+              }
+              const backlinks = backlinksByTarget.get(top.page.path.toLowerCase()) ?? [];
+              for (const bl of backlinks) {
+                const blLower = bl.path.toLowerCase();
+                if (bl.id === top.page.id || blLower === 'wiki/index.md' || blLower === 'wiki/log.md' || blLower === 'schema.md') {
+                  continue;
+                }
+                addHit({
+                  source: 'wiki',
+                  coordinate: `wiki://${bl.path}@v${bl.version}`,
+                  title: bl.title,
+                  path: bl.path,
+                  version: bl.version,
+                  snippet: bl.summary || bl.content.slice(0, 180),
+                  score: Math.max(1.4, top.score - 2.4),
+                  tags: bl.tags,
+                  viaLinkFrom: top.page.path,
+                  viaRelation: 'backlink',
+                  updatedAtMs: bl.updatedAtMs,
                 });
               }
             }
@@ -2789,21 +2992,119 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
 
     async resolveNodeContextBlock(ctx, input) {
       const projectId = input.projectId.trim();
+      if (projectId) assertVaultAccess(ctx, projectId, 'read');
       const maxChars = Math.max(1200, (input.maxContextTokens ?? 6000) * 4);
+      const summaryFallback = input.summaryFallback !== false;
+      const expandLinksHops = input.expandLinksHops ?? 1;
       const snap = input.contextSnapshotId
         ? repository.getContextSnapshot(ctx.workspaceId, input.contextSnapshotId)
         : undefined;
-      const wantedPaths = [...new Set([...input.pinnedWikiPaths, ...input.readWikiPaths].map((p) => normalizeWikiPath(p)))];
+      const pinnedPaths = [...new Set(input.pinnedWikiPaths.map((p) => normalizeWikiPath(p)))];
+      const pinnedLower = new Set(pinnedPaths.map((p) => p.toLowerCase()));
+      const readPaths = [...new Set(input.readWikiPaths.map((p) => normalizeWikiPath(p)))].filter(
+        (p) => !pinnedLower.has(p.toLowerCase()),
+      );
       const blocks: string[] = [];
+      let usedChars = 0;
 
-      for (const wp of wantedPaths) {
+      const loadPage = async (wp: string): Promise<WikiPageRecord | null> => {
         const pinnedVer = snap?.wikiManifest[wp];
-        const page =
-          pinnedVer !== undefined
-            ? await service.wikiRead(ctx, { projectId, path: wp, version: pinnedVer }).catch(() => null)
-            : await service.wikiRead(ctx, { projectId, path: wp }).catch(() => null);
+        return pinnedVer !== undefined
+          ? service.wikiRead(ctx, { projectId, path: wp, version: pinnedVer }).catch(() => null)
+          : service.wikiRead(ctx, { projectId, path: wp }).catch(() => null);
+      };
+
+      const formatCompactSummaryBlock = (page: WikiPageRecord): string => {
+        const headings = page.content
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => /^#{2,3}\s+/.test(l))
+          .slice(0, 6)
+          .map((l) => l.replace(/^#+\s*/, ''))
+          .join(' · ');
+        const oneLine = (page.summary || inferWikiSummary(page.content)).slice(0, 260);
+        return [
+          `### ${page.path}@v${page.version} (${page.title}) [Summary Mode — call wiki_read("${page.path}") for full text]`,
+          `- Summary: ${oneLine}`,
+          ...(headings ? [`- Sections: ${headings}`] : []),
+          ...(page.links.length > 0 ? [`- Links: ${page.links.slice(0, 8).map((l) => `[[${l}]]`).join(', ')}`] : []),
+        ].join('\n');
+      };
+
+      const loadedSeedPages: WikiPageRecord[] = [];
+
+      // Tier 0: Pinned pages (always injected in full first)
+      for (const wp of pinnedPaths) {
+        const page = await loadPage(wp);
         if (!page) continue;
-        blocks.push(`### ${page.path}@v${page.version} (${page.title})\n${page.content.trim()}`);
+        loadedSeedPages.push(page);
+        const block = `### ${page.path}@v${page.version} (${page.title}) [Pinned]\n${page.content.trim()}`;
+        blocks.push(block);
+        usedChars += block.length + 2;
+      }
+
+      // Tier 1: Read pages (full if within soft budget, else graceful summary fallback)
+      const reserveForNeighbors = expandLinksHops > 0 ? Math.min(1800, Math.floor(maxChars * 0.22)) : 0;
+      const softReadCap = Math.max(800, maxChars - reserveForNeighbors);
+      for (const wp of readPaths) {
+        const page = await loadPage(wp);
+        if (!page) continue;
+        loadedSeedPages.push(page);
+        const fullBlock = `### ${page.path}@v${page.version} (${page.title})\n${page.content.trim()}`;
+        if (!summaryFallback || usedChars + fullBlock.length <= softReadCap) {
+          blocks.push(fullBlock);
+          usedChars += fullBlock.length + 2;
+        } else {
+          const compact = formatCompactSummaryBlock(page);
+          blocks.push(compact);
+          usedChars += compact.length + 2;
+        }
+      }
+
+      // Tier 2: 1-hop outbound + backlink neighbor summaries (Graph-RAG Lite)
+      if (expandLinksHops > 0 && loadedSeedPages.length > 0 && usedChars < maxChars - 240) {
+        const allPages = repository.listWikiPages(ctx.workspaceId, projectId);
+        const pageByLower = new Map(allPages.map((p) => [p.path.toLowerCase(), p]));
+        const backlinksByTarget = new Map<string, WikiPageRecord[]>();
+        for (const p of allPages) {
+          for (const link of p.links) {
+            const targetLower = resolveWikiLinkToPath(link).toLowerCase();
+            const list = backlinksByTarget.get(targetLower) ?? [];
+            list.push(p);
+            backlinksByTarget.set(targetLower, list);
+          }
+        }
+        const seedLower = new Set(loadedSeedPages.map((p) => p.path.toLowerCase()));
+        const isMetaPage = (lower: string) =>
+          lower === 'wiki/index.md' || lower === 'wiki/log.md' || lower === 'schema.md';
+        const neighborLines: string[] = [];
+        const seenNeighbor = new Set<string>();
+        for (const seed of loadedSeedPages) {
+          for (const link of seed.links) {
+            const targetLower = resolveWikiLinkToPath(link).toLowerCase();
+            if (seedLower.has(targetLower) || seenNeighbor.has(targetLower) || isMetaPage(targetLower)) continue;
+            const nbr = pageByLower.get(targetLower);
+            if (!nbr) continue;
+            seenNeighbor.add(targetLower);
+            const sum = (nbr.summary || inferWikiSummary(nbr.content)).slice(0, 160);
+            neighborLines.push(`- \`${nbr.path}@v${nbr.version}\` (${nbr.title}) [→ linked from \`${seed.path}\`]: ${sum}`);
+          }
+          for (const bl of backlinksByTarget.get(seed.path.toLowerCase()) ?? []) {
+            const blLower = bl.path.toLowerCase();
+            if (seedLower.has(blLower) || seenNeighbor.has(blLower) || isMetaPage(blLower)) continue;
+            seenNeighbor.add(blLower);
+            const sum = (bl.summary || inferWikiSummary(bl.content)).slice(0, 160);
+            neighborLines.push(`- \`${bl.path}@v${bl.version}\` (${bl.title}) [← backlink to \`${seed.path}\`]: ${sum}`);
+          }
+        }
+        if (neighborLines.length > 0) {
+          const block = [
+            '### 1-Hop Linked Context Summaries (call wiki_read / wiki_neighbors to drill down)',
+            ...neighborLines.slice(0, 10),
+          ].join('\n');
+          blocks.push(block);
+          usedChars += block.length + 2;
+        }
       }
 
       if (input.injectReworkLessons) {
@@ -2844,13 +3145,526 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         : '[Targeted Project Context · Live Latest]';
       let combined = `${header}\n${blocks.join('\n\n')}`;
       if (combined.length > maxChars) {
-        combined = `${combined.slice(0, maxChars)}\n…(context trimmed to token budget; use project_context_locate/wiki_read for full details)`;
+        combined = `${combined.slice(0, maxChars)}\n…(context trimmed to token budget; use project_context_locate/wiki_neighbors/wiki_read for full details)`;
       }
       return combined;
     },
 
+    async wikiGetGraphSnapshot(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const lint = await service.wikiLint(ctx, { projectId });
+      const lintByPath = new Map<string, WikiLintIssue['kind']>();
+      for (const issue of lint.issues) {
+        const key = issue.pagePath.toLowerCase();
+        if (!lintByPath.has(key)) lintByPath.set(key, issue.kind);
+      }
+
+      const nodes: WikiGraphNode[] = [];
+      const edges: WikiGraphEdge[] = [];
+      const pageByLower = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
+      const assetByUri = new Map(assets.map((a) => [a.uri, a]));
+      const referencedAssets = new Set<string>();
+
+      for (const p of pages) {
+        for (const uri of p.sourceAssetUris) referencedAssets.add(uri);
+        const issue = lintByPath.get(p.path.toLowerCase());
+        nodes.push({
+          id: `wiki:${p.path}`,
+          kind: 'wiki_page',
+          label: p.title,
+          path: p.path,
+          summary: p.summary,
+          section: classifyWikiSection(p.path),
+          version: p.version,
+          ...(p.updatedByTeammate ? { teammateSlug: p.updatedByTeammate } : {}),
+          ...(issue ? { lintIssue: issue } : {}),
+          updatedAtMs: p.updatedAtMs,
+        });
+      }
+
+      for (const a of assets) {
+        const uncompiled = !referencedAssets.has(a.uri);
+        nodes.push({
+          id: `raw:${a.uri}`,
+          kind: 'raw_asset',
+          label: a.name,
+          path: `raw/${a.name}`,
+          summary: a.inlineText
+            ? a.inlineText.replace(/\s+/g, ' ').trim().slice(0, 140)
+            : `${a.kind} · ${a.mimeType} (${a.sizeBytes} B)`,
+          assetUri: a.uri,
+          ...(uncompiled ? { lintIssue: 'unreferenced_asset' as const } : {}),
+          updatedAtMs: a.updatedAtMs,
+        });
+      }
+
+      const seenEdge = new Set<string>();
+      const pushEdge = (edge: WikiGraphEdge) => {
+        if (seenEdge.has(edge.id)) return;
+        seenEdge.add(edge.id);
+        edges.push(edge);
+      };
+
+      for (const p of pages) {
+        const pageNodeId = `wiki:${p.path}`;
+        for (const uri of p.sourceAssetUris) {
+          if (assetByUri.has(uri)) {
+            pushEdge({
+              id: `compiled:${uri}->${p.path}`,
+              source: `raw:${uri}`,
+              target: pageNodeId,
+              kind: 'compiled_from',
+              label: '编译',
+            });
+          }
+        }
+        for (const link of p.links) {
+          const target = pageByLower.get(resolveWikiLinkToPath(link).toLowerCase());
+          if (!target || target.id === p.id) continue;
+          pushEdge({
+            id: `link:${p.path}->${target.path}`,
+            source: pageNodeId,
+            target: `wiki:${target.path}`,
+            kind: 'wikilink',
+            label: '引用',
+          });
+        }
+      }
+
+      return {
+        projectId,
+        nodes,
+        edges,
+        lintCount: lint.issues.length,
+        generatedAtMs: getNowMs(),
+      };
+    },
+
+    async wikiGetNeighbors(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'read');
+      const depth: 1 | 2 = input.depth === 2 ? 2 : 1;
+      const includeBacklinks = input.includeBacklinks !== false;
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const pageByLower = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
+      const assetByUri = new Map(assets.map((a) => [a.uri, a]));
+
+      const rawTarget = input.path.trim();
+      // Support querying either a wiki page path OR a raw asset:// URI
+      if (rawTarget.startsWith('asset://')) {
+        const asset = assetByUri.get(rawTarget);
+        const compiled: WikiNeighborEntry[] = pages
+          .filter((p) => p.sourceAssetUris.includes(rawTarget))
+          .map((p) => ({
+            path: p.path,
+            title: p.title,
+            summary: p.summary,
+            version: p.version,
+            relation: 'compiled_target',
+            depth: 1,
+          }));
+        return {
+          projectId,
+          targetPath: asset ? `raw/${asset.name}` : rawTarget,
+          ...(asset ? { targetTitle: asset.name } : {}),
+          targetSummary: asset
+            ? asset.inlineText?.replace(/\s+/g, ' ').trim().slice(0, 180) || `${asset.kind} · ${asset.mimeType}`
+            : '',
+          depth,
+          outbound: compiled,
+          backlinks: [],
+          rawSources: [],
+        };
+      }
+
+      const targetPath = normalizeWikiPath(rawTarget);
+      const targetLower = targetPath.toLowerCase();
+      const targetPage = pageByLower.get(targetLower);
+      if (!targetPage) {
+        throw new RakkoError('NOT_FOUND', `Wiki page "${targetPath}" not found in project "${projectId}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      const backlinksByTarget = new Map<string, WikiPageRecord[]>();
+      for (const p of pages) {
+        for (const link of p.links) {
+          const resolved = resolveWikiLinkToPath(link).toLowerCase();
+          const list = backlinksByTarget.get(resolved) ?? [];
+          list.push(p);
+          backlinksByTarget.set(resolved, list);
+        }
+      }
+
+      const outbound: WikiNeighborEntry[] = [];
+      const backlinks: WikiNeighborEntry[] = [];
+      const rawSources: WikiNeighborEntry[] = [];
+      const seenOut = new Set<string>([targetLower]);
+      const seenBack = new Set<string>([targetLower]);
+
+      for (const uri of targetPage.sourceAssetUris) {
+        const a = assetByUri.get(uri);
+        rawSources.push({
+          path: a ? `raw/${a.name}` : uri,
+          title: a?.name ?? uri,
+          summary: a?.inlineText?.replace(/\s+/g, ' ').trim().slice(0, 160) || `${a?.kind ?? 'asset'} (${uri})`,
+          relation: 'raw_source',
+          depth: 1,
+          assetUri: uri,
+        });
+      }
+
+      const hop1OutPages: WikiPageRecord[] = [];
+      for (const link of targetPage.links) {
+        const nextLower = resolveWikiLinkToPath(link).toLowerCase();
+        if (seenOut.has(nextLower)) continue;
+        const nextPage = pageByLower.get(nextLower);
+        if (!nextPage) continue;
+        seenOut.add(nextLower);
+        hop1OutPages.push(nextPage);
+        outbound.push({
+          path: nextPage.path,
+          title: nextPage.title,
+          summary: nextPage.summary,
+          version: nextPage.version,
+          relation: 'outbound_link',
+          depth: 1,
+        });
+      }
+
+      const hop1BackPages: WikiPageRecord[] = [];
+      if (includeBacklinks) {
+        for (const bl of backlinksByTarget.get(targetLower) ?? []) {
+          const blLower = bl.path.toLowerCase();
+          if (seenBack.has(blLower)) continue;
+          seenBack.add(blLower);
+          hop1BackPages.push(bl);
+          backlinks.push({
+            path: bl.path,
+            title: bl.title,
+            summary: bl.summary,
+            version: bl.version,
+            relation: 'backlink',
+            depth: 1,
+          });
+        }
+      }
+
+      if (depth === 2) {
+        for (const p1 of hop1OutPages) {
+          for (const link of p1.links) {
+            const nextLower = resolveWikiLinkToPath(link).toLowerCase();
+            if (seenOut.has(nextLower)) continue;
+            const nextPage = pageByLower.get(nextLower);
+            if (!nextPage) continue;
+            seenOut.add(nextLower);
+            outbound.push({
+              path: nextPage.path,
+              title: nextPage.title,
+              summary: nextPage.summary,
+              version: nextPage.version,
+              relation: 'outbound_link',
+              depth: 2,
+              viaPath: p1.path,
+            });
+          }
+        }
+        if (includeBacklinks) {
+          for (const b1 of hop1BackPages) {
+            for (const bl of backlinksByTarget.get(b1.path.toLowerCase()) ?? []) {
+              const blLower = bl.path.toLowerCase();
+              if (seenBack.has(blLower)) continue;
+              seenBack.add(blLower);
+              backlinks.push({
+                path: bl.path,
+                title: bl.title,
+                summary: bl.summary,
+                version: bl.version,
+                relation: 'backlink',
+                depth: 2,
+                viaPath: b1.path,
+              });
+            }
+          }
+        }
+      }
+
+      return {
+        projectId,
+        targetPath: targetPage.path,
+        targetTitle: targetPage.title,
+        targetSummary: targetPage.summary,
+        depth,
+        outbound,
+        backlinks,
+        rawSources,
+      };
+    },
+
     async listWikiRevisionsForRun(ctx, input) {
-      return repository.listWikiRevisionsByRun(ctx.workspaceId, input.projectId.trim(), input.runId);
+      const projectId = input.projectId.trim();
+      assertVaultAccess(ctx, projectId, 'read');
+      return repository.listWikiRevisionsByRun(ctx.workspaceId, projectId, input.runId);
+    },
+
+    // --- B2.10: Multi-Vault Knowledge Spaces & Unified Inbox ---
+
+    async vaultList(ctx, input) {
+      const now = getNowMs();
+      const canUsePersonal =
+        ctx.orcaRole !== 'worker' && (!ctx.channelOrigin || ctx.channelOrigin.verified);
+      if (canUsePersonal && (!input?.scope || input.scope === 'personal')) {
+        const defId = defaultPersonalVaultId(ctx.actorUserId);
+        if (!repository.getKnowledgeVault(ctx.workspaceId, defId)) {
+          repository.upsertKnowledgeVault({
+            id: defId,
+            workspaceId: ctx.workspaceId,
+            scope: 'personal',
+            title: '个人知识库',
+            description: '仅本人可见的私密专题笔记与研究沉淀（Orca Worker 硬隔离）',
+            storageOrigin: 'local',
+            ownerUserId: ctx.actorUserId,
+            pinned: true,
+            readonly: false,
+            nowMs: now,
+          });
+          await service.wikiEnsureIndex(ctx, { projectId: defId, projectName: '个人知识库' }).catch(() => {});
+        }
+      }
+
+      const rawList = repository.listKnowledgeVaults(ctx.workspaceId, {
+        ...(input?.scope ? { scope: input.scope } : {}),
+        ...(input?.storageOrigin ? { storageOrigin: input.storageOrigin } : {}),
+      });
+      const stats = repository.listVaultWikiAndAssetStats(ctx.workspaceId);
+      return rawList
+        .filter((v) => canReadVault(ctx, v))
+        .map((v) => {
+          const st = stats.get(v.id);
+          return {
+            ...v,
+            pageCount: st?.pageCount ?? 0,
+            pendingRawCount: st?.pendingRawCount ?? 0,
+          };
+        });
+    },
+
+    async vaultCreate(ctx, input) {
+      const title = input.title.trim();
+      if (!title) throw new RakkoError('INVALID_PARAMS', 'Vault title is required', { traceId: ctx.traceId });
+      if (input.scope === 'personal') {
+        if (ctx.orcaRole === 'worker' || (ctx.channelOrigin && !ctx.channelOrigin.verified)) {
+          throw new RakkoError('FORBIDDEN', 'Worker or unverified sessions cannot create personal vaults.', {
+            traceId: ctx.traceId,
+          });
+        }
+      }
+      const now = getNowMs();
+      const id =
+        input.scope === 'project' && input.projectId?.trim()
+          ? input.projectId.trim()
+          : createPrefixedId(ID_PREFIXES.knowledgeVault, now);
+      const created = repository.upsertKnowledgeVault({
+        id,
+        workspaceId: ctx.workspaceId,
+        scope: input.scope,
+        title,
+        description: input.description?.trim() ?? '',
+        storageOrigin: input.storageOrigin ?? (input.scope === 'team' ? 'cloud' : 'local'),
+        ...(input.scope === 'personal' ? { ownerUserId: ctx.actorUserId } : {}),
+        ...(input.projectId?.trim() ? { projectId: input.projectId.trim() } : {}),
+        pinned: Boolean(input.pinned),
+        readonly: Boolean(input.readonly),
+        nowMs: now,
+      });
+      if (!created.readonly) {
+        await service.wikiEnsureIndex(ctx, { projectId: created.id, projectName: created.title }).catch(() => {});
+      }
+      const stats = repository.listVaultWikiAndAssetStats(ctx.workspaceId, created.id).get(created.id);
+      return {
+        ...created,
+        pageCount: stats?.pageCount ?? 0,
+        pendingRawCount: stats?.pendingRawCount ?? 0,
+      };
+    },
+
+    async vaultUpdate(ctx, input) {
+      const vaultId = input.vaultId.trim();
+      if (!vaultId) throw new RakkoError('INVALID_PARAMS', 'vaultId is required', { traceId: ctx.traceId });
+      const existing = repository.getKnowledgeVault(ctx.workspaceId, vaultId);
+      const now = getNowMs();
+      if (!existing) {
+        if (input.upsertProjectTitle?.trim()) {
+          return repository.upsertKnowledgeVault({
+            id: vaultId,
+            workspaceId: ctx.workspaceId,
+            scope: 'project',
+            title: input.upsertProjectTitle.trim(),
+            description: input.description?.trim() ?? '',
+            storageOrigin: input.storageOrigin ?? 'local',
+            projectId: vaultId,
+            pinned: Boolean(input.pinned),
+            readonly: Boolean(input.readonly),
+            mountedProjectIds: input.mountedProjectIds ?? [],
+            nowMs: now,
+          });
+        }
+        throw new RakkoError('NOT_FOUND', `Knowledge vault "${vaultId}" not found`, { traceId: ctx.traceId });
+      }
+      // Allow toggling pin/mount metadata on readonly team vaults while still isolating personal vaults
+      const metadataOnlyPatch =
+        input.title === undefined &&
+        input.description === undefined &&
+        input.storageOrigin === undefined &&
+        input.readonly === undefined;
+      assertVaultAccess(ctx, vaultId, metadataOnlyPatch ? 'read' : 'write');
+      return repository.upsertKnowledgeVault({
+        id: existing.id,
+        workspaceId: ctx.workspaceId,
+        scope: existing.scope,
+        title: input.title?.trim() || existing.title,
+        description: input.description !== undefined ? input.description.trim() : existing.description,
+        storageOrigin: input.storageOrigin ?? existing.storageOrigin,
+        ...(existing.ownerUserId ? { ownerUserId: existing.ownerUserId } : {}),
+        ...(existing.projectId ? { projectId: existing.projectId } : {}),
+        pinned: input.pinned !== undefined ? input.pinned : existing.pinned,
+        readonly: input.readonly !== undefined ? input.readonly : existing.readonly,
+        mountedProjectIds: input.mountedProjectIds ?? existing.mountedProjectIds,
+        nowMs: now,
+      });
+    },
+
+    async vaultDelete(ctx, input) {
+      const vaultId = input.vaultId.trim();
+      const existing = repository.getKnowledgeVault(ctx.workspaceId, vaultId);
+      if (!existing) return { deleted: false };
+      assertVaultAccess(ctx, vaultId, 'write');
+      if (existing.id === defaultPersonalVaultId(ctx.actorUserId)) {
+        throw new RakkoError('FORBIDDEN', 'Default personal knowledge vault cannot be deleted.', {
+          traceId: ctx.traceId,
+        });
+      }
+      if (existing.scope === 'project') {
+        throw new RakkoError('FORBIDDEN', 'Project knowledge vaults follow project lifecycle and cannot be deleted independently.', {
+          traceId: ctx.traceId,
+        });
+      }
+      const del = repository.deleteKnowledgeVault(ctx.workspaceId, vaultId);
+      for (const blobPath of del.orphanBlobPaths) {
+        removeBlobIfExists(blobPath);
+      }
+      return { deleted: del.deleted };
+    },
+
+    async vaultInboxSummary(ctx, input) {
+      const vaults = repository.listKnowledgeVaults(ctx.workspaceId);
+      const vaultMap = new Map(vaults.map((v) => [v.id, v]));
+      const knownMeta = new Map(
+        (input?.knownProjects ?? []).map((p) => [p.id, { title: p.name, origin: p.storageOrigin ?? 'local' as KnowledgeVaultOrigin }]),
+      );
+      const candidateIds = new Set<string>([
+        ...vaults.filter((v) => canReadVault(ctx, v)).map((v) => v.id),
+        ...(input?.knownProjects ?? []).map((p) => p.id),
+        ...repository
+          .listDistinctKnowledgeProjectIds(ctx.workspaceId)
+          .filter((pid) => canReadVault(ctx, vaultMap.get(pid), pid)),
+      ]);
+
+      const items: KnowledgeInboxItem[] = [];
+      let uncompiledRawCount = 0;
+      let lintIssueCount = 0;
+
+      for (const vid of candidateIds) {
+        const vRec = vaultMap.get(vid);
+        if (!canReadVault(ctx, vRec, vid)) continue;
+        const vaultTitle = vRec?.title || knownMeta.get(vid)?.title || vid;
+        const vaultScope: KnowledgeVaultScope = vRec?.scope ?? 'project';
+        const storageOrigin: KnowledgeVaultOrigin = vRec?.storageOrigin ?? knownMeta.get(vid)?.origin ?? 'local';
+
+        const pages = repository.listWikiPages(ctx.workspaceId, vid);
+        const assets = repository.listProjectAssets(ctx.workspaceId, vid, { limit: 150 });
+        const referencedAssets = new Set<string>();
+        const pageMap = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
+        const inbound = new Map<string, number>();
+
+        for (const p of pages) {
+          for (const u of p.sourceAssetUris) referencedAssets.add(u);
+          for (const link of p.links) {
+            const target = resolveWikiLinkToPath(link).toLowerCase();
+            if (pageMap.has(target)) {
+              inbound.set(target, (inbound.get(target) ?? 0) + 1);
+            } else {
+              lintIssueCount += 1;
+              items.push({
+                id: `broken:${vid}:${p.path}:${link}`,
+                vaultId: vid,
+                vaultTitle,
+                vaultScope,
+                storageOrigin,
+                kind: 'broken_link',
+                path: p.path,
+                title: p.title,
+                summary: `存在断链 [[${link}]]，目标页面尚未创建`,
+                updatedAtMs: p.updatedAtMs,
+              });
+            }
+          }
+        }
+
+        for (const a of assets) {
+          if (!referencedAssets.has(a.uri)) {
+            uncompiledRawCount += 1;
+            items.push({
+              id: `raw:${vid}:${a.id}`,
+              vaultId: vid,
+              vaultTitle,
+              vaultScope,
+              storageOrigin,
+              kind: 'uncompiled_raw',
+              path: `raw/${a.name}`,
+              title: a.name,
+              summary: `不可变原典（${Math.max(1, Math.round(a.sizeBytes / 1024))} KB），尚未 Ingest 编译至 wiki/sources/`,
+              assetUri: a.uri,
+              updatedAtMs: a.updatedAtMs,
+            });
+          }
+        }
+
+        for (const p of pages) {
+          const sec = classifyWikiSection(p.path);
+          if (sec === 'schema' || sec === 'navigation') continue;
+          if (p.path === 'wiki/concepts/overview.md' || p.path === 'wiki/entities/workflows.md') continue;
+          if ((inbound.get(p.path.toLowerCase()) ?? 0) === 0) {
+            lintIssueCount += 1;
+            items.push({
+              id: `orphan:${vid}:${p.path}`,
+              vaultId: vid,
+              vaultTitle,
+              vaultScope,
+              storageOrigin,
+              kind: 'orphan_page',
+              path: p.path,
+              title: p.title,
+              summary: p.summary || '孤立页（暂无其他页面引用），建议归入 wiki/index.md 或挂载给 SOP 节点',
+              updatedAtMs: p.updatedAtMs,
+            });
+          }
+        }
+      }
+
+      items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      return {
+        totalCount: items.length,
+        uncompiledRawCount,
+        lintIssueCount,
+        items: items.slice(0, 80),
+      };
     },
 
     async wikiReadCrossProject(ctx, input) {
@@ -2863,6 +3677,9 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
       for (const ref of input.refs) {
         const extProjId = ref.projectId.trim();
         if (!extProjId) continue;
+        if (!canReadVault(ctx, repository.getKnowledgeVault(ctx.workspaceId, extProjId), extProjId)) {
+          continue;
+        }
         const snap = ref.snapshotId
           ? repository.getContextSnapshot(ctx.workspaceId, ref.snapshotId)
           : undefined;
@@ -2912,6 +3729,7 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async wikiArchiveProject(ctx, input) {
       const projectId = input.projectId.trim();
       if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      assertVaultAccess(ctx, projectId, 'write');
       const now = getNowMs();
       await service.wikiEnsureIndex(ctx, { projectId, ...(input.projectName ? { projectName: input.projectName } : {}) });
       const pages = repository.listWikiPages(ctx.workspaceId, projectId);
@@ -3766,6 +4584,89 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
       })
       .parse(raw);
     return service.wikiRevert(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiGetGraphSnapshot', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1) }).parse(raw);
+    return service.wikiGetGraphSnapshot(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiGetNeighbors', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        depth: z.union([z.literal(1), z.literal(2)]).optional(),
+        includeBacklinks: z.boolean().optional(),
+      })
+      .parse(raw);
+    return service.wikiGetNeighbors(ctx, input);
+  });
+
+  // B2.10: Multi-Vault Knowledge Spaces & Unified Inbox
+  registry.register('knowledge-memory', 'vaultList', (ctx, raw) => {
+    const input = z
+      .object({
+        scope: KnowledgeVaultScopeSchema.optional(),
+        storageOrigin: KnowledgeVaultOriginSchema.optional(),
+      })
+      .optional()
+      .parse(raw);
+    return service.vaultList(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'vaultCreate', (ctx, raw) => {
+    const input = z
+      .object({
+        scope: KnowledgeVaultScopeSchema,
+        title: z.string().min(1).max(120),
+        description: z.string().max(400).optional(),
+        storageOrigin: KnowledgeVaultOriginSchema.optional(),
+        projectId: z.string().min(1).optional(),
+        pinned: z.boolean().optional(),
+        readonly: z.boolean().optional(),
+      })
+      .parse(raw);
+    return service.vaultCreate(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'vaultUpdate', (ctx, raw) => {
+    const input = z
+      .object({
+        vaultId: z.string().min(1),
+        title: z.string().min(1).max(120).optional(),
+        description: z.string().max(400).optional(),
+        storageOrigin: KnowledgeVaultOriginSchema.optional(),
+        pinned: z.boolean().optional(),
+        readonly: z.boolean().optional(),
+        mountedProjectIds: z.array(z.string().min(1)).optional(),
+        upsertProjectTitle: z.string().min(1).max(120).optional(),
+      })
+      .parse(raw);
+    return service.vaultUpdate(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'vaultDelete', (ctx, raw) => {
+    const input = z.object({ vaultId: z.string().min(1) }).parse(raw);
+    return service.vaultDelete(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'vaultInboxSummary', (ctx, raw) => {
+    const input = z
+      .object({
+        knownProjects: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              name: z.string().min(1),
+              storageOrigin: KnowledgeVaultOriginSchema.optional(),
+            }),
+          )
+          .optional(),
+      })
+      .optional()
+      .parse(raw);
+    return service.vaultInboxSummary(ctx, input);
   });
 
   registry.register('knowledge-memory', 'contextSnapshotCreate', (ctx, raw) => {

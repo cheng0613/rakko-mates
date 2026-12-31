@@ -107,6 +107,8 @@ for (const file of walk(path.join(REPO_ROOT, 'services'))) {
   }
 }
 
+const UI_EMOJI_ICON_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u2705\u274C\u274E\u2728\u2726\u23F8\u23F9]/u;
+
 // 3. SVC-08 / UX-08: Zero cross packages/ui-* imports + UI token anti-hardcode
 for (const file of walk(path.join(REPO_ROOT, 'packages'))) {
   const r = rel(file);
@@ -138,11 +140,14 @@ for (const file of walk(path.join(REPO_ROOT, 'packages'))) {
   if (/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|red|blue|green|amber|yellow)-\d{2,3}\b/.test(content)) {
     violations.push(`[UI-TOKEN] ${r}: Raw Tailwind color scale detected; use semantic design-system tokens.`);
   }
+  if ((file.endsWith('.ts') || file.endsWith('.tsx')) && !file.endsWith('.test.ts') && !file.endsWith('.test.tsx') && UI_EMOJI_ICON_RE.test(content)) {
+    violations.push(`[UI-ICON-EMOJI] ${r}: Emoji icon detected; use @rakko/design-system/icons (lucide-react).`);
+  }
 }
 
-// 3b. Enforce UI semantic token hygiene inside apps/web/src/**/*.{ts,tsx} as well
+// 3b. Enforce UI semantic token hygiene inside apps/web/src/**/*.{ts,tsx,css} as well
 for (const file of walk(path.join(REPO_ROOT, 'apps', 'web', 'src'))) {
-  if (!file.endsWith('.ts') && !file.endsWith('.tsx')) continue;
+  if (!file.endsWith('.ts') && !file.endsWith('.tsx') && !file.endsWith('.css')) continue;
   const r = rel(file);
   const content = fs.readFileSync(file, 'utf8');
   if (/#[0-9a-fA-F]{3,8}\b/.test(content) || /\brgba?\s*\(/.test(content)) {
@@ -150,6 +155,9 @@ for (const file of walk(path.join(REPO_ROOT, 'apps', 'web', 'src'))) {
   }
   if (/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|red|blue|green|amber|yellow)-\d{2,3}\b/.test(content)) {
     violations.push(`[UI-TOKEN] ${r}: Raw Tailwind color scale detected in apps/web; use semantic design-system tokens.`);
+  }
+  if ((file.endsWith('.ts') || file.endsWith('.tsx')) && !file.endsWith('.test.ts') && !file.endsWith('.test.tsx') && UI_EMOJI_ICON_RE.test(content)) {
+    violations.push(`[UI-ICON-EMOJI] ${r}: Emoji icon detected in apps/web; use @rakko/design-system/icons (lucide-react).`);
   }
 }
 

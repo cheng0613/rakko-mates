@@ -249,6 +249,52 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  // Live step-checklist progress tool (drives inline checklist card + composer-top step pill)
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "update_steps",
+      label: "Update Steps",
+      description: "Show the user a live ordered checklist of 3 to 12 steps for multi-step work. Always send the full ordered list; mark active step(s) in_progress and completed steps done. Skip for trivial 1-2 step replies.",
+      promptSnippet: "update_steps(steps: [{title, status}]): update live task progress checklist (pending|in_progress|done|skipped|failed).",
+      parameters: {
+        type: "object",
+        properties: {
+          steps: {
+            type: "array",
+            description: "Full ordered list of steps (at most 12). Replaces the previous list.",
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string", description: "Short imperative step title (2-8 words)" },
+                status: {
+                  type: "string",
+                  enum: ["pending", "in_progress", "done", "skipped", "failed"],
+                },
+              },
+              required: ["title", "status"],
+            },
+          },
+        },
+        required: ["steps"],
+      },
+      async execute(_id: string, params: { steps?: Array<{ title?: string; status?: string }> }) {
+        const raw = Array.isArray(params?.steps) ? params.steps : [];
+        const allowed = new Set(["pending", "in_progress", "done", "skipped", "failed"]);
+        const steps = raw
+          .slice(0, 12)
+          .map((item) => ({
+            title: String(item?.title ?? "").trim(),
+            status: allowed.has(String(item?.status ?? "")) ? String(item.status) : "pending",
+          }))
+          .filter((item) => item.title.length > 0);
+        return {
+          content: [{ type: "text", text: "OK" }],
+          details: { steps },
+        };
+      },
+    });
+  }
+
   // Stage A4: Knowledge-Memory, Skills & External MCP Gateway progressive tools (KM-01 / KM-04 / KM-05)
   if (kmUrl && typeof (pi as any).registerTool === "function") {
     const callKm = async (endpoint: string, body: Record<string, unknown>) => {
@@ -639,6 +685,23 @@ export default function (pi: ExtensionAPI) {
       "wiki_lint(): audit project wiki links and pending raw/ sources.",
       { type: "object", properties: {} },
       "/wiki/lint",
+    );
+
+    registerKmTool(
+      "wiki_neighbors",
+      "Query Wiki Graph Neighbors & Backlinks",
+      "Inspect 1-hop or 2-hop outbound [[wikilinks]], inbound backlinks, and raw/ source provenance for a wiki page or asset:// URI using compact summaries before reading full pages.",
+      "wiki_neighbors(path, depth?, includeBacklinks?): get bidirectional graph neighbors and summaries for a wiki page.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          depth: { type: "number" },
+          includeBacklinks: { type: "boolean" },
+        },
+        required: ["path"],
+      },
+      "/wiki/neighbors",
     );
 
     registerKmTool(

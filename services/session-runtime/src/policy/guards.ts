@@ -7,9 +7,21 @@ export type PermissionVerdict =
   | { decision: 'deny'; reason: string; riskLevel: 'high' | 'critical' }
   | { decision: 'require_approval'; reason: string; riskLevel: 'high' | 'critical' };
 
-const READ_ONLY_TOOLS = new Set(['read', 'read_file', 'grep', 'glob', 'find', 'ls', 'list_files', 'search']);
+const READ_ONLY_TOOLS = new Set([
+  'read',
+  'read_file',
+  'grep',
+  'glob',
+  'find',
+  'ls',
+  'list_files',
+  'search',
+  'update_steps',
+  'todo_write',
+  'todowrite',
+]);
 const ALWAYS_READ_ONLY_TOOL_RE =
-  /^(?:read|read_file|grep|glob|find|ls|list_files|search|memory_search|memory_read|wiki_list|wiki_read|wiki_search|ask_user_question_async|rakko_kb_|rakko_asset_list|rakko_asset_get|rakko_context_)/i;
+  /^(?:read|read_file|grep|glob|find|ls|list_files|search|update_steps|todo_write|todowrite|memory_search|memory_read|wiki_list|wiki_read|wiki_search|wiki_history|wiki_diff|wiki_lint|wiki_neighbors|project_context_locate|project_context_list|ask_user_question_async|rakko_kb_|rakko_asset_list|rakko_asset_get|rakko_context_)/i;
 const EXPLICIT_MUTATING_TOOL_RE =
   /^(?:write|write_file|edit|edit_file|apply_patch|patch|delete|delete_file|remove|rename|move|mkdir|create_file|multi_edit|replace_file_content|notebook_edit)/i;
 const SHELL_TOOL_RE = /^(?:bash|shell|run_command|exec|terminal|sh|pwsh|powershell)$/i;

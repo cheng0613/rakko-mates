@@ -133,6 +133,8 @@ export interface WorkflowRuntimeDeps {
       contextSnapshotId?: string;
       injectReworkLessons?: boolean;
       maxContextTokens?: number;
+      expandLinksHops?: 0 | 1;
+      summaryFallback?: boolean;
     },
   ): Promise<string>;
   onDistillRunSummary?(
@@ -649,6 +651,12 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
                   ? { injectReworkLessons: contextConfig.injectReworkLessons }
                   : {}),
                 ...(effectiveMaxTokens !== undefined ? { maxContextTokens: effectiveMaxTokens } : {}),
+                ...(contextConfig?.expandLinksHops !== undefined
+                  ? { expandLinksHops: contextConfig.expandLinksHops as 0 | 1 }
+                  : {}),
+                ...(contextConfig?.summaryFallback !== undefined
+                  ? { summaryFallback: contextConfig.summaryFallback }
+                  : {}),
               })
               .catch(() => '');
             if (ctxBlock.trim()) contextChunks.push(ctxBlock.trim());

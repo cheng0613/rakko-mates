@@ -50,7 +50,67 @@ import {
 } from '../work-ledger.js';
 
 const MAX_PROJECT_RULES_BYTES = 16 * 1024;
-const DATA_IMAGE_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
+/** Raster-only image data URL whitelist (blocks image/svg+xml script vectors). */
+const DATA_IMAGE_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+const MAX_ATTACHMENTS_PER_TURN = 10;
+const MAX_IMAGE_ATTACHMENTS_PER_TURN = 6;
+const MAX_SINGLE_IMAGE_DATAURL_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_DATA_BYTES = 10 * 1024 * 1024;
+const MAX_PERSISTED_THUMBNAIL_BYTES = 350_000;
+
+function validateTurnAttachments(
+  attachments: ReadonlyArray<{ name: string; mimeType: string; dataUrl?: string; textExcerpt?: string }> | undefined,
+  traceId?: string,
+): void {
+  if (!attachments || attachments.length === 0) return;
+  if (attachments.length > MAX_ATTACHMENTS_PER_TURN) {
+    throw new RakkoError(
+      'INVALID_PARAMS',
+      `Too many attachments (${attachments.length}); max ${MAX_ATTACHMENTS_PER_TURN} per turn.`,
+      { ...(traceId ? { traceId } : {}) },
+    );
+  }
+  let imageCount = 0;
+  let totalBytes = 0;
+  for (const att of attachments) {
+    const dataUrl = typeof att.dataUrl === 'string' ? att.dataUrl.trim() : '';
+    const textExcerpt = typeof att.textExcerpt === 'string' ? att.textExcerpt : '';
+    totalBytes += Buffer.byteLength(dataUrl, 'utf8') + Buffer.byteLength(textExcerpt, 'utf8');
+    if (dataUrl) {
+      if (/^data:image\/svg\+xml/i.test(dataUrl) || /^image\/svg\+xml/i.test(att.mimeType)) {
+        throw new RakkoError(
+          'INVALID_PARAMS',
+          `SVG image data URLs are blocked for security (${att.name}); use PNG/JPEG/WebP/GIF.`,
+          { ...(traceId ? { traceId } : {}) },
+        );
+      }
+      if (DATA_IMAGE_RE.test(dataUrl)) {
+        imageCount += 1;
+        if (imageCount > MAX_IMAGE_ATTACHMENTS_PER_TURN) {
+          throw new RakkoError(
+            'INVALID_PARAMS',
+            `Too many image attachments; max ${MAX_IMAGE_ATTACHMENTS_PER_TURN} images per turn.`,
+            { ...(traceId ? { traceId } : {}) },
+          );
+        }
+        if (Buffer.byteLength(dataUrl, 'utf8') > MAX_SINGLE_IMAGE_DATAURL_BYTES) {
+          throw new RakkoError(
+            'INVALID_PARAMS',
+            `Image attachment "${att.name}" exceeds ${MAX_SINGLE_IMAGE_DATAURL_BYTES} byte limit.`,
+            { ...(traceId ? { traceId } : {}) },
+          );
+        }
+      }
+    }
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_DATA_BYTES) {
+      throw new RakkoError(
+        'INVALID_PARAMS',
+        `Total attachment payload exceeds ${MAX_TOTAL_ATTACHMENT_DATA_BYTES} byte limit.`,
+        { ...(traceId ? { traceId } : {}) },
+      );
+    }
+  }
+}
 
 function loadProjectSystemAppendix(session: SessionRecord, workLedger?: SessionWorkLedger): string | undefined {
   const sections: string[] = [];
@@ -862,6 +922,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           { traceId: ctx.traceId },
         );
       }
+      validateTurnAttachments(input.attachments, ctx.traceId);
 
       const turnId = createPrefixedId(ID_PREFIXES.sessionEvent);
       const runState = {
@@ -900,7 +961,19 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
           {
             role: 'user',
             text: input.prompt,
-            ...(input.attachments?.length ? { attachments: input.attachments.map((a) => ({ name: a.name, mimeType: a.mimeType })) } : {}),
+            ...(input.attachments?.length
+              ? {
+                  attachments: input.attachments.map((a) => ({
+                    name: a.name,
+                    mimeType: a.mimeType,
+                    ...(typeof a.dataUrl === 'string' &&
+                    DATA_IMAGE_RE.test(a.dataUrl.trim()) &&
+                    a.dataUrl.length <= MAX_PERSISTED_THUMBNAIL_BYTES
+                      ? { dataUrl: a.dataUrl }
+                      : {}),
+                  })),
+                }
+              : {}),
             turnId,
           },
           'user',
@@ -1184,6 +1257,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       if (!prompt) {
         throw new RakkoError('INVALID_PARAMS', 'Queued prompt cannot be empty', { traceId: ctx.traceId });
       }
+      validateTurnAttachments(input.attachments, ctx.traceId);
       const item = repository.enqueueTurn(session.id, prompt, input.attachments);
       const queue = emitQueueUpdate(session.id);
       const idle = !activeRuns.has(session.id);

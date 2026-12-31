@@ -10,6 +10,7 @@ import {
   type RequestContext,
 } from '@rakko/contracts';
 import { HttpRpcTransport } from '@rakko/service-kit';
+import { isWorkspaceMutatingToolCall } from './policy/guards.js';
 import {
   AgentStartupStoppedError,
   FakeHarnessAdapter,
@@ -888,6 +889,78 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       });
       expect(typeof (handoverEv?.data as Record<string, unknown>).handoverPreview).toBe('string');
       expect(Number((handoverEv?.data as Record<string, unknown>).ledgerItemCount)).toBeGreaterThan(0);
+    } finally {
+      await svc.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('B2.9: treats wiki_neighbors, wiki_history/diff/lint, and project_context_locate as strictly read-only tools', () => {
+    for (const tool of [
+      'wiki_neighbors',
+      'wiki_history',
+      'wiki_diff',
+      'wiki_lint',
+      'project_context_locate',
+      'project_context_list',
+    ]) {
+      expect(isWorkspaceMutatingToolCall(tool, { path: 'wiki/index.md', query: 'arch' })).toBe(false);
+    }
+    expect(isWorkspaceMutatingToolCall('write_file', { path: 'src/a.ts' })).toBe(true);
+  });
+
+  it('Wave 1 Security: blocks SVG image data URLs and enforces attachment count and byte caps on sendTurn & enqueueTurn', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-att-guard-'));
+    const svc = createSessionRuntimeService({
+      repository: new SessionRuntimeRepository(':memory:'),
+      adapters: { pi: new FakeHarnessAdapter({ kind: 'pi', scripts: [{ deltas: ['ok'] }] }) },
+    });
+    const ctx = makeCtx();
+    try {
+      const s = await svc.createSession(ctx, { title: 'Attachment Guard', harness: 'pi', workingDir: tmpDir });
+      const svgUrl = `data:image/svg+xml;base64,${Buffer.from('<svg onload="alert(1)"/>').toString('base64')}`;
+
+      await expect(
+        svc.sendTurn(ctx, {
+          sessionId: s.id,
+          prompt: 'inspect svg',
+          attachments: [{ name: 'xss.svg', mimeType: 'image/svg+xml', dataUrl: svgUrl }],
+        }),
+      ).rejects.toThrow(/SVG image data URLs are blocked/i);
+
+      await expect(
+        svc.enqueueTurn(ctx, {
+          sessionId: s.id,
+          prompt: 'queued svg',
+          attachments: [{ name: 'xss.svg', mimeType: 'image/svg+xml', dataUrl: svgUrl }],
+        }),
+      ).rejects.toThrow(/SVG image data URLs are blocked/i);
+
+      const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      const tooManyImages = Array.from({ length: 7 }, (_, i) => ({
+        name: `img-${i}.png`,
+        mimeType: 'image/png',
+        dataUrl: tinyPng,
+      }));
+      await expect(
+        svc.sendTurn(ctx, { sessionId: s.id, prompt: '7 images', attachments: tooManyImages }),
+      ).rejects.toThrow(/max 6 images/i);
+
+      const oversizedPng = `data:image/png;base64,${'A'.repeat(4 * 1024 * 1024 + 64)}`;
+      await expect(
+        svc.sendTurn(ctx, {
+          sessionId: s.id,
+          prompt: 'huge image',
+          attachments: [{ name: 'huge.png', mimeType: 'image/png', dataUrl: oversizedPng }],
+        }),
+      ).rejects.toThrow(/exceeds .* byte limit/i);
+
+      // Valid raster PNG succeeds
+      await svc.sendTurn(ctx, {
+        sessionId: s.id,
+        prompt: 'valid png',
+        attachments: [{ name: 'ok.png', mimeType: 'image/png', dataUrl: tinyPng }],
+      });
     } finally {
       await svc.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

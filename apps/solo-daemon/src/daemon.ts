@@ -174,7 +174,11 @@ const CONTAINER_CALLBACK_PATHS = new Set([
   '/api/km/assets/get',
   '/api/km/assets/put',
   '/api/km/context/list',
+  '/api/km/context/locate',
   '/api/km/wiki/read',
+  '/api/km/wiki/history',
+  '/api/km/wiki/diff',
+  '/api/km/wiki/neighbors',
   '/api/km/wiki/write',
   '/api/km/wiki/search',
   '/api/km/wiki/lint',
@@ -228,6 +232,26 @@ function extractRequestToken(req: http.IncomingMessage, url: URL): string | null
   const queryToken = url.searchParams.get('token');
   if (queryToken) return queryToken;
   return extractCookieToken(req.headers.cookie) ?? null;
+}
+
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_PROXY_BODY_BYTES = 20 * 1024 * 1024;
+const MAX_INTERNAL_BODY_BYTES = 12 * 1024 * 1024;
+const MAX_CONTROL_BODY_BYTES = 2 * 1024 * 1024;
+
+async function readRequestBodyUtf8(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const raw of req) {
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    total += buf.length;
+    if (total > maxBytes) {
+      req.resume();
+      throw new RakkoError('INVALID_PARAMS', `Request body exceeds ${maxBytes} byte limit`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 function sendFrame(ws: WebSocket, frame: ServerWsFrame): void {
@@ -1151,6 +1175,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
           ...(input.injectReworkLessons !== undefined ? { injectReworkLessons: input.injectReworkLessons } : {}),
           ...(input.maxContextTokens !== undefined ? { maxContextTokens: input.maxContextTokens } : {}),
+          ...(input.expandLinksHops !== undefined ? { expandLinksHops: input.expandLinksHops } : {}),
+          ...(input.summaryFallback !== undefined ? { summaryFallback: input.summaryFallback } : {}),
         });
       },
       onDistillRunSummary: async (ctx, { projectId, run, steps }) => {
@@ -1515,9 +1541,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               : req.headers.authorization?.startsWith('Bearer ')
                 ? req.headers.authorization.slice('Bearer '.length)
                 : '';
-          const chunks: Buffer[] = [];
-          for await (const c of req) chunks.push(c as Buffer);
-          const reqBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          const reqBody = JSON.parse(await readRequestBodyUtf8(req, MAX_PROXY_BODY_BYTES)) as Record<string, unknown>;
           const rawEffort = req.headers['x-rakko-reasoning-effort'];
           if (
             typeof rawEffort === 'string' &&
@@ -1751,9 +1775,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           const rawSessionToken =
             typeof req.headers['x-rakko-session-token'] === 'string' ? req.headers['x-rakko-session-token'] : '';
           const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
-          const chunks: Buffer[] = [];
-          for await (const c of req) chunks.push(c as Buffer);
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          const body = JSON.parse(await readRequestBodyUtf8(req, MAX_CONTROL_BODY_BYTES)) as {
             toolName: string;
             input: unknown;
           };
@@ -1812,9 +1834,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           }
           // Host authority: sessionId ALWAYS comes from the validated sessionToken, never body
           const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          const body = JSON.parse((await readRequestBodyUtf8(req, MAX_CONTROL_BODY_BYTES)) || '{}') as {
             prompt?: string;
             options?: string[];
           };
@@ -1851,9 +1871,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
           }
           const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const body = JSON.parse((await readRequestBodyUtf8(req, MAX_INTERNAL_BODY_BYTES)) || '{}') as Record<string, unknown>;
           const ctx = db.createRequestContext(`trc_forge_${Date.now()}`);
           const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
           const rawDir = typeof body.sourceDir === 'string' ? body.sourceDir : '.';
@@ -1916,9 +1934,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
           }
           const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const body = JSON.parse((await readRequestBodyUtf8(req, MAX_INTERNAL_BODY_BYTES)) || '{}') as Record<string, unknown>;
           const baseCtx = db.createRequestContext(`trc_km_${Date.now()}`);
           // CT-10: Host Authority injects orcaRole='worker' for Orca Worker sessions so memory writes are hard-blocked
           const orcaBinding = orcaCoordinator.getBindingForSession(tokenRec.sessionId);
@@ -2166,6 +2182,17 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
               }
               result = await knowledgeMemory.wikiLint(ctx, { projectId });
               break;
+            case '/api/km/wiki/neighbors':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiGetNeighbors(ctx, {
+                projectId,
+                path: String(body.path ?? ''),
+                ...(body.depth === 2 ? { depth: 2 } : body.depth === 1 ? { depth: 1 } : {}),
+                ...(typeof body.includeBacklinks === 'boolean' ? { includeBacklinks: body.includeBacklinks } : {}),
+              });
+              break;
             case '/api/km/wiki/ingest':
               if (!projectId) {
                 throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
@@ -2201,9 +2228,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
           }
           const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const body = JSON.parse((await readRequestBodyUtf8(req, MAX_INTERNAL_BODY_BYTES)) || '{}') as Record<string, unknown>;
           const ctx = db.createRequestContext(`trc_orca_${Date.now()}`);
           const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
           const callerBinding = orcaCoordinator.getBindingForSession(tokenRec.sessionId);
@@ -2441,9 +2466,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
             throw new RakkoError('UNAUTHORIZED', 'Missing x-rakko-session-token');
           }
           const tokenRec = modelGateway.validateSessionToken(rawSessionToken);
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+          const body = JSON.parse((await readRequestBodyUtf8(req, MAX_INTERNAL_BODY_BYTES)) || '{}') as Record<string, unknown>;
           const ctx = db.createRequestContext(`trc_copilot_${Date.now()}`);
           const session = await sessionRuntime.getSession(ctx, { sessionId: tokenRec.sessionId }).catch(() => null);
           if (!session || session.sessionKind !== 'flow_copilot') {
@@ -2729,9 +2752,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       void (async () => {
         const traceId = createPrefixedId(ID_PREFIXES.sessionEvent);
         try {
-          const chunks: Buffer[] = [];
-          for await (const c of req) chunks.push(c as Buffer);
-          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const rawBody = await readRequestBodyUtf8(req, MAX_INTERNAL_BODY_BYTES);
           const sigHeader = String(req.headers['x-rakko-signature'] ?? '');
           const tsHeader = Number(req.headers['x-rakko-timestamp'] ?? '0');
           const result = await knowledgeMemory.scheduleTriggerWebhook(db.createRequestContext(traceId), {
@@ -2779,11 +2800,14 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/proxy/') && fs.existsSync(path.join(webDist, 'index.html'))) {
       const urlToken = url.searchParams.get('token');
       const reqRel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
-      const resolvedFile = path.resolve(webDist, reqRel);
+      const resolvedWebDist = path.resolve(webDist);
+      const resolvedFile = path.resolve(resolvedWebDist, reqRel);
       const safeFile =
-        resolvedFile.startsWith(path.resolve(webDist)) && fs.existsSync(resolvedFile) && fs.statSync(resolvedFile).isFile()
+        (resolvedFile === resolvedWebDist || resolvedFile.startsWith(resolvedWebDist + path.sep)) &&
+        fs.existsSync(resolvedFile) &&
+        fs.statSync(resolvedFile).isFile()
           ? resolvedFile
-          : path.join(webDist, 'index.html');
+          : path.join(resolvedWebDist, 'index.html');
       const ext = path.extname(safeFile).toLowerCase();
       const mimeMap: Record<string, string> = {
         '.html': 'text/html; charset=utf-8',
@@ -2815,7 +2839,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     res.end(JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }));
   });
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
 
   server.on('upgrade', (req, socket, head) => {
     const reqHost = req.headers.host ?? '';

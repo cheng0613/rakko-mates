@@ -82,7 +82,7 @@ function summarizeNodeSubtitle(node: WorkflowNode): string {
       : typeof cfg.approverTeammateSlug === 'string' && cfg.approverTeammateSlug
         ? [cfg.approverTeammateSlug]
         : [];
-    if (slugs.length > 0) return `👤 ${slugs.map((s) => `@${s}`).join(', ')}`;
+    if (slugs.length > 0) return `审批: ${slugs.map((s) => `@${s}`).join(', ')}`;
     return String(cfg.mode ?? 'approve_reject');
   }
   return NODE_TYPE_LABELS[node.type];

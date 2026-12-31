@@ -3,9 +3,15 @@ import {
   UI_SESSION_MANIFEST,
   buildScrubberItems,
   buildSparklineSvgPaths,
+  buildTraceDisplayWindow,
+  computeActiveStepSummary,
   computeAnchoredPopoverPos,
   computeFisheyeWidthPx,
   computeScrubberStepWidthPx,
+  deriveLiveActivityPhase,
+  describeToolAction,
+  extractChecklistSteps,
+  extractGeneratedFiles,
   filterContextProjects,
   formatCompactTokens,
   formatDurationMinSec,
@@ -16,6 +22,8 @@ import {
   groupEventsIntoTurns,
   isRemoteProjectItem,
   parseMarkdownBlocks,
+  summarizeShellCommand,
+  summarizeWorkHeadline,
   tokenizeCode,
 } from './index.js';
 
@@ -303,5 +311,215 @@ describe('@rakko/ui-session (M1-06 · SVC-08 · A3-04)', () => {
       type: 'compaction',
       autoCompacted: false,
     });
+  });
+
+  it('extracts file diff line counts, generated file chips, and 3-state checklist steps from tool calls', () => {
+    const createDesc = describeToolAction('write_file', {
+      Path: 'packages/ui-knowledge/src/WikiMarkdownEditor.tsx',
+      Content: 'line1\nline2\nline3',
+    });
+    expect(createDesc).toEqual({
+      kind: 'file_write',
+      verb: '创建',
+      target: 'WikiMarkdownEditor.tsx',
+      detail: 'packages/ui-knowledge/src/WikiMarkdownEditor.tsx',
+      isFileWrite: true,
+      addedLines: 3,
+      removedLines: 0,
+    });
+
+    const editDesc = describeToolAction('edit_file', {
+      Path: 'apps/web/src/styles.css',
+      Edits: [{ Target: 'a\nb', Replacement: 'a\nb\nc\nd' }],
+    });
+    expect(editDesc).toMatchObject({
+      kind: 'file_write',
+      verb: '编辑',
+      target: 'styles.css',
+      isFileWrite: true,
+      addedLines: 4,
+      removedLines: 2,
+    });
+
+    // Shell command must NEVER be split by path slashes into broken fragments like `rakko-mates" &`
+    expect(summarizeShellCommand('cd "C:\\Users\\chiaki\\Desktop\\rakko-mates" && git status --short')).toBe(
+      'git status --short',
+    );
+    const cmdDesc = describeToolAction('bash', {
+      command: 'cd "C:\\Users\\chiaki\\Desktop\\rakko-mates" && pnpm test',
+    });
+    expect(cmdDesc).toMatchObject({
+      kind: 'command',
+      verb: '运行',
+      target: 'pnpm test',
+      isFileWrite: false,
+    });
+
+    // Long trace auto-collapses earlier exploration while keeping file writes + latest steps
+    const longTools = [
+      { toolName: 'bash', input: { command: 'pwd && ls -la' } },
+      { toolName: 'bash', input: { command: 'git status' } },
+      { toolName: 'write_file', input: { Path: 'src/markdown-blocks.tsx', Content: 'a\nb' } },
+      { toolName: 'bash', input: { command: 'pnpm typecheck' } },
+      { toolName: 'read_file', input: { Path: 'src/App.tsx' } },
+      { toolName: 'bash', input: { command: 'pnpm test' } },
+    ];
+    const win = buildTraceDisplayWindow(longTools, { maxVisible: 3 });
+    expect(win.visible).toHaveLength(3);
+    expect(win.hiddenCount).toBe(3);
+    expect(win.visible.some((t) => t.toolName === 'write_file')).toBe(true);
+    expect(win.hiddenSummary).toContain('3 次命令');
+    expect(summarizeWorkHeadline(longTools)).toContain('1 次文件修改');
+
+    // Duplicate tool.call.started with the same toolCallId deduplicates in-place
+    const dedupTurns = groupEventsIntoTurns([
+      { subscriptionId: 'sub_1', seq: 1, topic: 'tool.call.started', data: { toolCallId: 'tc_dup', toolName: 'bash', input: { command: 'git' } } },
+      { subscriptionId: 'sub_1', seq: 2, topic: 'tool.call.started', data: { toolCallId: 'tc_dup', toolName: 'bash', input: { command: 'git status' } } },
+      { subscriptionId: 'sub_1', seq: 3, topic: 'tool.call.completed', data: { toolCallId: 'tc_dup', toolName: 'bash', ok: true, output: 'ok' } },
+      { subscriptionId: 'sub_1', seq: 4, topic: 'session.event.appended', data: { role: 'assistant', text: 'done' } },
+    ]);
+    expect(dedupTurns[0]?.tools).toHaveLength(1);
+    expect(dedupTurns[0]?.tools[0]?.input).toEqual({ command: 'git status' });
+
+    const genFiles = extractGeneratedFiles([
+      { toolName: 'read_file', input: { Path: 'README.md' }, status: 'ok' },
+      { toolName: 'write_file', input: { Path: 'src/icons.tsx', Content: 'x' }, status: 'ok' },
+      { toolName: 'edit_file', input: { Path: 'src/icons.tsx', Target: 'x', Replacement: 'y' }, status: 'ok' },
+      { toolName: 'write_file', input: { Path: 'src/broken.tsx', Content: 'z' }, status: 'error' },
+    ]);
+    expect(genFiles).toEqual(['icons.tsx']);
+
+    const steps = extractChecklistSteps([
+      {
+        toolName: 'update_steps',
+        input: {
+          steps: [
+            { title: 'Setup icon library', status: 'done' },
+            { title: 'Refine paper theme', status: 'in_progress' },
+            { title: 'Run full gates', status: 'pending' },
+          ],
+        },
+      },
+    ]);
+    expect(steps).toEqual([
+      { title: 'Setup icon library', status: 'done' },
+      { title: 'Refine paper theme', status: 'in_progress' },
+      { title: 'Run full gates', status: 'pending' },
+    ]);
+
+    // User image attachments preserve bounded dataUrl for historical bubble thumbnail previews
+    const imgTurn = groupEventsIntoTurns([
+      {
+        subscriptionId: 'sub_1',
+        seq: 10,
+        topic: 'session.event.appended',
+        data: {
+          role: 'user',
+          text: 'check this screenshot',
+          attachments: [
+            { name: 'shot.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AAAA' },
+            { name: 'notes.md', mimeType: 'text/markdown' },
+          ],
+        },
+      },
+    ]);
+    expect(imgTurn[0]?.attachments).toEqual([
+      { name: 'shot.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AAAA' },
+      { name: 'notes.md', mimeType: 'text/markdown' },
+    ]);
+  });
+
+  it('computes Cindy composer-top step pill summary and fine-grained live activity phases', () => {
+    const steps = extractChecklistSteps([
+      {
+        toolName: 'TodoWrite',
+        input: {
+          todos: [
+            { content: 'Upgrade font stack', status: 'completed' },
+            { content: 'Align chat margins', status: 'completed' },
+            { content: 'Redesign checklist card', status: 'completed' },
+            { content: 'Run full gates', status: 'in_progress' },
+          ],
+        },
+      },
+    ]);
+    expect(steps.map((s) => s.status)).toEqual(['done', 'done', 'done', 'in_progress']);
+
+    const runningSummary = computeActiveStepSummary(steps, true);
+    expect(runningSummary).toMatchObject({
+      total: 4,
+      doneCount: 3,
+      currentStepNumber: 4,
+      progressRatio: 0.75,
+      shouldShowPill: true,
+    });
+
+    const allDoneIdle = computeActiveStepSummary(
+      steps.map((s) => ({ ...s, status: 'done' as const })),
+      false,
+    );
+    expect(allDoneIdle.shouldShowPill).toBe(false);
+    expect(allDoneIdle.currentStepNumber).toBe(4);
+
+    // Priority: pending approval > pending question > active tool > thinking > text > waiting > idle(null)
+    expect(
+      deriveLiveActivityPhase({
+        isStreaming: true,
+        pendingApprovalCount: 1,
+        pendingQuestionCount: 0,
+        activeTools: [{ toolName: 'bash', input: { command: 'pnpm test' } }],
+        lastStreamKind: 'tool',
+        hasThinking: true,
+        hasText: true,
+      })?.label,
+    ).toBe('等待确认权限...');
+
+    expect(
+      deriveLiveActivityPhase({
+        isStreaming: true,
+        pendingApprovalCount: 0,
+        pendingQuestionCount: 0,
+        activeTools: [{ toolName: 'edit_file', input: { Path: 'src/App.tsx' } }],
+        lastStreamKind: 'tool',
+        hasThinking: false,
+        hasText: false,
+      }),
+    ).toEqual({ label: '正在修改文件...', sidebarHint: '修改文件...', tone: 'amber' });
+
+    expect(
+      deriveLiveActivityPhase({
+        isStreaming: true,
+        pendingApprovalCount: 0,
+        pendingQuestionCount: 0,
+        activeTools: [],
+        lastStreamKind: 'thinking',
+        hasThinking: true,
+        hasText: false,
+      }),
+    ).toEqual({ label: '正在思考...', sidebarHint: '思考中...', tone: 'amber' });
+
+    expect(
+      deriveLiveActivityPhase({
+        isStreaming: true,
+        pendingApprovalCount: 0,
+        pendingQuestionCount: 0,
+        activeTools: [],
+        lastStreamKind: 'text',
+        hasThinking: true,
+        hasText: true,
+      }),
+    ).toEqual({ label: '正在回复...', sidebarHint: '回复中...', tone: 'amber' });
+
+    expect(
+      deriveLiveActivityPhase({
+        isStreaming: false,
+        pendingApprovalCount: 0,
+        pendingQuestionCount: 0,
+        activeTools: [],
+        lastStreamKind: 'idle',
+        hasThinking: false,
+        hasText: false,
+      }),
+    ).toBeNull();
   });
 });
