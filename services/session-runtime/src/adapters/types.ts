@@ -49,6 +49,7 @@ export interface StartAdapterSessionInput {
   orcaEndpointUrl?: string;
   orcaRole?: 'lead' | 'worker';
   copilotEndpointUrl?: string;
+  cuaEndpointUrl?: string;
   dockerSandbox?: DockerSandboxExecConfig;
   resumeNativeSessionId?: string;
   startupSignal?: AbortSignal;

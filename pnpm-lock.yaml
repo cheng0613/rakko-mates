@@ -203,6 +203,9 @@ importers:
       '@rakko/service-app-hosting':
         specifier: workspace:*
         version: link:../../services/app-hosting
+      '@rakko/service-cua-sandbox':
+        specifier: workspace:*
+        version: link:../../services/cua-sandbox
       '@rakko/service-identity-team':
         specifier: workspace:*
         version: link:../../services/identity-team
@@ -237,6 +240,58 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+
+  apps/standalone-shell:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/design-system':
+        specifier: workspace:*
+        version: link:../../packages/design-system
+      '@rakko/ui-app-hosting':
+        specifier: workspace:*
+        version: link:../../packages/ui-app-hosting
+      '@rakko/ui-host-sdk':
+        specifier: workspace:*
+        version: link:../../packages/ui-host-sdk
+      '@rakko/ui-knowledge':
+        specifier: workspace:*
+        version: link:../../packages/ui-knowledge
+      '@rakko/ui-orca':
+        specifier: workspace:*
+        version: link:../../packages/ui-orca
+      react:
+        specifier: ^19.1.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.1.0
+        version: 19.3.1(react@19.3.1)
+    devDependencies:
+      '@rakko/service-app-hosting':
+        specifier: workspace:*
+        version: link:../../services/app-hosting
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@rakko/service-knowledge-memory':
+        specifier: workspace:*
+        version: link:../../services/knowledge-memory
+      '@rakko/service-orca-coordinator':
+        specifier: workspace:*
+        version: link:../../services/orca-coordinator
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.4
+      '@types/react-dom':
+        specifier: ^19.1.0
+        version: 19.3.0(@types/react@19.3.4)
+      '@vitejs/plugin-react':
+        specifier: ^4.4.1
+        version: 4.7.0(vite@6.4.6(@types/node@22.20.8)(yaml@2.9.1))
+      vite:
+        specifier: ^6.3.5
+        version: 6.4.6(@types/node@22.20.8)(yaml@2.9.1)
 
   apps/web:
     dependencies:
@@ -497,6 +552,21 @@ importers:
       '@rakko/state-machines':
         specifier: workspace:*
         version: link:../../packages/state-machines
+
+  services/cua-sandbox:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@rakko/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@rakko/state-machines':
+        specifier: workspace:*
+        version: link:../../packages/state-machines
+      zod:
+        specifier: ^3.25.0
+        version: 3.25.76
 
   services/identity-team:
     dependencies:

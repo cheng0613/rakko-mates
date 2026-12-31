@@ -788,4 +788,67 @@ describe('@rakko/service-workflow-orchestrator (Stage B2 · LoopForge SOP Engine
       repo.close();
     }
   });
+
+  it('Stage B3-01: cua_action passes assertions into previewAssetUris and fails + retries when checks fail', async () => {
+    const repo = new WorkflowOrchestratorRepository(':memory:');
+    let cuaCalls = 0;
+    const svc = createWorkflowOrchestratorService({
+      repository: repo,
+      runtime: {
+        runCuaAction: async (_ctx, input) => {
+          cuaCalls += 1;
+          if (input.url?.includes('flaky') && cuaCalls === 1) {
+            return {
+              status: 'failed',
+              passed: false,
+              failedChecks: ['text_contains failed: expected "Ready"'],
+            };
+          }
+          return {
+            status: 'passed',
+            passed: true,
+            screenshots: ['asset://prj_cua/ast_shot_1'],
+            previewAssetUris: ['asset://prj_cua/ast_shot_1'],
+          };
+        },
+      },
+    });
+    const ctx = makeCtx();
+
+    try {
+      const saved = await svc.saveWorkflow(ctx, {
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'cua-verify-sop', name: 'CUA Verify SOP', version: 1, visibility: 'workspace' },
+          limits: { maxCallDepth: 3, maxSteps: 20, maxDurationSec: 60, maxBudgetUsd: 1 },
+          triggers: [],
+          inputs: {},
+          nodes: [
+            {
+              id: 'verify_ui',
+              type: 'cua_action',
+              config: {
+                url: 'http://127.0.0.1:3742/flaky',
+                steps: [{ action: 'click', elementRef: '#e1' }],
+                checks: [{ kind: 'text_contains', text: 'Ready' }],
+                captureScreenshot: true,
+                retry: { maxAttempts: 2, backoffMs: 1 },
+              },
+            },
+          ],
+          edges: [],
+        },
+      });
+      await svc.publishWorkflow(ctx, { workflowId: saved.workflow.id });
+
+      const detail = await svc.startRun(ctx, { slugOrId: 'cua-verify-sop', projectId: 'prj_cua' });
+      expect(detail.run.status).toBe('succeeded');
+      expect(cuaCalls).toBe(2);
+      expect(detail.run.previewAssetUris).toContain('asset://prj_cua/ast_shot_1');
+      expect(JSON.stringify(detail.steps)).not.toContain('skipped_cua_pending_b3');
+    } finally {
+      repo.close();
+    }
+  });
 });

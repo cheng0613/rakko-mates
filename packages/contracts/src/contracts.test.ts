@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   ClientWsFrameSchema,
+  CuaActionInputSchema,
+  CuaActionNodeConfigSchema,
+  CuaCheckSchema,
+  CuaObserveResultSchema,
+  CuaScreenHashSchema,
+  CuaSnapshotIdSchema,
   DOMAIN_EVENT_TOPICS,
   ID_PREFIXES,
   MICROS_PER_USD,
@@ -185,5 +191,76 @@ describe('@rakko/contracts', () => {
     });
     expect(subDsl.nodes[0]?.type).toBe('sub_workflow');
     expect(subDsl.contextPolicy?.snapshotMode).toBe('pin_on_run_start');
+  });
+
+  it('validates Stage B3 CUA browser_cdp contracts (CUA-01 ~ CUA-08)', () => {
+    expect(CuaSnapshotIdSchema.safeParse('snp_0123456789ab').success).toBe(true);
+    expect(CuaSnapshotIdSchema.safeParse('ab12').success).toBe(true);
+    expect(CuaSnapshotIdSchema.safeParse('BAD!').success).toBe(false);
+
+    expect(CuaScreenHashSchema.safeParse('0123456789abcdef').success).toBe(true);
+    expect(CuaScreenHashSchema.safeParse('0123').success).toBe(false);
+
+    expect(
+      CuaActionInputSchema.safeParse({
+        action: 'click',
+        cuaSessionId: 'cus_1',
+        snapshotId: 'snp_0123456789ab',
+        elementRef: '#e1',
+      }).success,
+    ).toBe(true);
+    expect(
+      CuaActionInputSchema.safeParse({
+        action: 'click',
+        cuaSessionId: 'cus_1',
+      }).success,
+    ).toBe(false);
+    expect(
+      CuaActionInputSchema.safeParse({
+        action: 'type',
+        cuaSessionId: 'cus_1',
+      }).success,
+    ).toBe(false);
+    expect(
+      CuaActionInputSchema.safeParse({
+        action: 'type',
+        cuaSessionId: 'cus_1',
+        secretRef: 'login_password',
+      }).success,
+    ).toBe(true);
+
+    const observe = CuaObserveResultSchema.parse({
+      cuaSessionId: 'cus_1',
+      snapshotId: 'snp_0123456789ab',
+      url: 'http://127.0.0.1:3742/app/rel_1/',
+      title: 'Demo App',
+      logicalSize: { width: 1280, height: 800 },
+      viewport: { width: 1280, height: 800, deviceScaleFactor: 1 },
+      elements: [{ ref: '#e1', tag: 'button', role: 'button', name: 'Submit', bounds: { x: 10, y: 20, width: 80, height: 32 } }],
+      truncated: false,
+      screenHash: '0123456789abcdef',
+      issuedAtMs: 1_760_000_000_000,
+    });
+    expect(observe.elements[0]?.ref).toBe('#e1');
+
+    for (const chk of [
+      { kind: 'element_exists', selector: '#e1' },
+      { kind: 'element_visible', selector: 'role=button[name~=Submit]' },
+      { kind: 'text_contains', text: 'Ready' },
+      { kind: 'url_matches', pattern: '/app/' },
+      { kind: 'title_contains', expected: 'Demo' },
+      { kind: 'element_value', selector: '#e2', expected: '42' },
+    ]) {
+      expect(CuaCheckSchema.safeParse(chk).success).toBe(true);
+    }
+
+    const nodeCfg = CuaActionNodeConfigSchema.parse({
+      url: 'http://127.0.0.1:3742/app/rel_1/',
+      steps: [{ action: 'click', elementRef: '#e1' }],
+      checks: [{ kind: 'text_contains', text: 'Saved' }],
+      captureScreenshot: true,
+    });
+    expect(nodeCfg.steps).toHaveLength(1);
+    expect(nodeCfg.checks).toHaveLength(1);
   });
 });

@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v3.3` · **更新日期**：`2026-12-31` · **对齐基线**：[architecture.md](./architecture.md)（`v4.3`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
-> **v3.3 修订说明**：修正阶段状态标记（Stage A / B0–B2.10 / C 均已收口，归档 Wave 1 安全加固），新增 **Wave 2 · 架构瘦身与工程质量治理**（巨型文件拆解、抽出 `packages/ui-settings-team`、接入 Biome 静态检查与吞错收敛）并同步全套主干规划文档。
+> **文档版本**：`v3.4` · **更新日期**：`2026-12-31` · **对齐基线**：[architecture.md](./architecture.md)（`v4.4`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
+> **v3.4 修订说明**：完成 **Stage B3**（`B3-01` 轻量 `browser_cdp` 验收驱动与第 9 个自治服务 `services/cua-sandbox`、`B3-02` `apps/standalone-shell` 首次三单品真拆打包与 `[UX-08]` 守卫），至此 Stage A / B / C 与 Wave 1–2 全部收口，下一步进入 Stage D（云端团队分布式与重型扩展）。
 
 ---
 
@@ -59,7 +59,7 @@
 
 ---
 
-## Stage B · 项目资产中枢 + Pi Orca 协同 + LoopForge 式自有 SOP 编排
+## Stage B · 项目资产中枢 + Pi Orca 协同 + LoopForge 式自有 SOP 编排 *(已完成)*
 
 > 目标：按 [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) 先补齐项目级上下文/产物/轻量知识库底座，再用 Cindy 对齐版 Pi Orca 跑通多 Agent 协同，紧接着落地 LoopForge 式确定性 SOP 编排、轻量视觉验收与 `standalone-shell` 首次真拆单品打包验真。
 
@@ -135,10 +135,10 @@
 - [x] **W2-05 · `apps/web/src/App.tsx` 核心 Hooks 与弹窗瘦身**：抽离 `app-types.ts`、`hooks/useResizablePanels.ts`、`utils/export-helpers.ts`、`components/{CommandPaletteModal,SidebarContextMenu,ProjectModals}.tsx`，`App.tsx` 减少 1122 行
 - [x] **W2-06 · 接入 Biome 静态检查与治理重复/静默吞错**：接入 Biome 2.6（`MIT OR Apache-2.0`，50ms 扫描 218 文件 0 错误 0 警告并并入 `verify:m0`），清理 `ui-knowledge` 重复 `formatBytes` / 跨文件导出下载样板，修复 `runtime-supervisor` / `workflow-orchestrator` / `orca-coordinator` / `ui-knowledge` 关键静默 `catch`
 
-### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真 *(当前推进)*
+### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真 *(已完成)*
 > 详见 [docs/plans/stage-b3-browser-cdp-and-standalone-shell.md](./plans/stage-b3-browser-cdp-and-standalone-shell.md)。
-- [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）
-- [ ] **B3-02 · `apps/standalone-shell` 首次真拆单品打包验收（原 `M2-05`）**：验证任一模块（如 `services/orca-coordinator` + `packages/ui-orca`、`services/app-hosting` + `packages/ui-app-hosting` 或 `services/knowledge-memory` + `packages/ui-knowledge`）脱离总壳独立打包运行（**UX-08、SVC-05、SVC-08**），并完成 Playwright E2E（4 Worker ≥ 55 FPS）
+- [x] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：补齐 `@rakko/state-machines` CUA 纯函数（坐标缩放、dHash 卡死检测、Snapshot 防过期、秘钥脱敏、SSRF/URL 策略与 `evaluateCuaChecks` 6 类断言）；落地第 9 个自治服务 `services/cua-sandbox`（Playwright 懒加载 + 零浏览器 `FakeBrowserDriver` + `index.ts/server.ts` 独立 HTTP-RPC）；打通 `solo-daemon` Host Authority `/api/cua/:tool`、Pi 11 项 `cua_*` 工具、WS `cua_session` 流与 `workflow-orchestrator` `cua_action` 验收节点 + `asset://` 截图归档（**CUA-01 ~ CUA-08、SVC-05**）
+- [x] **B3-02 · `apps/standalone-shell` 首次真拆单品打包验收（原 `M2-05`）**：落地配置化单模块薄壳 `apps/standalone-shell`、`[UX-08]` 架构机械守卫、`scripts/standalone-build.mjs`（实证 `orca` / `app-hosting` / `knowledge` 三单品零串包独立打包）、跨进程 HTTP-RPC + `/healthz` + SSR 集成测试（**UX-08、SVC-05、SVC-08**），及可选 `pnpm e2e:standalone`（4 Worker ≥ 55 FPS，无 Chromium 环境安全跳过）
 
 ---
 
@@ -161,7 +161,7 @@
 
 ---
 
-## Stage D · 云端团队分布式控制面与重型扩展（原 M5 + 按需扩展）
+## Stage D · 云端团队分布式控制面与重型扩展（原 M5 + 按需扩展） *(下一阶段)*
 
 > 目标：零业务代码重写切换团队分布式部署，补齐云端多人协同、远端执行池、企业 IM 与按需重型能力。
 
@@ -181,6 +181,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v3.4` | `2026-12-31` | 完成 **Stage B3**（`B3-01` `services/cua-sandbox` 轻量 `browser_cdp` 与 Workflow `cua_action` 闭环、`B3-02` `apps/standalone-shell` 三单品真拆隔离打包与 `[UX-08]` 守卫），Stage B 全部收口 |
 | `v3.3` | `2026-12-31` | 对齐全仓进度基线（Stage A / B0–B2.10 / C / Wave 1 已完成），立项 **Wave 2（架构瘦身、`ui-settings-team` 抽包、Biome 静态检查与吞错治理）** |
 | `v3.2` | `2026-12-31` | 完成 **B2.10** 全部任务（`KnowledgeVault` 多空间后端 + Cindy 总书房 + 全屏图谱 + CodeMirror 6 编辑器 + 会话右侧 360px 参考架） |
 | `v3.1` | `2026-12-31` | 完成 **B2.9** 全部任务，增设 **B2.10（多空间知识总书房：个人/项目/团队 × 本机/云端 + 收集箱，与项目会话右侧 360px 副驾驶参考架）** |

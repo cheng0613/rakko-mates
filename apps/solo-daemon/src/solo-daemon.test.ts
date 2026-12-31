@@ -7,6 +7,7 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 import { describe, expect, it } from 'vitest';
 import { ID_PREFIXES, createPrefixedId, type ServerWsFrame } from '@rakko/contracts';
+import { createFakeBrowserDriver } from '@rakko/service-cua-sandbox';
 import type { ProviderRouteSpec } from '@rakko/service-model-gateway';
 import { createSoloDaemon } from './daemon.js';
 import { executeAppBridgeMethod } from './app-sandbox-server.js';
@@ -1059,6 +1060,143 @@ describe('@rakko/solo-daemon (M0-06 · SEC-01 / UX-01)', () => {
       const body = (await res.json()) as { ok: boolean; error?: { code?: string; message?: string } };
       expect(body.ok).toBe(false);
       expect(body.error?.message).toMatch(/exceeds .* byte limit/i);
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Stage B3-01 (CUA-01..08): enforces /api/cua/* Host Authority, WS cua_session stream, and workflow cua_action acceptance', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-b3-cua-'));
+    const dataDir = path.join(tmpDir, 'data');
+    const workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(workDir, { recursive: true });
+    const cuaDriver = createFakeBrowserDriver({
+      onAction(call, screen) {
+        if (call.method === 'click') {
+          screen.domText = 'Acceptance Passed! Status OK.';
+          screen.screenHash = 'abcdef0123456789';
+        }
+      },
+    });
+    const daemon = await createSoloDaemon({ dataDir, cuaDriver });
+
+    try {
+      // 1. Missing session token -> 401 UNAUTHORIZED
+      const unauth = await fetch(`${daemon.baseUrl}/api/cua/cua_observe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: `${daemon.sandboxOrigin}/app/rel_demo/` }),
+      });
+      expect(unauth.status).toBe(401);
+
+      // 2. Host-authoritative /api/cua/* binds ownerSessionId from sessionToken (ignores spoofed cuaSessionId)
+      const ctx = daemon.db.createRequestContext('tr_b3_cua');
+      const proj = await daemon.workspaceNode.registerProject(ctx, { name: 'CUA Proj', rootPath: workDir });
+      const ses = await daemon.sessionRuntime.createSession(ctx, { title: 'CUA Agent', workingDir: workDir });
+      const issued = await daemon.modelGateway.issueSessionToken(ctx, {
+        sessionId: ses.id,
+        allowedGroups: ['standard'],
+      });
+      const headers = {
+        'content-type': 'application/json',
+        'x-rakko-session-token': issued.sessionToken,
+      };
+
+      const obsRes = await fetch(`${daemon.baseUrl}/api/cua/cua_observe`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ url: `${daemon.sandboxOrigin}/app/rel_demo/`, cuaSessionId: 'cus_spoofed' }),
+      });
+      expect(obsRes.status).toBe(200);
+      const obsJson = (await obsRes.json()) as {
+        ok: boolean;
+        result: { cuaSessionId: string; snapshotId: string; elements: Array<{ ref: string }> };
+      };
+      expect(obsJson.ok).toBe(true);
+      expect(obsJson.result.cuaSessionId).not.toBe('cus_spoofed');
+      const cuaSessionId = obsJson.result.cuaSessionId;
+
+      const sessionRec = await daemon.cuaSandbox.getSession(ctx, { cuaSessionId });
+      expect(sessionRec.ownerSessionId).toBe(ses.id);
+
+      // Subscribe via WS to cua_session stream and verify timeline event forwarding
+      const ws = await openWs(`${daemon.wsUrl}?token=${encodeURIComponent(daemon.localAccessToken)}`);
+      try {
+        const subPromise = collectFrames(ws, 2, 3000);
+        ws.send(
+          JSON.stringify({
+            type: 'stream.subscribe',
+            subscriptionId: 'sub_cua_1',
+            channel: { kind: 'cua_session', cuaSessionId },
+          }),
+        );
+
+        const clickRes = await fetch(`${daemon.baseUrl}/api/cua/cua_click`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ snapshotId: obsJson.result.snapshotId, elementRef: '#e1' }),
+        });
+        expect(clickRes.status).toBe(200);
+
+        const frames = await subPromise;
+        expect(frames.some((f) => f.type === 'stream.event' && f.topic === 'cua.timeline.step')).toBe(true);
+      } finally {
+        ws.close();
+      }
+
+      const assertRes = await fetch(`${daemon.baseUrl}/api/cua/cua_assert`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ checks: [{ kind: 'text_contains', text: 'Acceptance Passed' }] }),
+      });
+      expect(assertRes.status).toBe(200);
+      const assertJson = (await assertRes.json()) as { ok: boolean; result: { passed: boolean } };
+      expect(assertJson.result.passed).toBe(true);
+
+      const closeRes = await fetch(`${daemon.baseUrl}/api/cua/cua_close`, {
+        method: 'POST',
+        headers,
+        body: '{}',
+      });
+      expect(closeRes.status).toBe(200);
+      expect(cuaDriver.openSessions.size).toBe(0);
+
+      // 3. Workflow cua_action wired into solo-daemon executes real acceptance check & saves asset:// screenshot
+      const savedWf = await daemon.workflowOrchestrator.saveWorkflow(ctx, {
+        projectId: proj.id,
+        definition: {
+          apiVersion: 'rakko.dev/v1',
+          kind: 'Workflow',
+          metadata: { slug: 'cua-preview-check', name: 'Preview Acceptance', version: 1, visibility: 'workspace' },
+          limits: { maxCallDepth: 3, maxSteps: 20, maxDurationSec: 60, maxBudgetUsd: 1 },
+          triggers: [],
+          inputs: {},
+          nodes: [
+            {
+              id: 'check_app',
+              type: 'cua_action',
+              config: {
+                url: `${daemon.sandboxOrigin}/app/rel_demo/`,
+                steps: [{ action: 'click', elementRef: '#e1' }],
+                checks: [{ kind: 'text_contains', text: 'Acceptance Passed' }],
+                captureScreenshot: true,
+              },
+            },
+          ],
+          edges: [],
+        },
+      });
+      await daemon.workflowOrchestrator.publishWorkflow(ctx, { workflowId: savedWf.workflow.id });
+      const runDetail = await daemon.workflowOrchestrator.startRun(ctx, {
+        slugOrId: 'cua-preview-check',
+        projectId: proj.id,
+        workingDir: workDir,
+      });
+      expect(runDetail.run.status).toBe('succeeded');
+      expect(runDetail.run.previewAssetUris.some((u) => u.startsWith(`asset://${proj.id}/`))).toBe(true);
+      expect(JSON.stringify(runDetail.steps)).not.toContain('skipped_cua_pending_b3');
+      expect(cuaDriver.openSessions.size).toBe(0);
     } finally {
       await daemon.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

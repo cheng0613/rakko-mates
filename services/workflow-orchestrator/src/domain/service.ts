@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import {
+  CuaActionNodeConfigSchema,
   HumanGateDecisionSchema,
   ID_PREFIXES,
   RakkoError,
@@ -11,6 +12,9 @@ import {
   createPrefixedId,
   usdToMicros,
   type CallContext,
+  type CuaActionStep,
+  type CuaCheck,
+  type CuaCheckResult,
   type ExternalWikiRef,
   type HumanGateDecision,
   type ProjectWorkflowBinding,
@@ -95,8 +99,26 @@ export interface WorkflowRuntimeDeps {
   ): Promise<unknown>;
   runCuaAction?(
     ctx: RequestContext,
-    input: { runId: string; nodeId: string; prompt: string; url?: string },
-  ): Promise<{ status: string; screenshots?: string[]; extractedData?: unknown }>;
+    input: {
+      runId: string;
+      nodeId: string;
+      prompt: string;
+      projectId?: string;
+      url?: string;
+      steps?: CuaActionStep[];
+      checks?: CuaCheck[];
+      captureScreenshot?: boolean;
+    },
+  ): Promise<{
+    status: 'passed' | 'completed' | 'failed' | string;
+    passed?: boolean;
+    checks?: CuaCheckResult[];
+    failedChecks?: string[];
+    screenshots?: string[];
+    previewAssetUris?: string[];
+    report?: unknown;
+    extractedData?: unknown;
+  }>;
   putProjectAsset?(
     ctx: RequestContext,
     input: {
@@ -1104,14 +1126,36 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
             mergedInputs: resolvedConfig.inputs ?? null,
           };
         } else if (node.type === 'cua_action') {
-          const prompt = String(resolvedConfig.prompt ?? node.label ?? node.id);
+          const parsedCfg = CuaActionNodeConfigSchema.safeParse(resolvedConfig);
+          const cfg = parsedCfg.success ? parsedCfg.data : {};
+          const prompt = String(cfg.prompt ?? resolvedConfig.prompt ?? node.label ?? node.id);
           if (runtime.runCuaAction) {
-            output = await runtime.runCuaAction(ctx, {
+            const cuaRes = await runtime.runCuaAction(ctx, {
               runId: run.id,
               nodeId: node.id,
               prompt,
-              ...(typeof resolvedConfig.url === 'string' ? { url: resolvedConfig.url } : {}),
+              ...(run.projectId ? { projectId: run.projectId } : {}),
+              ...(typeof cfg.url === 'string' && cfg.url.trim() ? { url: cfg.url.trim() } : {}),
+              ...(cfg.steps && cfg.steps.length > 0 ? { steps: cfg.steps } : {}),
+              ...(cfg.checks && cfg.checks.length > 0 ? { checks: cfg.checks } : {}),
+              ...(cfg.captureScreenshot !== undefined ? { captureScreenshot: cfg.captureScreenshot } : {}),
             });
+            for (const uri of cuaRes.previewAssetUris ?? []) {
+              if (uri && !previewAssetUris.includes(uri)) previewAssetUris.push(uri);
+            }
+            for (const shot of cuaRes.screenshots ?? []) {
+              if (shot.startsWith('asset://') && !previewAssetUris.includes(shot)) {
+                previewAssetUris.push(shot);
+              }
+            }
+            output = cuaRes;
+            if (cuaRes.status === 'failed' || cuaRes.passed === false) {
+              const reason =
+                cuaRes.failedChecks && cuaRes.failedChecks.length > 0
+                  ? cuaRes.failedChecks.join('; ')
+                  : `CUA acceptance check failed on node "${node.id}"`;
+              throw new RakkoError('CONFLICT', reason, { details: cuaRes });
+            }
           } else {
             output = { status: 'skipped_cua_pending_b3', note: 'Lightweight browser_cdp driver lands in Stage B3-01' };
           }

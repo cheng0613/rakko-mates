@@ -250,6 +250,7 @@ export function createSessionRuntimeOptions(
           questionEndpointUrl: `${containerBaseUrl}/api/runtime/question`,
           kmEndpointUrl: `${containerBaseUrl}/api/km`,
           orcaEndpointUrl: `${containerBaseUrl}/api/orca`,
+          cuaEndpointUrl: `${containerBaseUrl}/api/cua`,
           ...(orcaBinding ? { orcaRole: orcaBinding.orcaRole } : {}),
           ...(session.sessionKind === 'flow_copilot' ? { copilotEndpointUrl: `${containerBaseUrl}/api/copilot` } : {}),
           dockerSandbox: {
@@ -269,6 +270,7 @@ export function createSessionRuntimeOptions(
         questionEndpointUrl: `${activeBaseUrl}/api/runtime/question`,
         kmEndpointUrl: `${activeBaseUrl}/api/km`,
         orcaEndpointUrl: `${activeBaseUrl}/api/orca`,
+        cuaEndpointUrl: `${activeBaseUrl}/api/cua`,
         ...(orcaBinding ? { orcaRole: orcaBinding.orcaRole } : {}),
         ...(session.sessionKind === 'flow_copilot' ? { copilotEndpointUrl: `${activeBaseUrl}/api/copilot` } : {}),
       };

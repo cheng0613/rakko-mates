@@ -58,7 +58,7 @@ export const CUA_SNAPSHOT_TTL_MS = 60_000;
 
 export const CuaSnapshotIdSchema = z
   .string()
-  .regex(/^[0-9a-z]{4,32}$/, 'Expected a short lowercase snapshot id');
+  .regex(/^(?:snp_)?[0-9a-z]{4,32}$/, 'Expected a short lowercase snapshot id');
 export type CuaSnapshotId = z.infer<typeof CuaSnapshotIdSchema>;
 
 export const CuaElementRefKeySchema = z

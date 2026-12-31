@@ -1,6 +1,6 @@
 # 方案 4：CUA 统一能力层详细设计（L2 Technical Spec）
 
-> **文档版本**：`v1.1` · **更新日期**：`2026-12-29` · **状态**：`Active` · **v1.1 修订**：按 [ADR-0002](../adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) 分层落地——Stage B 先交付轻量 `browser_cdp`（Playwright DOM/截图验收，直连 Module 2 与 SOP Preview），Stage D 按需补齐 `host_desktop` 与 Docker XFCE/noVNC 重型桌面沙箱  
+> **文档版本**：`v1.2` · **更新日期**：`2026-12-31` · **状态**：`Active` · **v1.2 修订**：Stage B3 已落地轻量 `browser_cdp` 完整实现——`services/cua-sandbox`（双入口 `index.ts/server.ts`、Playwright 动态懒加载 + 零浏览器 `FakeBrowserDriver`）、`@rakko/state-machines` CUA 护栏与 6 类断言 `evaluateCuaChecks`、Host Authority `/api/cua/:tool` + 11 项 Pi `cua_*` 工具与 Workflow `cua_action` 验收节点；`attachNoVnc` 在 Stage B3 明确返回 `{ supported: false }`，留待 Stage D6 补齐 `host_desktop` 与 Docker XFCE/noVNC 重型桌面沙箱  
 > **所属服务**：`services/cua-sandbox` + `services/session-runtime`（`cua-external` 适配器）  
 > **上游总览**：[docs/architecture.md](../architecture.md) · **关联方案**：[01-orca-collaboration.md](./01-orca-collaboration.md)、[02-workflow-and-teams.md](./02-workflow-and-teams.md)、[03-pi-harness-and-proxy.md](./03-pi-harness-and-proxy.md)
 
@@ -69,7 +69,9 @@
 | `cua_drag` | `snapshot_id`, `from: {x,y}`, `to: {x,y}` | 拖拽滑块、调整窗口或画布元素 |
 | `cua_open_url` | `url`, `wait_until?: 'load' \| 'networkidle'` | 在浏览器或沙箱打开目标地址（受域名白名单/黑名单策略检查） |
 | `cua_wait` | `ms`（上限 10000ms）, `wait_for_change?: boolean` | 等待页面渲染或异步加载 |
-| `cua_request_human_takeover` | `reason`, `category: 'captcha' \| 'login_2fa' \| 'sensitive_confirm' \| 'blocked'` | **核心合规工具**：主动挂起 CUA 循环、向 Web UI 推送高优接管提醒，等待真人通过 noVNC 操作完毕交还控制权 |
+| `cua_request_human_takeover` | `reason`, `category: 'captcha' \| 'login_2fa' \| 'sensitive_confirm' \| 'blocked'` | **核心合规工具**：主动挂起 CUA 循环、向 Web UI 推送高优接管提醒，等待真人完成验证后交还控制权 |
+| `cua_assert` *(Stage B3)* | `checks: CuaCheck[]`（6 类断言） | 对当前观察状态执行确定性 DOM/文本/URL/控制台零报错断言，驱动应用自检与 SOP `cua_action` 卡关 |
+| `cua_release` *(Stage B3)* | *(无，宿主按绑定释放)* | 主动释放当前会话持有的 `browser_cdp` 目标并回收浏览器上下文 |
 
 ### 坐标归一化铁律
 - 无论底层显示器是 4K Retina（2× DPI）还是 `1920×1080`，`cua_observe` 输出给模型的图像统一缩放到确定的逻辑画布尺寸（如 `1280×800`）并在元信息中注明 `logicalSize`；

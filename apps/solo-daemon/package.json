@@ -15,6 +15,7 @@
     "@rakko/app-sdk": "workspace:*",
     "@rakko/contracts": "workspace:*",
     "@rakko/service-app-hosting": "workspace:*",
+    "@rakko/service-cua-sandbox": "workspace:*",
     "@rakko/service-identity-team": "workspace:*",
     "@rakko/service-kit": "workspace:*",
     "@rakko/service-knowledge-memory": "workspace:*",

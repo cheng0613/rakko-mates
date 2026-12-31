@@ -51,6 +51,14 @@ import {
   type AppHostingService,
 } from '@rakko/service-app-hosting';
 import {
+  CuaSandboxRepository,
+  PlaywrightBrowserDriver,
+  createCuaSandboxService,
+  registerCuaSandboxEndpoints,
+  type CuaBrowserDriver,
+  type CuaSandboxService,
+} from '@rakko/service-cua-sandbox';
+import {
   OrcaCoordinatorRepository,
   createOrcaCoordinatorService,
   registerOrcaCoordinatorEndpoints,
@@ -78,6 +86,7 @@ import {
   handleScheduleWebhookRoute,
 } from './routes/control-routes.js';
 import { handleCopilotRoutes } from './routes/copilot-routes.js';
+import { handleCuaRoutes } from './routes/cua-routes.js';
 import {
   LOOPBACK_HOST_RE,
   isContainerCallbackRequest,
@@ -110,6 +119,7 @@ export interface SoloDaemonOptions {
   modelRoutes?: Record<SemanticModelGroup, ProviderRouteSpec[]>;
   upstreamExecutor?: UpstreamExecutor;
   upstreamStreamExecutor?: UpstreamStreamExecutor;
+  cuaDriver?: CuaBrowserDriver;
 }
 
 export interface SoloDaemonHandle {
@@ -129,6 +139,7 @@ export interface SoloDaemonHandle {
   readonly orcaCoordinator: OrcaCoordinatorService;
   readonly workflowOrchestrator: WorkflowOrchestratorService;
   readonly appHosting: AppHostingService;
+  readonly cuaSandbox: CuaSandboxService;
   readonly registry: ServiceRegistry;
   readonly transport: InProcessTransport;
   readonly eventBus: InMemoryEventBus;
@@ -307,6 +318,27 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
   const copilotDraftBySession = new Map<string, WorkflowDslV1>();
   const resolveProjectIdForSession = createProjectIdResolver(workspaceNode);
 
+  // Stage B3-01: Lightweight browser_cdp CUA verification service (9th autonomous service)
+  const cuaRepo = new CuaSandboxRepository(db.db);
+  const cuaSandbox = createCuaSandboxService({
+    repository: cuaRepo,
+    driver: opts.cuaDriver ?? new PlaywrightBrowserDriver(),
+    eventBus,
+  });
+  registerCuaSandboxEndpoints(registry, cuaSandbox);
+  eventBus.subscribe('cua.timeline.step', async (ev) => {
+    const payload = ev.payload as { cuaSessionId?: string };
+    if (payload.cuaSessionId) {
+      wsHub.emitCuaSessionEvent(payload.cuaSessionId, ev.topic, ev.payload);
+    }
+  });
+  eventBus.subscribe('cua.takeover.requested', async (ev) => {
+    const payload = ev.payload as { cuaSessionId?: string };
+    if (payload.cuaSessionId) {
+      wsHub.emitCuaSessionEvent(payload.cuaSessionId, ev.topic, ev.payload);
+    }
+  });
+
   const sessionRuntimeRepo = new SessionRuntimeRepository(db.db);
   const sessionRuntime = createSessionRuntimeService(
     createSessionRuntimeOptions({
@@ -354,6 +386,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       sessionRuntime,
       orcaCoordinator,
       appHosting,
+      cuaSandbox,
       getSandboxOrigin: () => sandboxHandle?.origin,
       getBaseUrl: () => activeBaseUrl,
     }),
@@ -494,6 +527,9 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     ) {
       return;
     }
+    if (handleCuaRoutes(req, res, url, { db, modelGateway, cuaSandbox })) {
+      return;
+    }
     if (
       sandboxHandle &&
       handleAppBridgeHttp(req, res, url, {
@@ -526,6 +562,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     workspaceNode,
     orcaCoordinator,
     workflowOrchestrator,
+    cuaSandbox,
     logger,
     localAccessToken,
     ...(opts.allowedOrigins ? { allowedOrigins: opts.allowedOrigins } : {}),
@@ -587,6 +624,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
     orcaCoordinator,
     workflowOrchestrator,
     appHosting,
+    cuaSandbox,
     registry,
     transport,
     eventBus,
@@ -604,6 +642,7 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
       await sessionRuntime.close();
       await workspaceNode.close();
       await appHosting.close();
+      await cuaSandbox.close();
       db.close();
     },
   };
