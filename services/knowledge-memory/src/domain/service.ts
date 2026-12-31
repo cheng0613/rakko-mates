@@ -20,6 +20,7 @@ import {
   ScheduleActionKindSchema,
   ScheduleConcurrencyPolicySchema,
   ScheduleTriggerKindSchema,
+  classifyWikiSection,
   createPrefixedId,
   type ContextSnapshotDiff,
   type ContextSnapshotDiffItem,
@@ -59,11 +60,16 @@ import {
   type SkillListResult,
   type WikiArchiveResult,
   type WikiDiffResult,
+  type WikiGraphEdge,
+  type WikiGraphNode,
+  type WikiGraphSnapshot,
   type WikiIndexPromptBlock,
   type WikiIngestResult,
   type WikiLintIssue,
   type WikiLintReport,
   type WikiLogEntry,
+  type WikiNeighborEntry,
+  type WikiNeighborsResult,
   type WikiPageRecord,
   type WikiRevisionRecord,
   type WikiSearchHit,
@@ -541,8 +547,23 @@ export interface KnowledgeMemoryService {
       contextSnapshotId?: string | undefined;
       injectReworkLessons?: boolean | undefined;
       maxContextTokens?: number | undefined;
+      expandLinksHops?: 0 | 1 | undefined;
+      summaryFallback?: boolean | undefined;
     },
   ): Promise<string>;
+  wikiGetGraphSnapshot(
+    ctx: RequestContext,
+    input: { projectId: string },
+  ): Promise<WikiGraphSnapshot>;
+  wikiGetNeighbors(
+    ctx: RequestContext,
+    input: {
+      projectId: string;
+      path: string;
+      depth?: 1 | 2 | undefined;
+      includeBacklinks?: boolean | undefined;
+    },
+  ): Promise<WikiNeighborsResult>;
   listWikiRevisionsForRun(
     ctx: RequestContext,
     input: { projectId: string; runId: string },
@@ -2680,13 +2701,22 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
             });
           }
 
-          // 1-hop [[wikilink]] neighbor expansion for top 3 hits
+          // 1-hop [[wikilink]] outbound + inbound backlink neighbor expansion for top 3 hits
           if (input.expandLinks !== false) {
+            const backlinksByTarget = new Map<string, WikiPageRecord[]>();
+            for (const p of allPages) {
+              for (const link of p.links) {
+                const targetLower = resolveWikiLinkToPath(link).toLowerCase();
+                const list = backlinksByTarget.get(targetLower) ?? [];
+                list.push(p);
+                backlinksByTarget.set(targetLower, list);
+              }
+            }
             for (const top of matchedPages.slice(0, 3)) {
               for (const link of top.page.links) {
                 const targetPath = resolveWikiLinkToPath(link).toLowerCase();
                 const neighbor = pageByLowerPath.get(targetPath);
-                if (!neighbor) continue;
+                if (!neighbor || neighbor.id === top.page.id) continue;
                 addHit({
                   source: 'wiki',
                   coordinate: `wiki://${neighbor.path}@v${neighbor.version}`,
@@ -2697,7 +2727,28 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
                   score: Math.max(1.5, top.score - 2.2),
                   tags: neighbor.tags,
                   viaLinkFrom: top.page.path,
+                  viaRelation: 'outbound_link',
                   updatedAtMs: neighbor.updatedAtMs,
+                });
+              }
+              const backlinks = backlinksByTarget.get(top.page.path.toLowerCase()) ?? [];
+              for (const bl of backlinks) {
+                const blLower = bl.path.toLowerCase();
+                if (bl.id === top.page.id || blLower === 'wiki/index.md' || blLower === 'wiki/log.md' || blLower === 'schema.md') {
+                  continue;
+                }
+                addHit({
+                  source: 'wiki',
+                  coordinate: `wiki://${bl.path}@v${bl.version}`,
+                  title: bl.title,
+                  path: bl.path,
+                  version: bl.version,
+                  snippet: bl.summary || bl.content.slice(0, 180),
+                  score: Math.max(1.4, top.score - 2.4),
+                  tags: bl.tags,
+                  viaLinkFrom: top.page.path,
+                  viaRelation: 'backlink',
+                  updatedAtMs: bl.updatedAtMs,
                 });
               }
             }
@@ -2790,20 +2841,117 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
     async resolveNodeContextBlock(ctx, input) {
       const projectId = input.projectId.trim();
       const maxChars = Math.max(1200, (input.maxContextTokens ?? 6000) * 4);
+      const summaryFallback = input.summaryFallback !== false;
+      const expandLinksHops = input.expandLinksHops ?? 1;
       const snap = input.contextSnapshotId
         ? repository.getContextSnapshot(ctx.workspaceId, input.contextSnapshotId)
         : undefined;
-      const wantedPaths = [...new Set([...input.pinnedWikiPaths, ...input.readWikiPaths].map((p) => normalizeWikiPath(p)))];
+      const pinnedPaths = [...new Set(input.pinnedWikiPaths.map((p) => normalizeWikiPath(p)))];
+      const pinnedLower = new Set(pinnedPaths.map((p) => p.toLowerCase()));
+      const readPaths = [...new Set(input.readWikiPaths.map((p) => normalizeWikiPath(p)))].filter(
+        (p) => !pinnedLower.has(p.toLowerCase()),
+      );
       const blocks: string[] = [];
+      let usedChars = 0;
 
-      for (const wp of wantedPaths) {
+      const loadPage = async (wp: string): Promise<WikiPageRecord | null> => {
         const pinnedVer = snap?.wikiManifest[wp];
-        const page =
-          pinnedVer !== undefined
-            ? await service.wikiRead(ctx, { projectId, path: wp, version: pinnedVer }).catch(() => null)
-            : await service.wikiRead(ctx, { projectId, path: wp }).catch(() => null);
+        return pinnedVer !== undefined
+          ? service.wikiRead(ctx, { projectId, path: wp, version: pinnedVer }).catch(() => null)
+          : service.wikiRead(ctx, { projectId, path: wp }).catch(() => null);
+      };
+
+      const formatCompactSummaryBlock = (page: WikiPageRecord): string => {
+        const headings = page.content
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => /^#{2,3}\s+/.test(l))
+          .slice(0, 6)
+          .map((l) => l.replace(/^#+\s*/, ''))
+          .join(' · ');
+        const oneLine = (page.summary || inferWikiSummary(page.content)).slice(0, 260);
+        return [
+          `### ${page.path}@v${page.version} (${page.title}) [Summary Mode — call wiki_read("${page.path}") for full text]`,
+          `- Summary: ${oneLine}`,
+          ...(headings ? [`- Sections: ${headings}`] : []),
+          ...(page.links.length > 0 ? [`- Links: ${page.links.slice(0, 8).map((l) => `[[${l}]]`).join(', ')}`] : []),
+        ].join('\n');
+      };
+
+      const loadedSeedPages: WikiPageRecord[] = [];
+
+      // Tier 0: Pinned pages (always injected in full first)
+      for (const wp of pinnedPaths) {
+        const page = await loadPage(wp);
         if (!page) continue;
-        blocks.push(`### ${page.path}@v${page.version} (${page.title})\n${page.content.trim()}`);
+        loadedSeedPages.push(page);
+        const block = `### ${page.path}@v${page.version} (${page.title}) [Pinned]\n${page.content.trim()}`;
+        blocks.push(block);
+        usedChars += block.length + 2;
+      }
+
+      // Tier 1: Read pages (full if within soft budget, else graceful summary fallback)
+      const reserveForNeighbors = expandLinksHops > 0 ? Math.min(1800, Math.floor(maxChars * 0.22)) : 0;
+      const softReadCap = Math.max(800, maxChars - reserveForNeighbors);
+      for (const wp of readPaths) {
+        const page = await loadPage(wp);
+        if (!page) continue;
+        loadedSeedPages.push(page);
+        const fullBlock = `### ${page.path}@v${page.version} (${page.title})\n${page.content.trim()}`;
+        if (!summaryFallback || usedChars + fullBlock.length <= softReadCap) {
+          blocks.push(fullBlock);
+          usedChars += fullBlock.length + 2;
+        } else {
+          const compact = formatCompactSummaryBlock(page);
+          blocks.push(compact);
+          usedChars += compact.length + 2;
+        }
+      }
+
+      // Tier 2: 1-hop outbound + backlink neighbor summaries (Graph-RAG Lite)
+      if (expandLinksHops > 0 && loadedSeedPages.length > 0 && usedChars < maxChars - 240) {
+        const allPages = repository.listWikiPages(ctx.workspaceId, projectId);
+        const pageByLower = new Map(allPages.map((p) => [p.path.toLowerCase(), p]));
+        const backlinksByTarget = new Map<string, WikiPageRecord[]>();
+        for (const p of allPages) {
+          for (const link of p.links) {
+            const targetLower = resolveWikiLinkToPath(link).toLowerCase();
+            const list = backlinksByTarget.get(targetLower) ?? [];
+            list.push(p);
+            backlinksByTarget.set(targetLower, list);
+          }
+        }
+        const seedLower = new Set(loadedSeedPages.map((p) => p.path.toLowerCase()));
+        const isMetaPage = (lower: string) =>
+          lower === 'wiki/index.md' || lower === 'wiki/log.md' || lower === 'schema.md';
+        const neighborLines: string[] = [];
+        const seenNeighbor = new Set<string>();
+        for (const seed of loadedSeedPages) {
+          for (const link of seed.links) {
+            const targetLower = resolveWikiLinkToPath(link).toLowerCase();
+            if (seedLower.has(targetLower) || seenNeighbor.has(targetLower) || isMetaPage(targetLower)) continue;
+            const nbr = pageByLower.get(targetLower);
+            if (!nbr) continue;
+            seenNeighbor.add(targetLower);
+            const sum = (nbr.summary || inferWikiSummary(nbr.content)).slice(0, 160);
+            neighborLines.push(`- \`${nbr.path}@v${nbr.version}\` (${nbr.title}) [→ linked from \`${seed.path}\`]: ${sum}`);
+          }
+          for (const bl of backlinksByTarget.get(seed.path.toLowerCase()) ?? []) {
+            const blLower = bl.path.toLowerCase();
+            if (seedLower.has(blLower) || seenNeighbor.has(blLower) || isMetaPage(blLower)) continue;
+            seenNeighbor.add(blLower);
+            const sum = (bl.summary || inferWikiSummary(bl.content)).slice(0, 160);
+            neighborLines.push(`- \`${bl.path}@v${bl.version}\` (${bl.title}) [← backlink to \`${seed.path}\`]: ${sum}`);
+          }
+        }
+        if (neighborLines.length > 0) {
+          const block = [
+            '### 1-Hop Linked Context Summaries (call wiki_read / wiki_neighbors to drill down)',
+            ...neighborLines.slice(0, 10),
+          ].join('\n');
+          blocks.push(block);
+          usedChars += block.length + 2;
+        }
       }
 
       if (input.injectReworkLessons) {
@@ -2844,9 +2992,264 @@ export function createKnowledgeMemoryService(opts: KnowledgeMemoryServiceOptions
         : '[Targeted Project Context · Live Latest]';
       let combined = `${header}\n${blocks.join('\n\n')}`;
       if (combined.length > maxChars) {
-        combined = `${combined.slice(0, maxChars)}\n…(context trimmed to token budget; use project_context_locate/wiki_read for full details)`;
+        combined = `${combined.slice(0, maxChars)}\n…(context trimmed to token budget; use project_context_locate/wiki_neighbors/wiki_read for full details)`;
       }
       return combined;
+    },
+
+    async wikiGetGraphSnapshot(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const lint = await service.wikiLint(ctx, { projectId });
+      const lintByPath = new Map<string, WikiLintIssue['kind']>();
+      for (const issue of lint.issues) {
+        const key = issue.pagePath.toLowerCase();
+        if (!lintByPath.has(key)) lintByPath.set(key, issue.kind);
+      }
+
+      const nodes: WikiGraphNode[] = [];
+      const edges: WikiGraphEdge[] = [];
+      const pageByLower = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
+      const assetByUri = new Map(assets.map((a) => [a.uri, a]));
+      const referencedAssets = new Set<string>();
+
+      for (const p of pages) {
+        for (const uri of p.sourceAssetUris) referencedAssets.add(uri);
+        const issue = lintByPath.get(p.path.toLowerCase());
+        nodes.push({
+          id: `wiki:${p.path}`,
+          kind: 'wiki_page',
+          label: p.title,
+          path: p.path,
+          summary: p.summary,
+          section: classifyWikiSection(p.path),
+          version: p.version,
+          ...(p.updatedByTeammate ? { teammateSlug: p.updatedByTeammate } : {}),
+          ...(issue ? { lintIssue: issue } : {}),
+          updatedAtMs: p.updatedAtMs,
+        });
+      }
+
+      for (const a of assets) {
+        const uncompiled = !referencedAssets.has(a.uri);
+        nodes.push({
+          id: `raw:${a.uri}`,
+          kind: 'raw_asset',
+          label: a.name,
+          path: `raw/${a.name}`,
+          summary: a.inlineText
+            ? a.inlineText.replace(/\s+/g, ' ').trim().slice(0, 140)
+            : `${a.kind} · ${a.mimeType} (${a.sizeBytes} B)`,
+          assetUri: a.uri,
+          ...(uncompiled ? { lintIssue: 'unreferenced_asset' as const } : {}),
+          updatedAtMs: a.updatedAtMs,
+        });
+      }
+
+      const seenEdge = new Set<string>();
+      const pushEdge = (edge: WikiGraphEdge) => {
+        if (seenEdge.has(edge.id)) return;
+        seenEdge.add(edge.id);
+        edges.push(edge);
+      };
+
+      for (const p of pages) {
+        const pageNodeId = `wiki:${p.path}`;
+        for (const uri of p.sourceAssetUris) {
+          if (assetByUri.has(uri)) {
+            pushEdge({
+              id: `compiled:${uri}->${p.path}`,
+              source: `raw:${uri}`,
+              target: pageNodeId,
+              kind: 'compiled_from',
+              label: '编译',
+            });
+          }
+        }
+        for (const link of p.links) {
+          const target = pageByLower.get(resolveWikiLinkToPath(link).toLowerCase());
+          if (!target || target.id === p.id) continue;
+          pushEdge({
+            id: `link:${p.path}->${target.path}`,
+            source: pageNodeId,
+            target: `wiki:${target.path}`,
+            kind: 'wikilink',
+            label: '引用',
+          });
+        }
+      }
+
+      return {
+        projectId,
+        nodes,
+        edges,
+        lintCount: lint.issues.length,
+        generatedAtMs: getNowMs(),
+      };
+    },
+
+    async wikiGetNeighbors(ctx, input) {
+      const projectId = input.projectId.trim();
+      if (!projectId) throw new RakkoError('INVALID_PARAMS', 'projectId is required', { traceId: ctx.traceId });
+      const depth: 1 | 2 = input.depth === 2 ? 2 : 1;
+      const includeBacklinks = input.includeBacklinks !== false;
+      const pages = repository.listWikiPages(ctx.workspaceId, projectId);
+      const assets = repository.listProjectAssets(ctx.workspaceId, projectId, { limit: 200 });
+      const pageByLower = new Map(pages.map((p) => [p.path.toLowerCase(), p]));
+      const assetByUri = new Map(assets.map((a) => [a.uri, a]));
+
+      const rawTarget = input.path.trim();
+      // Support querying either a wiki page path OR a raw asset:// URI
+      if (rawTarget.startsWith('asset://')) {
+        const asset = assetByUri.get(rawTarget);
+        const compiled: WikiNeighborEntry[] = pages
+          .filter((p) => p.sourceAssetUris.includes(rawTarget))
+          .map((p) => ({
+            path: p.path,
+            title: p.title,
+            summary: p.summary,
+            version: p.version,
+            relation: 'compiled_target',
+            depth: 1,
+          }));
+        return {
+          projectId,
+          targetPath: asset ? `raw/${asset.name}` : rawTarget,
+          ...(asset ? { targetTitle: asset.name } : {}),
+          targetSummary: asset
+            ? asset.inlineText?.replace(/\s+/g, ' ').trim().slice(0, 180) || `${asset.kind} · ${asset.mimeType}`
+            : '',
+          depth,
+          outbound: compiled,
+          backlinks: [],
+          rawSources: [],
+        };
+      }
+
+      const targetPath = normalizeWikiPath(rawTarget);
+      const targetLower = targetPath.toLowerCase();
+      const targetPage = pageByLower.get(targetLower);
+      if (!targetPage) {
+        throw new RakkoError('NOT_FOUND', `Wiki page "${targetPath}" not found in project "${projectId}"`, {
+          traceId: ctx.traceId,
+        });
+      }
+
+      const backlinksByTarget = new Map<string, WikiPageRecord[]>();
+      for (const p of pages) {
+        for (const link of p.links) {
+          const resolved = resolveWikiLinkToPath(link).toLowerCase();
+          const list = backlinksByTarget.get(resolved) ?? [];
+          list.push(p);
+          backlinksByTarget.set(resolved, list);
+        }
+      }
+
+      const outbound: WikiNeighborEntry[] = [];
+      const backlinks: WikiNeighborEntry[] = [];
+      const rawSources: WikiNeighborEntry[] = [];
+      const seenOut = new Set<string>([targetLower]);
+      const seenBack = new Set<string>([targetLower]);
+
+      for (const uri of targetPage.sourceAssetUris) {
+        const a = assetByUri.get(uri);
+        rawSources.push({
+          path: a ? `raw/${a.name}` : uri,
+          title: a?.name ?? uri,
+          summary: a?.inlineText?.replace(/\s+/g, ' ').trim().slice(0, 160) || `${a?.kind ?? 'asset'} (${uri})`,
+          relation: 'raw_source',
+          depth: 1,
+          assetUri: uri,
+        });
+      }
+
+      const hop1OutPages: WikiPageRecord[] = [];
+      for (const link of targetPage.links) {
+        const nextLower = resolveWikiLinkToPath(link).toLowerCase();
+        if (seenOut.has(nextLower)) continue;
+        const nextPage = pageByLower.get(nextLower);
+        if (!nextPage) continue;
+        seenOut.add(nextLower);
+        hop1OutPages.push(nextPage);
+        outbound.push({
+          path: nextPage.path,
+          title: nextPage.title,
+          summary: nextPage.summary,
+          version: nextPage.version,
+          relation: 'outbound_link',
+          depth: 1,
+        });
+      }
+
+      const hop1BackPages: WikiPageRecord[] = [];
+      if (includeBacklinks) {
+        for (const bl of backlinksByTarget.get(targetLower) ?? []) {
+          const blLower = bl.path.toLowerCase();
+          if (seenBack.has(blLower)) continue;
+          seenBack.add(blLower);
+          hop1BackPages.push(bl);
+          backlinks.push({
+            path: bl.path,
+            title: bl.title,
+            summary: bl.summary,
+            version: bl.version,
+            relation: 'backlink',
+            depth: 1,
+          });
+        }
+      }
+
+      if (depth === 2) {
+        for (const p1 of hop1OutPages) {
+          for (const link of p1.links) {
+            const nextLower = resolveWikiLinkToPath(link).toLowerCase();
+            if (seenOut.has(nextLower)) continue;
+            const nextPage = pageByLower.get(nextLower);
+            if (!nextPage) continue;
+            seenOut.add(nextLower);
+            outbound.push({
+              path: nextPage.path,
+              title: nextPage.title,
+              summary: nextPage.summary,
+              version: nextPage.version,
+              relation: 'outbound_link',
+              depth: 2,
+              viaPath: p1.path,
+            });
+          }
+        }
+        if (includeBacklinks) {
+          for (const b1 of hop1BackPages) {
+            for (const bl of backlinksByTarget.get(b1.path.toLowerCase()) ?? []) {
+              const blLower = bl.path.toLowerCase();
+              if (seenBack.has(blLower)) continue;
+              seenBack.add(blLower);
+              backlinks.push({
+                path: bl.path,
+                title: bl.title,
+                summary: bl.summary,
+                version: bl.version,
+                relation: 'backlink',
+                depth: 2,
+                viaPath: b1.path,
+              });
+            }
+          }
+        }
+      }
+
+      return {
+        projectId,
+        targetPath: targetPage.path,
+        targetTitle: targetPage.title,
+        targetSummary: targetPage.summary,
+        depth,
+        outbound,
+        backlinks,
+        rawSources,
+      };
     },
 
     async listWikiRevisionsForRun(ctx, input) {
@@ -3766,6 +4169,23 @@ export function registerKnowledgeMemoryEndpoints(registry: ServiceRegistry, serv
       })
       .parse(raw);
     return service.wikiRevert(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiGetGraphSnapshot', (ctx, raw) => {
+    const input = z.object({ projectId: z.string().min(1) }).parse(raw);
+    return service.wikiGetGraphSnapshot(ctx, input);
+  });
+
+  registry.register('knowledge-memory', 'wikiGetNeighbors', (ctx, raw) => {
+    const input = z
+      .object({
+        projectId: z.string().min(1),
+        path: z.string().min(1),
+        depth: z.union([z.literal(1), z.literal(2)]).optional(),
+        includeBacklinks: z.boolean().optional(),
+      })
+      .parse(raw);
+    return service.wikiGetNeighbors(ctx, input);
   });
 
   registry.register('knowledge-memory', 'contextSnapshotCreate', (ctx, raw) => {

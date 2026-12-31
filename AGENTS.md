@@ -1,6 +1,6 @@
 # AGENTS.md — `rakko-mates` 工程协作宪法
 
-> **文档版本**：`v1.2` · **更新日期**：`2026-12-29` · **架构基线**：[docs/architecture.md](docs/architecture.md)（`v4.0`）· [ADR-0002](docs/adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)  
+> **文档版本**：`v1.3` · **更新日期**：`2026-12-31` · **架构基线**：[docs/architecture.md](docs/architecture.md)（`v4.0`）· [ADR-0002](docs/adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md)  
 > 本文件是所有开发者与 AI 编码会话在 `rakko-mates` 仓库内工作的**强制前置约束**。动手改代码或写方案前，先对照本文件守住架构红线与执行规矩，再按第 6 节路由表按需读取对应 `docs/specs/xx.md`。
 
 ---
@@ -70,10 +70,14 @@
 4. **确定性测试优先，不靠真模型碰运气**：状态逻辑放 `packages/state-machines` 配 `fast-check` 属性测试；运行时/Orca/Workflow 集成测试优先使用 `FakeHarnessAdapter` 与黄金 SSE 回放（L1/L2），CI 零联网零 API Key 秒级回归。
 5. **收尾必跑机械门禁**：任何实现任务或提交完成前，必须运行 `pnpm check:arch`、`pnpm check:licenses`、`pnpm typecheck`、`pnpm test`（M0 阶段统一执行 `pnpm verify:m0`）并确保全部通过；严禁跳过或屏蔽门禁规则。
 
-### 4.3 编码极简与反过度设计纪律（Ponytail）
+### 4.3 编码极简与工程编排纪律（Ponytail + pstack 协同）
 
-- **启用方式**：在本仓库进行写代码、修 Bug、重构、依赖选型时，默认启用 Cindy 插件 **`ponytail`**（`full` 档位：`ghost_call({ ghost_id: "ponytail", tool: "activate", args: { level: "full" } })`）；代码审查用 `review`，整仓审查用 `audit`，捷径台账用 `debt`。若运行环境无该插件，直接按下方规则执行。
-- **最小完整改动**：
+- **优先级与防冲突**：`本文第 2–3 节架构红线 > pstack（阶段剧本与实证验收标准） > ponytail（单步实现代码极简约束）`；严禁在同一任务上同时开启 `pstack` 全自动多代理派单与 `ponytail task_to_pr` 两套端到端闭环。若运行环境无对应插件，直接按下方规则执行。
+- **按复杂度分级编排（A / B / C 三通道）**：
+  - **通道 A · 小改动 / 常规修 Bug（1~3 文件）**：默认仅启用 **`ponytail`**（`full` 档位：`ghost_call({ ghost_id: "ponytail", tool: "activate", args: { level: "full" } })`）直接完成最小修复与单测。**2 次失败熔断**：同一问题连续修 2 轮仍复现时，停止猜源码，切换 **`pstack`** `playbooks/runtime-forensics` + `principles/principle-attack-the-premise` 抓活体证据定位根因。
+  - **通道 B · 中型功能 / 跨前后端需求（默认推荐「三明治编排」）**：① **`pstack`** `skills/architect` 先定契约、数据形态与模块边界；② **`ponytail(full)`** 在边界内做最小完整实现；③ **`pstack`** `principles/principle-prove-it-works`（必要时配 `playbooks/visual-parity` 截图核对）实证验收 + **`ponytail review`** 削减冗余 diff，最后跑全量门禁。
+  - **通道 C · 大重构 / 阶段级里程碑**：① **`pstack`** `skills/interrogate` / `skills/arena` / `playbooks/prototype` 决策分叉；② `playbooks/multi-phase-plan` + `principle-subtract-before-you-add` + `principle-sequence-verifiable-units` 切分为每步可过门禁的小提交；③ 逐箱用 **`ponytail(full)`** 控体积；④ 阶段末用 **`ponytail audit`** + **`debt`** 清结构膨胀与捷径台账，并做实机/端到端验收。
+- **最小完整改动（Ponytail 核心红线）**：
   1. 先查清改动触及的全部调用方、测试、配置与导出，再以最短、一眼可读的 diff 完整解决（不为“以后可能用到”加抽象、包装层、配置开关或冗余样板）。
   2. 复用优先级：`已有仓库代码/组件 > 标准库或平台能力 > 已安装依赖 > 最少自写代码`；绝不为几行逻辑新增第三方依赖。
   3. 已知局限的临时捷径必须留规范注释：`shortcut: <局限>, <何时升级>`，便于后续用 `ponytail` `debt` 统一收敛。
@@ -133,6 +137,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v1.3` | `2026-12-31` | 升级第 4.3 节为 Ponytail + pstack 分级编排纪律（A/B/C 三通道、优先级与 2 次失败熔断） |
 | `v1.2` | `2026-12-29` | 对齐 ADR-0002：升级为 Stage A–D 四阶段路线、纳入 `apps/desktop` 双模壳与双模工作区、增加文档版本化纪律 |
 | `v1.1` | `2026-12-28` | 聚焦 v0.1 模块推进顺序，新增第 4.3 节 Ponytail 编码极简纪律与分支 `/main` 规范 |
 | `v1.0` | `2026-12-20` | 初始工程协作宪法、6 条顶层不变量与机械边界守卫规则 |

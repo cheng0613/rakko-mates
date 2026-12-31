@@ -642,6 +642,23 @@ export default function (pi: ExtensionAPI) {
     );
 
     registerKmTool(
+      "wiki_neighbors",
+      "Query Wiki Graph Neighbors & Backlinks",
+      "Inspect 1-hop or 2-hop outbound [[wikilinks]], inbound backlinks, and raw/ source provenance for a wiki page or asset:// URI using compact summaries before reading full pages.",
+      "wiki_neighbors(path, depth?, includeBacklinks?): get bidirectional graph neighbors and summaries for a wiki page.",
+      {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          depth: { type: "number" },
+          includeBacklinks: { type: "boolean" },
+        },
+        required: ["path"],
+      },
+      "/wiki/neighbors",
+    );
+
+    registerKmTool(
       "wiki_ingest",
       "Ingest Raw Source Into Wiki",
       "Compile an immutable raw/ source (by asset:// URI or assetId) into wiki/sources/<slug>.md, registering a 1-line summary in wiki/index.md and appending wiki/log.md.",

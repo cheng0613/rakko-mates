@@ -390,7 +390,7 @@ export function ProjectSopControlCard({
     return map;
   }, [detail?.steps]);
 
-  if (!projectId) return null;
+  if (!projectId || runs.length === 0) return null;
 
   return (
     <section className="rk-proj-sop-dock" aria-label="项目 SOP 总控台">

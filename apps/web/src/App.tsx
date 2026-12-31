@@ -63,6 +63,7 @@ import {
   type AsyncQuestionItem,
   type HarnessOption,
   type ModelCatalogEntry,
+  type OnboardingCardAction,
   type PendingApprovalItem,
   type PromptAttachment,
   type SessionStatsSummary,
@@ -70,8 +71,14 @@ import {
 } from '@rakko/ui-session';
 import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
-import { KnowledgeHubView } from './components/KnowledgeHubView.js';
+import { KnowledgeHubView } from '@rakko/ui-knowledge';
 import { NewProjectModal, type NewProjectSubmitPayload } from './components/NewProjectModal.js';
+import {
+  ProjectFlowsQuickPanel,
+  ProjectWikiQuickPanel,
+  buildProjectOnboardingEventData,
+  buildSubtaskContextEventData,
+} from './components/ProjectQuickPanels.js';
 import { WindowControls } from './components/WindowControls.js';
 import {
   loadPersistedNavState,
@@ -185,8 +192,20 @@ interface LiveRunState {
   activeTools: Array<{ toolCallId: string; toolName: string; startedAtMs: number }>;
 }
 
-type InspectorTabId = 'launcher' | 'inbox' | 'gateway' | 'ecosystem' | 'files' | 'diff' | 'terminal';
+type InspectorTabId =
+  | 'launcher'
+  | 'project_wiki'
+  | 'project_flows'
+  | 'inbox'
+  | 'gateway'
+  | 'ecosystem'
+  | 'files'
+  | 'diff'
+  | 'terminal';
 type RightPanelTabId = InspectorTabId | `app:${string}`;
+type PinnedProjectTabId = 'project_wiki' | 'project_flows';
+const isPinnedProjectTab = (id: RightPanelTabId): id is PinnedProjectTabId =>
+  id === 'project_wiki' || id === 'project_flows';
 
 interface OpenRightTab {
   id: Exclude<RightPanelTabId, 'launcher'>;
@@ -385,20 +404,48 @@ export function App() {
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [recentWfRuns, setRecentWfRuns] = useState<WorkflowRunRecord[]>([]);
   const [mentionWorkflows, setMentionWorkflows] = useState<WorkflowRecord[]>([]);
+  const [activeProjectFlows, setActiveProjectFlows] = useState<WorkflowRecord[]>([]);
   const [mentionTeammates, setMentionTeammates] = useState<TeammateRecord[]>([]);
   const [mentionWikiPages, setMentionWikiPages] = useState<WikiPageRecord[]>([]);
+  const [wikiQuickIngestNonce, setWikiQuickIngestNonce] = useState(0);
+  const [externalDraftRequest, setExternalDraftRequest] = useState<{ nonce: number; text: string } | null>(null);
+  const [topbarProjMenuOpen, setTopbarProjMenuOpen] = useState(false);
 
   useEffect(() => {
     const pid = activeProjectId;
     if (!clientRef.current || wsState !== 'connected' || !pid) {
       setMentionWikiPages([]);
+      setActiveProjectFlows([]);
       return;
     }
-    void clientRef.current
-      .rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: pid })
-      .then((pgs) => setMentionWikiPages(pgs))
-      .catch(() => setMentionWikiPages([]));
+    let cancelled = false;
+    void Promise.all([
+      clientRef.current.rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: pid }).catch(() => []),
+      clientRef.current
+        .rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', { projectId: pid })
+        .catch(() => []),
+    ]).then(([pgs, wfs]) => {
+      if (cancelled) return;
+      setMentionWikiPages(pgs);
+      setActiveProjectFlows(wfs);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [activeProjectId, wsState]);
+
+  useEffect(() => {
+    if (!topbarProjMenuOpen) return;
+    const onDocClick = () => setTopbarProjMenuOpen(false);
+    window.addEventListener('click', onDocClick);
+    return () => window.removeEventListener('click', onDocClick);
+  }, [topbarProjMenuOpen]);
+
+  useEffect(() => {
+    if (!activeProjectId && isPinnedProjectTab(rpActiveTab)) {
+      setRpActiveTab(rpOpenTabs[0]?.id ?? 'launcher');
+    }
+  }, [activeProjectId, rpActiveTab, rpOpenTabs]);
   const [saveTmOpen, setSaveTmOpen] = useState(false);
   const [saveTmSlug, setSaveTmSlug] = useState('');
   const [saveTmName, setSaveTmName] = useState('');
@@ -583,9 +630,9 @@ export function App() {
 
   const openRightTab = useCallback(
     (tabId: RightPanelTabId, customLabel?: string) => {
-      if (tabId !== 'launcher') {
+      if (tabId !== 'launcher' && !isPinnedProjectTab(tabId)) {
         const isApp = tabId.startsWith('app:');
-        const defaultLabels: Record<Exclude<InspectorTabId, 'launcher'>, string> = {
+        const defaultLabels: Record<Exclude<InspectorTabId, 'launcher' | PinnedProjectTabId>, string> = {
           inbox: '审批与通知',
           gateway: '模型与账本',
           ecosystem: '记忆与生态',
@@ -593,7 +640,9 @@ export function App() {
           diff: '审查',
           terminal: '终端',
         };
-        const label = customLabel ?? (isApp ? '托管应用' : defaultLabels[tabId as Exclude<InspectorTabId, 'launcher'>]);
+        const label =
+          customLabel ??
+          (isApp ? '托管应用' : defaultLabels[tabId as Exclude<InspectorTabId, 'launcher' | PinnedProjectTabId>]);
         setRpOpenTabs((prev) => (prev.some((t) => t.id === tabId) ? prev : [...prev, { id: tabId, label, isApp }]));
         if (isApp) {
           setRpWidth((prev) => Math.max(prev, Math.min(480, getRightPanelMaxAllowed())));
@@ -602,8 +651,10 @@ export function App() {
       if (window.innerWidth < 1020 && !sbMini) {
         setSbMini(true);
       }
-      // Full-width split menus (伙伴 / 流程 / 定时任务) have no global right sidebar; switch back to session if user explicitly opens a right tool
-      setMainView((cur) => (cur === 'mates' || cur === 'flows' || cur === 'schedules' ? 'session' : cur));
+      // Full-width split menus (伙伴 / 流程 / 定时任务 / 知识库) have no global right sidebar; switch back to session if user explicitly opens a right tool
+      setMainView((cur) =>
+        cur === 'mates' || cur === 'flows' || cur === 'schedules' || cur === 'project_wiki' ? 'session' : cur,
+      );
       setRpActiveTab(tabId);
       setRpOpen(true);
       if (tabId === 'diff') void refreshDiff();
@@ -616,12 +667,13 @@ export function App() {
   );
 
   const closeRightTab = (tabId: Exclude<RightPanelTabId, 'launcher'>) => {
+    if (isPinnedProjectTab(tabId)) return;
     setRpOpenTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === tabId);
       const next = prev.filter((t) => t.id !== tabId);
       if (rpActiveTab === tabId) {
         const fallback = next[idx] ?? next[idx - 1];
-        setRpActiveTab(fallback ? fallback.id : 'launcher');
+        setRpActiveTab(fallback ? fallback.id : activeProjectIdRef.current ? 'project_wiki' : 'launcher');
       }
       return next;
     });
@@ -1629,7 +1681,49 @@ export function App() {
         .rpc('knowledge-memory.wikiEnsureIndex', { projectId: proj.id, projectName: proj.name })
         .catch(() => {});
 
+      const [wikiPages, projFlows, teammates] = await Promise.all([
+        clientRef.current.rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: proj.id }).catch(() => []),
+        clientRef.current
+          .rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', { projectId: proj.id })
+          .catch(() => []),
+        clientRef.current.rpc<TeammateRecord[]>('identity-team.listTeammates').catch(() => mentionTeammates),
+      ]);
+
+      // Create the project's default control session and persist a zero-token proactive onboarding briefing event
+      const controlSes = await clientRef.current
+        .rpc<SessionSummary>('session-runtime.createSession', {
+          title: `${proj.name} · 项目主控`,
+          harness: 'pi',
+          modelGroup: routes[0]?.group ?? 'standard',
+          workingDir: proj.rootPath || '.',
+          permissionMode: 'workspace-write',
+          projectId: proj.id,
+          sessionKind: 'project_control',
+        })
+        .catch(() => null);
+
+      if (controlSes) {
+        await clientRef.current
+          .rpc('session-runtime.appendEvent', {
+            sessionId: controlSes.id,
+            topic: 'session.event.appended',
+            data: buildProjectOnboardingEventData({
+              projectName: proj.name,
+              rootPath: proj.rootPath,
+              isGit: proj.isGit,
+              ...(proj.defaultBranch ? { branch: proj.defaultBranch } : {}),
+              worktreePolicy: proj.worktreePolicyOverride ?? worktreePolicyState.globalDefault,
+              wikiPages,
+              projectFlows: projFlows,
+              teammateCount: teammates.length,
+            }),
+          })
+          .catch(() => {});
+      }
+
       setProjects((prev) => [proj, ...prev.filter((x) => x.id !== proj.id)]);
+      setMentionWikiPages(wikiPages);
+      setActiveProjectFlows(projFlows);
       setActiveProjectId(proj.id);
       setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
       setNewProjectDraftMode(false);
@@ -1637,22 +1731,112 @@ export function App() {
       setDraftProjectDir('');
       setAddingProject(false);
       setMainView('session');
-      setActiveSessionId('');
-      unsubRef.current?.();
-      setEvents([]);
-      setStreamingText('');
-      setStreamingThinking('');
-      setActiveTools([]);
+
+      if (controlSes) {
+        setSessions((prev) => [controlSes, ...prev.filter((x) => x.id !== controlSes.id)]);
+        setActiveSessionId(controlSes.id);
+        subscribeToSession(clientRef.current, controlSes.id);
+        openRightTab('project_wiki');
+      } else {
+        setActiveSessionId('');
+        unsubRef.current?.();
+        setEvents([]);
+        setStreamingText('');
+        setStreamingThinking('');
+        setActiveTools([]);
+      }
 
       showToast(
         payload.sourceKind === 'git_repo'
-          ? `已克隆并创建项目「${proj.name}」`
-          : `已创建项目「${proj.name}」`,
+          ? `已克隆并创建项目「${proj.name}」，已进入默认主控会话`
+          : `已创建项目「${proj.name}」，已进入默认主控会话`,
       );
     } catch (err) {
       setNewProjectError(err instanceof Error ? err.message : String(err));
     } finally {
       setNewProjectBusy(false);
+    }
+  };
+
+  const handleCreateProjectSubTask = async (proj: ProjectSummary) => {
+    if (!clientRef.current || wsState !== 'connected') {
+      showToast('尚未连接到本机服务，请稍后重试');
+      return;
+    }
+    try {
+      const [wikiPages, projFlows] = await Promise.all([
+        clientRef.current.rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: proj.id }).catch(() => []),
+        clientRef.current
+          .rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', { projectId: proj.id })
+          .catch(() => []),
+      ]);
+      const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
+        title: `${proj.name} · 新任务`,
+        harness: 'pi',
+        modelGroup: routes[0]?.group ?? 'standard',
+        workingDir: proj.rootPath || '.',
+        permissionMode: 'workspace-write',
+        projectId: proj.id,
+        sessionKind: 'chat',
+      });
+      await clientRef.current
+        .rpc('session-runtime.appendEvent', {
+          sessionId: created.id,
+          topic: 'session.event.appended',
+          data: buildSubtaskContextEventData({
+            projectName: proj.name,
+            rootPath: proj.rootPath,
+            isGit: proj.isGit,
+            ...(proj.defaultBranch ? { branch: proj.defaultBranch } : {}),
+            worktreePolicy: proj.worktreePolicyOverride ?? worktreePolicyState.globalDefault,
+            wikiPages,
+            projectFlows: projFlows,
+          }),
+        })
+        .catch(() => {});
+
+      setActiveProjectId(proj.id);
+      setMentionWikiPages(wikiPages);
+      setActiveProjectFlows(projFlows);
+      setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
+      setSessions((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
+      setMainView('session');
+      setActiveSessionId(created.id);
+      subscribeToSession(clientRef.current, created.id);
+    } catch (err) {
+      showToast(`新建项目任务失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleOnboardingAction = (action: OnboardingCardAction) => {
+    if (action === 'open_wiki') {
+      openRightTab('project_wiki');
+      return;
+    }
+    if (action === 'ingest_wiki') {
+      setWikiQuickIngestNonce((n) => n + 1);
+      openRightTab('project_wiki');
+      return;
+    }
+    if (action === 'open_flows') {
+      openRightTab('project_flows');
+      return;
+    }
+    if (action === 'generate_flow') {
+      openRightTab('project_flows');
+      setExternalDraftRequest({
+        nonce: Date.now(),
+        text: `帮我为项目「${activeProject?.name ?? '当前项目'}」规划一个标准研发交付 SOP 流程，包含需求拆解入库、隔离 Worktree 实现与人工审批卡点`,
+      });
+      showToast('已在输入框预填流程规划指令，按回车即可生成或点击右侧「打开画布」');
+      return;
+    }
+    if (action === 'start_orca') {
+      setPendingOrcaMode(true);
+      if (orcaTeam?.status === 'active') {
+        setOrcaSplitOpen(true);
+      }
+      showToast('已就绪 Orca 多 Agent 并行协同模式，输入目标即可启动');
     }
   };
 
@@ -2501,6 +2685,11 @@ export function App() {
     return clientRef.current.rpc<T>(`knowledge-memory.${method}`, params);
   }, []);
 
+  const invokeWorkflowRpc = useCallback(async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+    if (!clientRef.current) throw new Error('尚未连接 Solo Daemon');
+    return clientRef.current.rpc<T>(`workflow-orchestrator.${method}`, params);
+  }, []);
+
   const subscribeChildSession = useCallback(
     (sid: string, afterSeq: number, onEv: (ev: StreamEventMessage) => void) => {
       if (!clientRef.current) return () => {};
@@ -2537,40 +2726,6 @@ export function App() {
     // Legacy pre-B2.7 internal worker/node sessions stored with default session_kind='chat'
     return /^(\[[^\]]+\]\s|SOP\s)/.test(s.title);
   }, []);
-
-  const ensureAndOpenProjectControlSession = useCallback(
-    async (proj: ProjectSummary) => {
-      setActiveProjectId(proj.id);
-      setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
-      const existing = sessions.find(
-        (s) => !s.archivedAtMs && s.projectId === proj.id && s.sessionKind === 'project_control',
-      );
-      if (existing) {
-        handleSelectSession(existing.id);
-        return;
-      }
-      if (!clientRef.current || wsState !== 'connected') {
-        setMainView('session');
-        return;
-      }
-      try {
-        const created = await clientRef.current.rpc<SessionSummary>('session-runtime.createSession', {
-          title: `${proj.name} · 项目主控`,
-          harness: 'pi',
-          modelGroup: routes[0]?.group ?? 'standard',
-          workingDir: proj.rootPath || '.',
-          permissionMode: 'workspace-write',
-          projectId: proj.id,
-          sessionKind: 'project_control',
-        });
-        setSessions((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
-        handleSelectSession(created.id);
-      } catch {
-        setMainView('session');
-      }
-    },
-    [sessions, wsState, routes, handleSelectSession],
-  );
 
   const activeSessions = useMemo(() => sessions.filter((s) => !s.archivedAtMs), [sessions]);
   const visibleActiveSessions = useMemo(
@@ -2861,75 +3016,42 @@ export function App() {
         </div>
         {isExpanded && (
           <div className="rk-sb-nested">
-            <div className="rk-sb-proj-shortcuts">
+            {childSessions.map((cs) => (
               <button
+                key={cs.id}
                 type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => void ensureAndOpenProjectControlSession(p)}
-              >
-                主控
-              </button>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => {
-                  setActiveProjectId(p.id);
-                  setMainView('flows');
+                className={`rk-task-row rk-task-row-compact${activeSessionId === cs.id && mainView === 'session' ? ' active' : ''}`}
+                onClick={(e) => {
+                  if (e.ctrlKey || e.metaKey) {
+                    e.preventDefault();
+                    openSessionInNewWindow(cs.id);
+                    return;
+                  }
+                  handleSelectSession(cs.id);
                 }}
               >
-                流程
+                <div className="rk-task-row-top">
+                  <span className="rk-task-row-title">
+                    {cs.isUnread && <span className="rk-sb-unread-dot" />}
+                    {cs.status === 'running' && <span className="rk-task-dot running" />}
+                    <span className="rk-truncate">{cs.title}</span>
+                  </span>
+                  {cs.updatedAtMs && (
+                    <span className="rk-task-row-time tabular-nums">{formatRelativeTime(cs.updatedAtMs)}</span>
+                  )}
+                </div>
               </button>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => {
-                  setActiveProjectId(p.id);
-                  setMainView('mates');
-                }}
-              >
-                伙伴
-              </button>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => {
-                  setActiveProjectId(p.id);
-                  setMainView('project_wiki');
-                }}
-              >
-                知识库
-              </button>
-            </div>
-            {childSessions.length > 0 ? (
-              childSessions.map((cs) => (
-                <button
-                  key={cs.id}
-                  type="button"
-                  className={`rk-task-row rk-task-row-compact${activeSessionId === cs.id && mainView === 'session' ? ' active' : ''}`}
-                  onClick={(e) => {
-                    if (e.ctrlKey || e.metaKey) {
-                      e.preventDefault();
-                      openSessionInNewWindow(cs.id);
-                      return;
-                    }
-                    handleSelectSession(cs.id);
-                  }}
-                >
-                  <div className="rk-task-row-top">
-                    <span className="rk-task-row-title">
-                      {cs.isUnread && <span className="rk-sb-unread-dot" />}
-                      {cs.status === 'running' && <span className="rk-task-dot running" />}
-                      <span className="rk-truncate">{cs.title}</span>
-                    </span>
-                    {cs.updatedAtMs && (
-                      <span className="rk-task-row-time tabular-nums">{formatRelativeTime(cs.updatedAtMs)}</span>
-                    )}
-                  </div>
-                </button>
-              ))
-            ) : (
-              <div className="rk-sb-empty-hint">暂无关联会话</div>
-            )}
+            ))}
+            <button
+              type="button"
+              className="rk-sb-new-subtask"
+              onClick={() => void handleCreateProjectSubTask(p)}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>新建项目任务</span>
+            </button>
           </div>
         )}
       </div>
@@ -4054,6 +4176,60 @@ export function App() {
                 </span>
               </button>
             )}
+            {mainView === 'session' && activeProject && (
+              <div className="rk-tb-proj-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  className="rk-icon-btn"
+                  title="项目更多操作（设置 / 导出 / 归档）"
+                  aria-label="项目更多操作"
+                  aria-expanded={topbarProjMenuOpen}
+                  onClick={() => setTopbarProjMenuOpen((v) => !v)}
+                >
+                  {moreDotsSvg}
+                </button>
+                {topbarProjMenuOpen && (
+                  <div className="rk-tb-proj-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="rk-tb-proj-menu-item"
+                      onClick={() => {
+                        setTopbarProjMenuOpen(false);
+                        void openProjectSettingsModal(activeProject);
+                      }}
+                    >
+                      项目设置
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="rk-tb-proj-menu-item"
+                      onClick={() => {
+                        setTopbarProjMenuOpen(false);
+                        void handleExportProjectBundle();
+                      }}
+                    >
+                      导出项目包
+                    </button>
+                    <div className="rk-tb-proj-menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="rk-tb-proj-menu-item danger"
+                      onClick={() => {
+                        setTopbarProjMenuOpen(false);
+                        setArchiveProjectTarget(activeProject);
+                        setArchiveSummaryNote('');
+                        setArchiveCreateL5Snapshot(true);
+                      }}
+                    >
+                      归档项目
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </header>
 
@@ -4061,9 +4237,19 @@ export function App() {
           <button
             type="button"
             className="rk-icon-btn rk-stage-panel-toggle"
-            title="打开右侧面板 / 应用栏"
+            title={activeProject ? '展开右侧栏（已固定：知识库 / 流程）' : '打开右侧面板 / 应用栏'}
             aria-label="切换右侧面板"
-            onClick={() => openRightTab(rpOpenTabs.length > 0 ? rpActiveTab : 'launcher')}
+            onClick={() =>
+              openRightTab(
+                activeProject
+                  ? isPinnedProjectTab(rpActiveTab) || rpOpenTabs.some((t) => t.id === rpActiveTab)
+                    ? rpActiveTab
+                    : 'project_wiki'
+                  : rpOpenTabs.length > 0
+                    ? rpActiveTab
+                    : 'launcher',
+              )
+            }
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
               <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -4093,81 +4279,6 @@ export function App() {
             <button type="button" className="rk-btn-solid" onClick={() => connectWith(wsUrl, wsToken)}>
               连接本机 Daemon
             </button>
-          </div>
-        )}
-
-        {/* Unified Project Space Strip: shown only on session so 流程 / 伙伴 / 知识库 / 定时任务 stay pure full-width views */}
-        {activeProject && mainView !== 'apps' && !isNoRightPanelView && (
-          <div className="rk-proj-space-bar" role="navigation" aria-label="项目三要素空间">
-            <div className="rk-capsules">
-              <strong style={{ fontSize: 13 }}>{activeProject.name}</strong>
-              <span className="rk-pill font-mono">
-                {activeProject.deploymentTarget === 'cloud_ready' ? '本地先研 · 云端就绪' : '本地项目'}
-              </span>
-              {activeProject.repoUrl && (
-                <span className="rk-pill font-mono rk-truncate" style={{ maxWidth: 220 }} title={activeProject.repoUrl}>
-                  Git: {activeProject.defaultBranch || 'main'}
-                </span>
-              )}
-            </div>
-            <div className="rk-capsules">
-              <button
-                type="button"
-                className="rk-btn-outline"
-                onClick={() => setMainView('flows')}
-              >
-                流程
-              </button>
-              <button
-                type="button"
-                className="rk-btn-outline"
-                onClick={() => setMainView('mates')}
-              >
-                伙伴 (AI / 真人)
-              </button>
-              <button
-                type="button"
-                className="rk-btn-outline"
-                onClick={() => setMainView('project_wiki')}
-              >
-                知识库 (LLM Wiki)
-              </button>
-              <button
-                type="button"
-                className="rk-btn-solid"
-                onClick={() => void ensureAndOpenProjectControlSession(activeProject)}
-              >
-                项目主控 / Orca
-              </button>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                title="后期配置 GitLab 仓库、本机/云端多租户运行位置与独立 SOP 绑定"
-                onClick={() => void openProjectSettingsModal(activeProject)}
-              >
-                项目设置
-              </button>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                title="导出项目可移植包（含伙伴/流程/LLM Wiki/raw 清单），便于后期上云迁移"
-                onClick={() => void handleExportProjectBundle()}
-              >
-                导出项目包
-              </button>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                title="完成并归档当前项目（自动生成结项总结与不可变快照）"
-                onClick={() => {
-                  setArchiveProjectTarget(activeProject);
-                  setArchiveSummaryNote('');
-                  setArchiveCreateL5Snapshot(true);
-                }}
-              >
-                归档
-              </button>
-            </div>
           </div>
         )}
 
@@ -4291,6 +4402,7 @@ export function App() {
             {...(activeProject?.id ? { activeProjectId: activeProject.id } : {})}
             onSelectProject={(pid) => setActiveProjectId(pid)}
             invokeKmRpc={invokeKmRpc}
+            invokeWorkflowRpc={invokeWorkflowRpc}
             onNotice={showToast}
           />
         ) : mainView === 'apps' ? (
@@ -4461,6 +4573,8 @@ export function App() {
                 onOpenModelSettings={() => openSettingsPage('providers')}
                 onSelectSessionRef={handleSelectSession}
                 onNewTask={() => handleCreateTask()}
+                onOnboardingAction={handleOnboardingAction}
+                externalDraftRequest={externalDraftRequest}
                 orcaMode={{
                   pendingEnabled: pendingOrcaMode,
                   teamActive: Boolean(orcaTeam && orcaTeam.status === 'active'),
@@ -4566,6 +4680,47 @@ export function App() {
 
           <div className="rk-rp-top">
             <div className="rk-rp-tabs">
+              {activeProject && (
+                <>
+                  <div
+                    className={`rk-rp-tab pinned${rpActiveTab === 'project_wiki' ? ' active' : ''}`}
+                    role="button"
+                    aria-label="项目知识库（已固定）"
+                    title="已固定：当前项目知识库"
+                    tabIndex={0}
+                    onClick={() => openRightTab('project_wiki')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') openRightTab('project_wiki');
+                    }}
+                  >
+                    <svg className="rk-rp-pin-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 17v5" />
+                      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                    </svg>
+                    <span>知识库</span>
+                    <span className="rk-rp-tab-count tabular-nums">{mentionWikiPages.length}</span>
+                  </div>
+                  <div
+                    className={`rk-rp-tab pinned${rpActiveTab === 'project_flows' ? ' active' : ''}`}
+                    role="button"
+                    aria-label="项目流程（已固定）"
+                    title="已固定：当前项目流程"
+                    tabIndex={0}
+                    onClick={() => openRightTab('project_flows')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') openRightTab('project_flows');
+                    }}
+                  >
+                    <svg className="rk-rp-pin-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 17v5" />
+                      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                    </svg>
+                    <span>流程</span>
+                    <span className="rk-rp-tab-count tabular-nums">{activeProjectFlows.length}</span>
+                  </div>
+                  {rpOpenTabs.length > 0 && <span className="rk-rp-tab-divider" aria-hidden="true" />}
+                </>
+              )}
               {rpOpenTabs.map((t) => (
                 <div
                   key={t.id}
@@ -4635,7 +4790,30 @@ export function App() {
           </div>
 
           <div className={`rk-rp-body${activeRightAppId ? ' app-flush' : ''}`}>
-            {rpActiveTab === 'launcher' ? (
+            {rpActiveTab === 'project_wiki' && activeProject ? (
+              <ProjectWikiQuickPanel
+                connected={wsState === 'connected'}
+                projectId={activeProject.id}
+                projectName={activeProject.name}
+                pages={mentionWikiPages}
+                initialIngestOpenNonce={wikiQuickIngestNonce}
+                invokeKmRpc={invokeKmRpc}
+                onPagesChanged={setMentionWikiPages}
+                onExpandFull={() => setMainView('project_wiki')}
+                onNotify={showToast}
+              />
+            ) : rpActiveTab === 'project_flows' && activeProject ? (
+              <ProjectFlowsQuickPanel
+                projectName={activeProject.name}
+                flows={activeProjectFlows}
+                onGenerateInChat={() => handleOnboardingAction('generate_flow')}
+                onStartFlowInChat={(wf) => {
+                  setExternalDraftRequest({ nonce: Date.now(), text: `@${wf.slug} ` });
+                  showToast(`已填入 @${wf.slug}，输入目标按回车即可启动流程`);
+                }}
+                onOpenCanvas={() => setMainView('flows')}
+              />
+            ) : rpActiveTab === 'launcher' ? (
               <div className="rk-launcher">
                 <div className="rk-launcher-eyebrow">右侧栏</div>
                 <h2 className="rk-launcher-title">添加面板</h2>

@@ -11,6 +11,7 @@ export default defineConfig({
       '@rakko/ui-orca',
       '@rakko/ui-session',
       '@rakko/ui-workflow',
+      '@rakko/ui-knowledge',
       '@rakko/ui-app-hosting',
     ],
   },

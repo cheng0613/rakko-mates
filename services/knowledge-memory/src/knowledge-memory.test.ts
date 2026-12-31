@@ -1191,4 +1191,119 @@ process.stdin.on('data', (chunk) => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('B2.9: builds lightweight knowledge graph, 1-2 hop bidirectional neighbors, backlink locator, and tiered node context summaries', async () => {
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const svc = createKnowledgeMemoryService({ repository: repo });
+    const ctx = makeCtx();
+    const projectId = 'prj_kg_b29';
+
+    try {
+      await svc.wikiEnsureIndex(ctx, { projectId, projectName: 'Billing KG' });
+      const rawPrd = await svc.assetPut(ctx, {
+        projectId,
+        name: 'billing-prd.md',
+        kind: 'document',
+        textContent: 'Billing PRD mandates micro-USD integer storage and idempotency keys.',
+      });
+      const rawUncompiled = await svc.assetPut(ctx, {
+        projectId,
+        name: 'diff-samples.csv',
+        kind: 'document',
+        textContent: 'order,diff\n1,100',
+      });
+
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/sources/prd.md',
+        title: 'PRD 摘要',
+        summary: '提炼微美元账本与幂等键需求',
+        content: `# PRD 摘要\n\n来源 \`${rawPrd.uri}\`，详见 [[concepts/arch]]。`,
+      });
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/concepts/arch.md',
+        title: '结算架构',
+        summary: '状态机与双账本核心架构设计',
+        content: '# 结算架构\n\n## 状态流转\n依赖 [[entities/ledger]]。\n\n' + '架构细节说明。'.repeat(240),
+      });
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/entities/ledger.md',
+        title: '账本表结构',
+        summary: 'amount_micros BIGINT 整数微美元约束',
+        content: '# 账本表结构\n\n## 字段定义\namount_micros BIGINT NOT NULL\n详见 [[concepts/idem]]。',
+      });
+      await svc.wikiWrite(ctx, {
+        projectId,
+        path: 'wiki/concepts/idem.md',
+        title: '幂等规则',
+        summary: '24h 防重入与退款序列号校验',
+        content: '# 幂等规则\n\n使用 orderId + refundSeq 幂等键。',
+      });
+
+      // 1. Graph snapshot has raw + wiki nodes, compiled_from + wikilink edges, and unreferenced_asset lint mark
+      const graph = await svc.wikiGetGraphSnapshot(ctx, { projectId });
+      expect(graph.nodes.some((n) => n.id === `raw:${rawPrd.uri}` && !n.lintIssue)).toBe(true);
+      expect(graph.nodes.some((n) => n.id === `raw:${rawUncompiled.uri}` && n.lintIssue === 'unreferenced_asset')).toBe(
+        true,
+      );
+      expect(
+        graph.edges.some(
+          (e) => e.kind === 'compiled_from' && e.source === `raw:${rawPrd.uri}` && e.target === 'wiki:wiki/sources/prd.md',
+        ),
+      ).toBe(true);
+      expect(
+        graph.edges.some(
+          (e) => e.kind === 'wikilink' && e.source === 'wiki:wiki/concepts/arch.md' && e.target === 'wiki:wiki/entities/ledger.md',
+        ),
+      ).toBe(true);
+
+      // 2. Bidirectional 1-hop & 2-hop neighbors (outbound + backlinks + raw_source + asset:// reverse lookup)
+      const nbr1 = await svc.wikiGetNeighbors(ctx, { projectId, path: 'wiki/concepts/arch.md', depth: 1 });
+      expect(nbr1.outbound.map((x) => x.path)).toEqual(['wiki/entities/ledger.md']);
+      expect(nbr1.backlinks.map((x) => x.path)).toContain('wiki/sources/prd.md');
+
+      const nbr2 = await svc.wikiGetNeighbors(ctx, { projectId, path: 'wiki/sources/prd.md', depth: 2 });
+      expect(nbr2.rawSources[0]?.assetUri).toBe(rawPrd.uri);
+      expect(nbr2.outbound.some((x) => x.path === 'wiki/concepts/arch.md' && x.depth === 1)).toBe(true);
+      expect(nbr2.outbound.some((x) => x.path === 'wiki/entities/ledger.md' && x.depth === 2)).toBe(true);
+
+      const rawLookup = await svc.wikiGetNeighbors(ctx, { projectId, path: rawPrd.uri });
+      expect(rawLookup.outbound.some((x) => x.path === 'wiki/sources/prd.md' && x.relation === 'compiled_target')).toBe(
+        true,
+      );
+
+      // 3. projectContextLocate expands inbound backlinks (searching ledger pulls arch via backlink!)
+      const locate = await svc.projectContextLocate(ctx, {
+        projectId,
+        query: 'amount_micros',
+        expandLinks: true,
+      });
+      expect(locate.hits.some((h) => h.path === 'wiki/entities/ledger.md')).toBe(true);
+      expect(
+        locate.hits.some(
+          (h) => h.path === 'wiki/concepts/arch.md' && h.viaLinkFrom === 'wiki/entities/ledger.md' && h.viaRelation === 'backlink',
+        ),
+      ).toBe(true);
+
+      // 4. resolveNodeContextBlock: Pinned full + Read summary fallback under tight budget + 1-hop bidirectional summaries
+      const tieredBlock = await svc.resolveNodeContextBlock(ctx, {
+        projectId,
+        pinnedWikiPaths: ['wiki/entities/ledger.md'],
+        readWikiPaths: ['wiki/concepts/arch.md'],
+        maxContextTokens: 350, // tight 1400-char budget triggers summary fallback for long arch.md
+        expandLinksHops: 1,
+        summaryFallback: true,
+      });
+      expect(tieredBlock).toContain('wiki/entities/ledger.md');
+      expect(tieredBlock).toContain('[Pinned]');
+      expect(tieredBlock).toContain('[Summary Mode');
+      expect(tieredBlock).toContain('1-Hop Linked Context Summaries');
+      expect(tieredBlock).toContain('wiki/concepts/idem.md');
+      expect(tieredBlock).toContain('wiki/sources/prd.md');
+    } finally {
+      repo.close();
+    }
+  });
 });

@@ -106,6 +106,22 @@ export interface PromptAttachment {
   textExcerpt?: string;
 }
 
+export type OnboardingCardAction = 'generate_flow' | 'ingest_wiki' | 'open_wiki' | 'open_flows' | 'start_orca';
+
+export interface SessionOnboardingCardMeta {
+  variant: 'project_onboarding' | 'subtask_context';
+  projectName: string;
+  rootPath: string;
+  isGit: boolean;
+  branch?: string;
+  worktreePolicyLabel: string;
+  wikiPageCount: number;
+  wikiPagesPreview?: string[];
+  flowCount: number;
+  flowNames?: string[];
+  teammateCount?: number;
+}
+
 export interface SessionWorkbenchProps {
   bridge: HostShellBridge;
   connected: boolean;
@@ -209,6 +225,8 @@ export interface SessionWorkbenchProps {
   onOpenModelSettings?: () => void;
   onSelectSessionRef?: (sessionId: string) => void;
   onNewTask?: () => void;
+  onOnboardingAction?: (action: OnboardingCardAction) => void;
+  externalDraftRequest?: { nonce: number; text: string } | null;
   orcaMode?: {
     pendingEnabled: boolean;
     teamActive: boolean;
@@ -278,6 +296,7 @@ interface RenderedTurn {
   attachments?: Array<{ name: string; mimeType: string }>;
   tools: ToolStepItem[];
   timeline?: TimelineDividerMeta;
+  onboardingCard?: SessionOnboardingCardMeta;
 }
 
 const EFFORT_STEPS: ReadonlyArray<{ key: ReasoningEffort; label: string; rec: string; pct: number }> = [
@@ -654,6 +673,39 @@ export function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn
     }
 
     if (role === 'assistant') {
+      const rawOnboarding =
+        d.onboardingCard && typeof d.onboardingCard === 'object'
+          ? (d.onboardingCard as Record<string, unknown>)
+          : null;
+      const onboardingCard: SessionOnboardingCardMeta | undefined =
+        rawOnboarding &&
+        (rawOnboarding.variant === 'project_onboarding' || rawOnboarding.variant === 'subtask_context') &&
+        typeof rawOnboarding.projectName === 'string'
+          ? {
+              variant: rawOnboarding.variant,
+              projectName: rawOnboarding.projectName,
+              rootPath: typeof rawOnboarding.rootPath === 'string' ? rawOnboarding.rootPath : '.',
+              isGit: rawOnboarding.isGit === true,
+              ...(typeof rawOnboarding.branch === 'string' && rawOnboarding.branch
+                ? { branch: rawOnboarding.branch }
+                : {}),
+              worktreePolicyLabel:
+                typeof rawOnboarding.worktreePolicyLabel === 'string'
+                  ? rawOnboarding.worktreePolicyLabel
+                  : '按需隔离',
+              wikiPageCount: typeof rawOnboarding.wikiPageCount === 'number' ? rawOnboarding.wikiPageCount : 0,
+              ...(Array.isArray(rawOnboarding.wikiPagesPreview)
+                ? { wikiPagesPreview: rawOnboarding.wikiPagesPreview.map(String).slice(0, 4) }
+                : {}),
+              flowCount: typeof rawOnboarding.flowCount === 'number' ? rawOnboarding.flowCount : 0,
+              ...(Array.isArray(rawOnboarding.flowNames)
+                ? { flowNames: rawOnboarding.flowNames.map(String).slice(0, 4) }
+                : {}),
+              ...(typeof rawOnboarding.teammateCount === 'number'
+                ? { teammateCount: rawOnboarding.teammateCount }
+                : {}),
+            }
+          : undefined;
       turns.push({
         id: `ev_${ev.seq ?? i}`,
         kind: 'assistant',
@@ -663,6 +715,7 @@ export function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn
         ...(typeof d.error === 'string' && d.error ? { error: d.error } : {}),
         ...(typeof d.costMicros === 'number' ? { costMicros: d.costMicros } : {}),
         ...(createdAtMs ? { createdAtMs } : {}),
+        ...(onboardingCard ? { onboardingCard } : {}),
         tools: pendingTools,
       });
       pendingTools = [];
@@ -851,10 +904,17 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     onOpenModelSettings,
     onSelectSessionRef,
     onNewTask,
+    onOnboardingAction,
+    externalDraftRequest,
     orcaMode,
   } = props;
 
   const [draft, setDraft] = useState('');
+  useEffect(() => {
+    if (externalDraftRequest?.text) {
+      setDraft(externalDraftRequest.text);
+    }
+  }, [externalDraftRequest?.nonce, externalDraftRequest?.text]);
   const [harness, setHarness] = useState<RuntimeKind>(activeSession?.harness ?? 'pi');
   const [modelGroup, setModelGroup] = useState<string>(activeSession?.modelGroup ?? 'standard');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(activeSession?.reasoningEffort ?? 'high');
@@ -3285,27 +3345,235 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       </div>
                     )}
 
-                    {turn.text && <MarkdownView content={turn.text} />}
-
-                    {turn.text && (
-                      <div className="rk-msg-footer">
-                        <span className="font-mono">{turn.harness ?? effectiveHarness}</span>
-                        {turn.costMicros !== undefined && (
-                          <span className="tabular-nums">${microsToUsd(turn.costMicros).toFixed(5)}</span>
-                        )}
-                        <button
-                          type="button"
-                          className="rk-btn-ghost-sm"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(turn.text).then(() => {
-                              setCopiedTurnId(turn.id);
-                              setTimeout(() => setCopiedTurnId(null), 1500);
-                            });
-                          }}
-                        >
-                          {copiedTurnId === turn.id ? '已复制' : '复制'}
-                        </button>
+                    {turn.onboardingCard?.variant === 'subtask_context' ? (
+                      <div className="rk-ctx-inherit-bar" role="status" aria-label="项目上下文继承">
+                        <div className="rk-ctx-inherit-left">
+                          <span>
+                            已继承 <strong>{turn.onboardingCard.projectName}</strong> 上下文
+                          </span>
+                          <span className="rk-ctx-dot">·</span>
+                          <span>
+                            知识库 <strong className="tabular-nums">{turn.onboardingCard.wikiPageCount}</strong> 页
+                          </span>
+                          <span className="rk-ctx-dot">·</span>
+                          <span>
+                            流程 <strong className="tabular-nums">{turn.onboardingCard.flowCount}</strong> 个
+                          </span>
+                          <span className="rk-ctx-dot">·</span>
+                          <span>
+                            Worktree {turn.onboardingCard.worktreePolicyLabel}
+                            {turn.onboardingCard.branch ? (
+                              <>
+                                {' '}
+                                (<code className="rk-inline-code font-mono">{turn.onboardingCard.branch}</code>)
+                              </>
+                            ) : null}
+                          </span>
+                        </div>
+                        <div className="rk-ctx-inherit-acts">
+                          <button
+                            type="button"
+                            className="rk-link-btn"
+                            onClick={() => onOnboardingAction?.('open_wiki')}
+                          >
+                            知识库
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-link-btn"
+                            onClick={() => onOnboardingAction?.('open_flows')}
+                          >
+                            流程
+                          </button>
+                        </div>
                       </div>
+                    ) : turn.onboardingCard?.variant === 'project_onboarding' ? (
+                      <div className="rk-onboard-block" aria-label="项目启动规范简报">
+                        <div className="rk-onboard-meta">
+                          <span>项目主控会话</span>
+                          <span>·</span>
+                          <span>自动初始化</span>
+                        </div>
+                        <p className="rk-onboard-lead">
+                          项目 <strong>「{turn.onboardingCard.projectName}」</strong> 已创建就绪，已为你自动进入默认主控会话并完成以下关联：
+                        </p>
+
+                        <div className="rk-brief-card">
+                          <div className="rk-brief-row">
+                            <span className="rk-brief-label">代码工作区</span>
+                            <div className="rk-brief-val">
+                              <span className="font-mono rk-brief-path">{turn.onboardingCard.rootPath}</span>
+                              <span className="rk-brief-sub">
+                                {turn.onboardingCard.isGit ? (
+                                  <>
+                                    Git 分支{' '}
+                                    <code className="rk-inline-code font-mono">
+                                      {turn.onboardingCard.branch || 'main'}
+                                    </code>{' '}
+                                    · Worktree 策略：{turn.onboardingCard.worktreePolicyLabel}
+                                  </>
+                                ) : (
+                                  <>本地目录 · 非 Git 仓库</>
+                                )}
+                              </span>
+                            </div>
+                            <span className={turn.onboardingCard.isGit ? 'rk-pill-ok' : 'rk-pill'}>
+                              {turn.onboardingCard.isGit ? 'Git 就绪' : '本地目录'}
+                            </span>
+                          </div>
+
+                          <div className="rk-brief-row">
+                            <span className="rk-brief-label">关联知识库</span>
+                            <div className="rk-brief-val">
+                              <span>{turn.onboardingCard.projectName} · LLM Wiki</span>
+                              <span className="rk-brief-sub">
+                                已初始化{' '}
+                                <span className="tabular-nums">{turn.onboardingCard.wikiPageCount}</span> 页
+                                {turn.onboardingCard.wikiPagesPreview &&
+                                turn.onboardingCard.wikiPagesPreview.length > 0 ? (
+                                  <>
+                                    （
+                                    {turn.onboardingCard.wikiPagesPreview.map((p, idx) => (
+                                      <span key={p}>
+                                        {idx > 0 ? ' / ' : ''}
+                                        <code className="rk-inline-code font-mono">{p}</code>
+                                      </span>
+                                    ))}
+                                    ）
+                                  </>
+                                ) : null}
+                                ，已固定在右侧栏
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="rk-link-btn"
+                              onClick={() => onOnboardingAction?.('open_wiki')}
+                            >
+                              查看
+                            </button>
+                          </div>
+
+                          <div className="rk-brief-row">
+                            <span className="rk-brief-label">流程与伙伴</span>
+                            <div className="rk-brief-val">
+                              <span>
+                                {turn.onboardingCard.flowCount > 0 ? (
+                                  <>
+                                    已绑定{' '}
+                                    <strong className="tabular-nums">{turn.onboardingCard.flowCount}</strong> 个 SOP 流程
+                                    {turn.onboardingCard.flowNames && turn.onboardingCard.flowNames.length > 0
+                                      ? `（${turn.onboardingCard.flowNames.join('、')}）`
+                                      : ''}
+                                  </>
+                                ) : (
+                                  <>
+                                    尚未配置项目 SOP 流程
+                                    {typeof turn.onboardingCard.teammateCount === 'number' &&
+                                    turn.onboardingCard.teammateCount > 0 ? (
+                                      <>
+                                        {' '}
+                                        · 工作区已有{' '}
+                                        <strong className="tabular-nums">
+                                          {turn.onboardingCard.teammateCount} 位
+                                        </strong>
+                                        可复用伙伴
+                                      </>
+                                    ) : null}
+                                  </>
+                                )}
+                              </span>
+                              <span className="rk-brief-sub">
+                                可在对话中直接描述步骤生成 SOP，或切到右侧固定「流程」标签查看
+                              </span>
+                            </div>
+                            <span className={turn.onboardingCard.flowCount > 0 ? 'rk-pill-ok' : 'rk-pill'}>
+                              {turn.onboardingCard.flowCount > 0 ? `已绑定 ${turn.onboardingCard.flowCount}` : '未绑定'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="rk-onboard-steps-wrap">
+                          <p className="rk-onboard-steps-title">建议接下来的第一步（或直接描述你的目标）：</p>
+                          <ul className="rk-guide-steps">
+                            <li>
+                              <span className="rk-step-num tabular-nums">1</span>
+                              <span>
+                                <strong>归档首批需求到知识库</strong>：发送 PRD、原型或文档，自动整理写入{' '}
+                                <code className="rk-inline-code font-mono">raw/</code> 并更新总索引。
+                              </span>
+                            </li>
+                            <li>
+                              <span className="rk-step-num tabular-nums">2</span>
+                              <span>
+                                <strong>规划项目 SOP 编排流程</strong>：描述交付与审批环节，自动生成可视化 DAG 流程并匹配已有伙伴。
+                              </span>
+                            </li>
+                            <li>
+                              <span className="rk-step-num tabular-nums">3</span>
+                              <span>
+                                <strong>启动 Orca 多 Agent 协同</strong>：适合探索性需求，由主控拆解任务并在隔离 Worktree 并行实现。
+                              </span>
+                            </li>
+                          </ul>
+                        </div>
+
+                        <div className="rk-onboarding-actions">
+                          <button
+                            type="button"
+                            className="rk-act-pill primary"
+                            onClick={() => onOnboardingAction?.('generate_flow')}
+                          >
+                            ✦ 对话生成 SOP 流程
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-act-pill"
+                            onClick={() => onOnboardingAction?.('ingest_wiki')}
+                          >
+                            导入资料到知识库
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-act-pill"
+                            onClick={() => onOnboardingAction?.('open_wiki')}
+                          >
+                            查看知识库
+                          </button>
+                          <button
+                            type="button"
+                            className="rk-act-pill"
+                            onClick={() => onOnboardingAction?.('start_orca')}
+                          >
+                            启动 Orca 协同
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {turn.text && <MarkdownView content={turn.text} />}
+
+                        {turn.text && (
+                          <div className="rk-msg-footer">
+                            <span className="font-mono">{turn.harness ?? effectiveHarness}</span>
+                            {turn.costMicros !== undefined && (
+                              <span className="tabular-nums">${microsToUsd(turn.costMicros).toFixed(5)}</span>
+                            )}
+                            <button
+                              type="button"
+                              className="rk-btn-ghost-sm"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(turn.text).then(() => {
+                                  setCopiedTurnId(turn.id);
+                                  setTimeout(() => setCopiedTurnId(null), 1500);
+                                });
+                              }}
+                            >
+                              {copiedTurnId === turn.id ? '已复制' : '复制'}
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </article>
                 );

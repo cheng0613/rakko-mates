@@ -466,6 +466,7 @@ export const ProjectContextLocateHitSchema = z.object({
   sourceRunId: z.string().optional(),
   sourceNodeId: z.string().optional(),
   viaLinkFrom: z.string().optional(),
+  viaRelation: z.enum(['outbound_link', 'backlink']).optional(),
   updatedAtMs: z.number().int(),
 });
 export type ProjectContextLocateHit = z.infer<typeof ProjectContextLocateHitSchema>;
@@ -592,3 +593,70 @@ export const CrossProjectSearchHitSchema = z.object({
   updatedAtMs: z.number().int(),
 });
 export type CrossProjectSearchHit = z.infer<typeof CrossProjectSearchHitSchema>;
+
+/** B2.9: Lightweight Native Knowledge Graph & 1-2 hop bidirectional neighbor query contracts. */
+export const WikiGraphNodeKindSchema = z.enum(['raw_asset', 'wiki_page', 'workflow_node', 'teammate']);
+export type WikiGraphNodeKind = z.infer<typeof WikiGraphNodeKindSchema>;
+
+export const WikiGraphEdgeKindSchema = z.enum(['compiled_from', 'wikilink', 'pins', 'reads', 'writes']);
+export type WikiGraphEdgeKind = z.infer<typeof WikiGraphEdgeKindSchema>;
+
+export const WikiGraphNodeSchema = z.object({
+  id: z.string().min(1),
+  kind: WikiGraphNodeKindSchema,
+  label: z.string().min(1),
+  path: z.string().optional(),
+  summary: z.string().default(''),
+  section: WikiSectionIdSchema.optional(),
+  version: z.number().int().positive().optional(),
+  teammateSlug: z.string().optional(),
+  workflowId: z.string().optional(),
+  workflowSlug: z.string().optional(),
+  nodeId: z.string().optional(),
+  assetUri: z.string().optional(),
+  lintIssue: WikiLintIssueKindSchema.optional(),
+  updatedAtMs: z.number().int().optional(),
+});
+export type WikiGraphNode = z.infer<typeof WikiGraphNodeSchema>;
+
+export const WikiGraphEdgeSchema = z.object({
+  id: z.string().min(1),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  kind: WikiGraphEdgeKindSchema,
+  label: z.string().optional(),
+});
+export type WikiGraphEdge = z.infer<typeof WikiGraphEdgeSchema>;
+
+export const WikiGraphSnapshotSchema = z.object({
+  projectId: z.string().min(1),
+  nodes: z.array(WikiGraphNodeSchema),
+  edges: z.array(WikiGraphEdgeSchema),
+  lintCount: z.number().int().nonnegative(),
+  generatedAtMs: z.number().int(),
+});
+export type WikiGraphSnapshot = z.infer<typeof WikiGraphSnapshotSchema>;
+
+export const WikiNeighborEntrySchema = z.object({
+  path: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().default(''),
+  version: z.number().int().positive().optional(),
+  relation: z.enum(['outbound_link', 'backlink', 'raw_source', 'compiled_target']),
+  depth: z.number().int().min(1).max(2),
+  viaPath: z.string().optional(),
+  assetUri: z.string().optional(),
+});
+export type WikiNeighborEntry = z.infer<typeof WikiNeighborEntrySchema>;
+
+export const WikiNeighborsResultSchema = z.object({
+  projectId: z.string().min(1),
+  targetPath: z.string().min(1),
+  targetTitle: z.string().optional(),
+  targetSummary: z.string().default(''),
+  depth: z.number().int().min(1).max(2),
+  outbound: z.array(WikiNeighborEntrySchema),
+  backlinks: z.array(WikiNeighborEntrySchema),
+  rawSources: z.array(WikiNeighborEntrySchema),
+});
+export type WikiNeighborsResult = z.infer<typeof WikiNeighborsResultSchema>;

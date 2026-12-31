@@ -10,6 +10,7 @@ import {
   type RequestContext,
 } from '@rakko/contracts';
 import { HttpRpcTransport } from '@rakko/service-kit';
+import { isWorkspaceMutatingToolCall } from './policy/guards.js';
 import {
   AgentStartupStoppedError,
   FakeHarnessAdapter,
@@ -892,5 +893,19 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
       await svc.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('B2.9: treats wiki_neighbors, wiki_history/diff/lint, and project_context_locate as strictly read-only tools', () => {
+    for (const tool of [
+      'wiki_neighbors',
+      'wiki_history',
+      'wiki_diff',
+      'wiki_lint',
+      'project_context_locate',
+      'project_context_list',
+    ]) {
+      expect(isWorkspaceMutatingToolCall(tool, { path: 'wiki/index.md', query: 'arch' })).toBe(false);
+    }
+    expect(isWorkspaceMutatingToolCall('write_file', { path: 'src/a.ts' })).toBe(true);
   });
 });

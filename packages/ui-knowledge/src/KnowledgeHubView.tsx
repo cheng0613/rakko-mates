@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CrossProjectSearchHit } from '@rakko/contracts';
-import { ProjectWikiPanel } from './ProjectWikiPanel.js';
+import { ProjectKnowledgeWorkbench } from './ProjectKnowledgeWorkbench.js';
 
 export interface KnowledgeHubProjectItem {
   id: string;
@@ -16,13 +16,14 @@ export interface KnowledgeHubViewProps {
   activeProjectId?: string;
   onSelectProject: (projectId: string) => void;
   invokeKmRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
+  invokeWorkflowRpc?: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   onNotice?: (msg: string) => void;
 }
 
 /**
- * Standalone top-level Knowledge Base menu (B2.8-3).
- * Provides unified cross-project search across all active & archived LLM Wikis (SCHEMA.md + wiki/ + raw/)
- * and embeds ProjectWikiPanel with zero duplicated editor logic.
+ * Autonomous Knowledge Base Hub (B2.9 · @rakko/ui-knowledge).
+ * Supports cross-project search across active & archived projects plus the 3-view
+ * (Workflow Nodes · Summary Tiers · Knowledge Graph) project workbench.
  */
 export function KnowledgeHubView({
   connected,
@@ -30,9 +31,10 @@ export function KnowledgeHubView({
   activeProjectId,
   onSelectProject,
   invokeKmRpc,
+  invokeWorkflowRpc,
   onNotice,
 }: KnowledgeHubViewProps) {
-  const [selectedScope, setSelectedScope] = useState<'all' | string>(activeProjectId || 'all');
+  const [selectedScope, setSelectedScope] = useState<'all' | string>(activeProjectId || projects[0]?.id || 'all');
   const [globalQuery, setGlobalQuery] = useState('');
   const [globalHits, setGlobalHits] = useState<CrossProjectSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
@@ -41,7 +43,11 @@ export function KnowledgeHubView({
   const prevActiveProjectRef = useRef<string | undefined>(activeProjectId);
 
   useEffect(() => {
-    if (activeProjectId && activeProjectId !== prevActiveProjectRef.current && projects.some((p) => p.id === activeProjectId)) {
+    if (
+      activeProjectId &&
+      activeProjectId !== prevActiveProjectRef.current &&
+      projects.some((p) => p.id === activeProjectId)
+    ) {
       setSelectedScope(activeProjectId);
     }
     prevActiveProjectRef.current = activeProjectId;
@@ -77,7 +83,7 @@ export function KnowledgeHubView({
         <div className="rk-kh-rail-head">
           <strong style={{ fontSize: 13 }}>知识库 · LLM Wiki</strong>
           <span className="rk-pill font-mono" style={{ fontSize: 10 }}>
-            3 层规范
+            3 层 · 图谱
           </span>
         </div>
 
@@ -155,7 +161,7 @@ export function KnowledgeHubView({
 
       <div className="rk-kh-main">
         {selectedProject ? (
-          <ProjectWikiPanel
+          <ProjectKnowledgeWorkbench
             key={selectedProject.id}
             connected={connected}
             projectId={selectedProject.id}
@@ -163,18 +169,17 @@ export function KnowledgeHubView({
             workingDir={selectedProject.rootPath}
             {...(jumpTarget.path ? { initialSelectedPath: jumpTarget.path } : {})}
             {...(jumpTarget.assetUri ? { initialPreviewAssetUri: jumpTarget.assetUri } : {})}
-            defaultHistoryOpen={false}
             invokeKmRpc={invokeKmRpc}
+            {...(invokeWorkflowRpc ? { invokeWorkflowRpc } : {})}
             {...(onNotice ? { onNotice } : {})}
           />
         ) : (
           <div className="rk-kh-overview">
             <div className="rk-kh-hero">
-              <strong style={{ fontSize: 16 }}>全局跨项目知识库（Mainstream LLM Wiki）</strong>
+              <strong style={{ fontSize: 16 }}>全局跨项目知识库（LLM Wiki · 关系图谱）</strong>
               <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                所有项目遵循标准 3 层结构：<code className="font-mono">SCHEMA.md</code>（公约） +{' '}
-                <code className="font-mono">raw/</code>（不可变原典，LLM 只读） +{' '}
-                <code className="font-mono">wiki/</code>（<code className="font-mono">index.md / log.md / sources / concepts / entities / outputs</code>）。
+                所有项目遵循标准 3 层结构：<code className="font-mono">SCHEMA.md</code> +{' '}
+                <code className="font-mono">wiki/</code> 摘要层 + <code className="font-mono">raw/</code> 不可变原典；支持按 SOP 流程节点、摘要层级与双向关系图谱查看。
               </p>
               <div className="rk-capsules" style={{ marginTop: 12 }}>
                 <input
@@ -264,7 +269,7 @@ export function KnowledgeHubView({
                     {p.rootPath}
                   </div>
                   <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                    查看 SCHEMA.md · wiki/ · raw/ 不可变原典与 Ingest 状态 →
+                    按流程节点 · 摘要分层 · 双向关系图谱 →
                   </div>
                 </button>
               ))}

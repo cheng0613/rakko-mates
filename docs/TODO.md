@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v2.7` · **更新日期**：`2026-12-30` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
-> **v2.7 修订说明**：在 Stage C 增设 **C2（默认项目根目录 `~/RakkoProjects`、临时任务隔离空目录、「设置 → 存储空间」数据迁移与一键备份、以及项目内 `.rakko-worktrees/` + `.git/info/exclude` 体验优化）**。
+> **文档版本**：`v3.1` · **更新日期**：`2026-12-31` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
+> **v3.1 修订说明**：完成 **B2.9** 全部交付，并增设 **B2.10（多空间知识总书房：个人/项目/团队 × 本机/云端 + 待编译收集箱，以及项目会话右侧栏 360px 副驾驶参考架）**，作为知识库体系的最终 UX 收口。
 
 ---
 
@@ -112,6 +112,20 @@
 - [x] **B2.8-3 · 独立一级菜单「知识库」（全局跨项目上下文中心）**：新增同级一级菜单「知识库」（全宽无右侧栏），统一浏览活跃/已归档项目与跨项目全局检索，支持一键粘贴原始上下文与一键 Ingest 编译
 - [x] **B2.8-4 · 自动化测试与全量门禁验收**：补齐 `raw/` 只读防篡改、Ingest/Lint、跨项目检索与租户隔离单测及真浏览器端到端验收
 
+### B2.9 · 项目引导收口、轻量原生知识图谱与 `packages/ui-knowledge` 三视角工作台 *(已完成)*
+> 详见 [docs/plans/stage-b2-9-knowledge-graph-and-workflow-wiki-ux.md](./plans/stage-b2-9-knowledge-graph-and-workflow-wiki-ux.md)。本阶段同步还清 `apps/web` 中知识库拆包架构债，为 `B3-02` 单品真拆与 `D6` 重型知识库演进铺平道路。
+- [x] **B2.9-1 · 项目默认引导会话与右侧钉选速览**：新建项目自动创建并进入默认主控会话（展示零 Token 引导卡与下一步快捷入口）；顶栏去噪，右侧栏前两个位置永久钉选 `📌 知识库` 与 `📌 流程` 速览 Tab
+- [x] **B2.9-2 · 轻量原生知识图谱引擎与节点分级摘要注入**：零 GraphDB 依赖，复用现有 SQLite 真源构建 4 类节点（`raw/`、`wiki/`、SOP 节点、伙伴）× 4 类确定性双向边（溯源/出链+反链 Backlinks/读/写）；升级 `resolveNodeContextBlock` 为三级预算注入（Pinned 全文 / Read 按预算降级摘要 / 1-hop 双向邻居摘要）；挂载 Pi 工具 `wiki_neighbors` 并修复 `guards.ts` 只读白名单漏项（`project_context_locate / wiki_history / wiki_diff / wiki_lint / wiki_neighbors`）与 `SESSION_TOKEN_AUTH_PATHS` 漏项
+- [x] **B2.9-3 · 抽出 `packages/ui-knowledge` 自治 UI 包与三视角重构**：以 Cindy 双主题语义 Token 与 `@xyflow/react` 落地「按流程/节点」「按摘要层级」「关系图谱（1-hop 高亮 + 反链影响分析 + Lint 异常标示）」三视角，移除 `apps/web` 中旧 `KnowledgeHubView` / `ProjectWikiPanel`
+- [x] **B2.9-4 · 契约单测、门禁与构建验收**：覆盖双向图谱查询、分级预算降级、只读白名单与 `ui-knowledge` 边界守卫（`SVC-01 / SVC-08`），全量门禁与 31/31 测试套件（158 用例）过绿
+
+### B2.10 · 多空间知识总书房（个人/项目/团队 × 本机/云端）与项目会话右侧参考架 *(下一步)*
+> 详见 [docs/plans/stage-b2-10-multi-vault-knowledge-and-session-copilot-rail.md](./plans/stage-b2-10-multi-vault-knowledge-and-session-copilot-rail.md)。
+- [ ] **B2.10-1 · `KnowledgeVault` 多空间契约与后端表**：新增 `km_wiki_vaults`（`personal / project / team` × `local / cloud / synced`）与 `vaultList / vaultCreate / vaultPin / vaultInboxSummary`，复用全部既有 3 层 Wiki 与图谱引擎并守住个人私有/Worker 只读红线
+- [ ] **B2.10-2 · 左侧「知识库」多空间总书房 UI 升级**：在 `packages/ui-knowledge` 落地 `全部/本机/云端` 轻筛选、`待编译收集箱`、个人空间（收口 `User Memory` + 个人专题 Wiki）、项目置顶/折叠、团队空间与空间自适应视角
+- [ ] **B2.10-3 · 项目会话右侧栏 `📌 知识库` 360px 副驾驶参考架**：重构并迁入 `@rakko/ui-knowledge`，落地本轮生效上下文顶条、`摘要列表 ↔ 详情钻取`、一键 `@引用` 插入输入框、`本轮命中` 追踪与竖排 `1 跳因果链`
+- [ ] **B2.10-4 · 多空间与右侧参考架单测及全量门禁验收**
+
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 > 详见 [docs/plans/stage-b3-browser-cdp-and-standalone-shell.md](./plans/stage-b3-browser-cdp-and-standalone-shell.md)。
 - [ ] **B3-01 · 轻量 `browser_cdp` 验收驱动（`services/cua-sandbox` 首期）**：基于 Playwright/Chromium 提供 DOM 优先 + 截图视觉自检 `rakko_cua` MCP 工具，直接赋能 Module 2 应用自检与 LoopForge Preview 验收（**CUA-01**）
@@ -158,6 +172,8 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v3.1` | `2026-12-31` | 完成 **B2.9** 全部任务，增设 **B2.10（多空间知识总书房：个人/项目/团队 × 本机/云端 + 收集箱，与项目会话右侧 360px 副驾驶参考架）** |
+| `v3.0` | `2026-12-31` | 合并立项 **B2.9（项目默认引导会话 + 轻量原生知识图谱 + 节点分级摘要注入 + `packages/ui-knowledge` 三视角工作台拆包）**，与 B3 / D6 路线对齐 |
 | `v2.9` | `2026-12-30` | 完成 **C2-06（存储位置前三项默认目录对齐 Cindy：`owners/<id>/dialogues`、`owners/<id>/bots`、桌面）** |
 | `v2.8` | `2026-12-30` | 完成 **C2-05（「设置 → 存储空间」Cindy 1:1 对齐：分段容量条/10G 阈值、3 类缓存清理、4 类独立存储位置与自动归档）** |
 | `v2.7` | `2026-12-30` | 增设 **Stage C2（默认工作区目录、`~/RakkoProjects`、临时任务空目录、「设置 → 存储空间」数据迁移与项目内 `.rakko-worktrees/` 优化）** |

@@ -111,6 +111,8 @@ export interface KnowledgeMemoryPort {
   contextSnapshotGet: PortMethod;
   contextSnapshotDiff: PortMethod;
   projectContextLocate: PortMethod;
+  wikiGetGraphSnapshot: PortMethod;
+  wikiGetNeighbors: PortMethod;
   listSkills: PortMethod;
   loadSkill: PortMethod;
   saveWorkspaceSkill: PortMethod;

@@ -249,6 +249,9 @@ importers:
       '@rakko/ui-host-sdk':
         specifier: workspace:*
         version: link:../../packages/ui-host-sdk
+      '@rakko/ui-knowledge':
+        specifier: workspace:*
+        version: link:../../packages/ui-knowledge
       '@rakko/ui-orca':
         specifier: workspace:*
         version: link:../../packages/ui-orca
@@ -341,6 +344,28 @@ importers:
       '@rakko/contracts':
         specifier: workspace:*
         version: link:../contracts
+
+  packages/ui-knowledge:
+    dependencies:
+      '@rakko/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@rakko/design-system':
+        specifier: workspace:*
+        version: link:../design-system
+      '@rakko/ui-host-sdk':
+        specifier: workspace:*
+        version: link:../ui-host-sdk
+      '@xyflow/react':
+        specifier: ^13.1.0
+        version: 13.1.0(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+    devDependencies:
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.4
 
   packages/ui-orca:
     dependencies:

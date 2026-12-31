@@ -78,6 +78,10 @@ export const WorkflowNodeContextConfigSchema = z.object({
   injectReworkLessons: z.boolean().default(true),
   writeWikiPath: z.string().min(1).optional(),
   maxContextTokens: z.number().int().positive().optional(),
+  /** B2.9: Auto-attach 1-hop outbound + backlink neighbor summaries (0 disables, 1 default). */
+  expandLinksHops: z.number().int().min(0).max(1).optional(),
+  /** B2.9: Gracefully downgrade readWikiPaths to compact summary + coordinate when approaching token budget. */
+  summaryFallback: z.boolean().optional(),
 });
 export type WorkflowNodeContextConfig = z.infer<typeof WorkflowNodeContextConfigSchema>;
 

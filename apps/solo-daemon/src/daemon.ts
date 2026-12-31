@@ -174,7 +174,11 @@ const CONTAINER_CALLBACK_PATHS = new Set([
   '/api/km/assets/get',
   '/api/km/assets/put',
   '/api/km/context/list',
+  '/api/km/context/locate',
   '/api/km/wiki/read',
+  '/api/km/wiki/history',
+  '/api/km/wiki/diff',
+  '/api/km/wiki/neighbors',
   '/api/km/wiki/write',
   '/api/km/wiki/search',
   '/api/km/wiki/lint',
@@ -1151,6 +1155,8 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
           ...(input.contextSnapshotId ? { contextSnapshotId: input.contextSnapshotId } : {}),
           ...(input.injectReworkLessons !== undefined ? { injectReworkLessons: input.injectReworkLessons } : {}),
           ...(input.maxContextTokens !== undefined ? { maxContextTokens: input.maxContextTokens } : {}),
+          ...(input.expandLinksHops !== undefined ? { expandLinksHops: input.expandLinksHops } : {}),
+          ...(input.summaryFallback !== undefined ? { summaryFallback: input.summaryFallback } : {}),
         });
       },
       onDistillRunSummary: async (ctx, { projectId, run, steps }) => {
@@ -2165,6 +2171,17 @@ export async function createSoloDaemon(opts: SoloDaemonOptions = {}): Promise<So
                 throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
               }
               result = await knowledgeMemory.wikiLint(ctx, { projectId });
+              break;
+            case '/api/km/wiki/neighbors':
+              if (!projectId) {
+                throw new RakkoError('INVALID_PARAMS', 'Current session is not bound to a registered project');
+              }
+              result = await knowledgeMemory.wikiGetNeighbors(ctx, {
+                projectId,
+                path: String(body.path ?? ''),
+                ...(body.depth === 2 ? { depth: 2 } : body.depth === 1 ? { depth: 1 } : {}),
+                ...(typeof body.includeBacklinks === 'boolean' ? { includeBacklinks: body.includeBacklinks } : {}),
+              });
               break;
             case '/api/km/wiki/ingest':
               if (!projectId) {

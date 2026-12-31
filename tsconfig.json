@@ -10,6 +10,7 @@
     { "path": "./packages/ui-app-hosting" },
     { "path": "./packages/ui-orca" },
     { "path": "./packages/ui-workflow" },
+    { "path": "./packages/ui-knowledge" },
     { "path": "./packages/app-sdk" },
     { "path": "./services/identity-team" },
     { "path": "./services/model-gateway" },
