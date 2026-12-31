@@ -15,6 +15,7 @@ export default defineConfig({
       '@rakko/ui-session',
       '@rakko/ui-workflow',
       '@rakko/ui-knowledge',
+      '@rakko/ui-settings-team',
       '@rakko/ui-app-hosting',
     ],
   },
