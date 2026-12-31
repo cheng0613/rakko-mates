@@ -261,7 +261,10 @@ export class ManagedDaemonSupervisor {
         const delayMs = 800 * this.restartAttempts;
         setTimeout(() => {
           if (!this.stopping) {
-            void this.spawnAndAwaitReady().catch(() => {});
+            void this.spawnAndAwaitReady().catch((err) => {
+              const message = err instanceof Error ? err.message : String(err);
+              this.setInfo({ daemonStatus: 'error', daemonError: message });
+            });
           }
         }, delayMs);
       }

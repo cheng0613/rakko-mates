@@ -17,7 +17,7 @@ import {
   type WikiSectionId,
   type WorkflowRecord,
 } from '@rakko/contracts';
-import { DocumentDetailView, type DocumentDetailTab } from './DocumentDetailView.js';
+import { DocumentDetailView, formatBytes, type DocumentDetailTab } from './DocumentDetailView.js';
 import { KnowledgeGraphCanvas, type KnowledgeGraphFilter } from './KnowledgeGraphCanvas.js';
 import {
   computeNodeNeighborhood,
@@ -55,12 +55,6 @@ export interface ProjectKnowledgeWorkbenchProps {
 }
 
 type DetailTarget = { kind: 'wiki'; path: string; tab?: DocumentDetailTab } | { kind: 'raw'; assetUri: string };
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
 
 function classifyTier(path: string): 'L0' | 'L1' {
   const sec = classifyWikiSection(path);
@@ -505,7 +499,11 @@ export function ProjectKnowledgeWorkbench({
         logSummary: `人工更新「${draft.title || activePage.title}」`,
       });
       if (nextPath !== activePage.path) {
-        await invokeKmRpc('wikiDelete', { projectId, path: activePage.path }).catch(() => {});
+        await invokeKmRpc('wikiDelete', { projectId, path: activePage.path }).catch((delErr) => {
+          onNotice?.(
+            `已保存新路径 ${nextPath}，但旧路径清理失败：${delErr instanceof Error ? delErr.message : String(delErr)}`,
+          );
+        });
         setDetailTarget({ kind: 'wiki', path: nextPath, tab: 'read' });
       }
       await refreshAll();

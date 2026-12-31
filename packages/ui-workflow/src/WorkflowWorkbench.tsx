@@ -1815,8 +1815,11 @@ export function WorkflowWorkbench(props: WorkflowWorkbenchProps) {
   const resolvedApprovers = Array.isArray(
     (pendingGateStep?.input as { resolvedApprovers?: unknown } | undefined)?.resolvedApprovers,
   )
-    ? ((pendingGateStep?.input as { resolvedApprovers: Array<{ slug: string; displayName: string; title?: string; email?: string }> })
-        .resolvedApprovers)
+    ? ((
+        pendingGateStep?.input as
+          | { resolvedApprovers?: Array<{ slug: string; displayName: string; title?: string; email?: string }> }
+          | undefined
+      )?.resolvedApprovers ?? [])
     : [];
 
   const waitingRunCount = runs.filter((r) => r.status === 'waiting_human').length;

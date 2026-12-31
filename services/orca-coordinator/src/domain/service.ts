@@ -14,8 +14,6 @@ import {
   type OrcaCallerBinding,
   type OrcaDeliveryMode,
   type OrcaDiffDisposition,
-  type OrcaQueueMessageRecord,
-  type OrcaReportRecord,
   type OrcaReportStatusHint,
   type OrcaSavedTeamMemberSpec,
   type OrcaSavedTeamRecord,
@@ -979,11 +977,15 @@ export function createOrcaCoordinatorService(opts: OrcaCoordinatorServiceOptions
           const errMsg = err instanceof Error ? err.message : String(err);
           // Reverse idempotent compensation (SVC-06)
           if (createdSessionId && runtime.deleteWorkerSession) {
-            await runtime.deleteWorkerSession(ctx, createdSessionId).catch(() => {});
+            await runtime.deleteWorkerSession(ctx, createdSessionId).catch((cleanupErr) => {
+              console.warn('[orca-coordinator] Failed to compensate worker session:', cleanupErr);
+            });
             sagaSteps.push({ step: 'compensate_delete_session', status: 'done', ref: createdSessionId });
           }
           if (createdWorktree && runtime.removeWorktree) {
-            await runtime.removeWorktree(ctx, { worktreeId: createdWorktree.id, deleteBranch: true }).catch(() => {});
+            await runtime.removeWorktree(ctx, { worktreeId: createdWorktree.id, deleteBranch: true }).catch((cleanupErr) => {
+              console.warn('[orca-coordinator] Failed to compensate worker worktree:', cleanupErr);
+            });
             sagaSteps.push({ step: 'compensate_remove_worktree', status: 'done', ref: createdWorktree.id });
           }
           repository.recordSaga({
