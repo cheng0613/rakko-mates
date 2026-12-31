@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Check, ICON_STROKE, User } from '@rakko/design-system/icons';
 import type {
   HumanGateDecision,
   WorkflowGateEvidence,
@@ -96,8 +97,11 @@ export function GateEvidenceCard({
           <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>指派审批人：</span>
           {resolvedApprovers.map((ap) => (
             <span key={ap.slug} className="rk-pill">
-              👤 {ap.displayName} (@{ap.slug}
-              {ap.title ? ` · ${ap.title}` : ''})
+              <User size={12} strokeWidth={ICON_STROKE} />
+              <span>
+                {ap.displayName} (@{ap.slug}
+                {ap.title ? ` · ${ap.title}` : ''})
+              </span>
             </span>
           ))}
         </div>
@@ -235,7 +239,8 @@ export function GateEvidenceCard({
           disabled={busy}
           onClick={() => onDecision('approve')}
         >
-          ✓ 审批通过
+          <Check size={13} strokeWidth={ICON_STROKE} />
+          <span>审批通过</span>
         </button>
         <select
           className="rk-field"

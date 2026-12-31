@@ -1,4 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  AudioWaveform,
+  BarChart3,
+  ChevronDown,
+  ChevronRight,
+  CircleDollarSign,
+  Cpu,
+  Database,
+  Eye,
+  EyeOff,
+  Fish,
+  ICON_STROKE,
+  Info,
+  Keyboard,
+  MoreHorizontal,
+  Network,
+  Palette,
+  Plug,
+  Plus,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+} from '@rakko/design-system/icons';
 import type { DesktopBootstrap, WorkspaceStorageOverview } from '@rakko/contracts';
 import { DesktopSettingsPanel } from './components/DesktopSettingsPanel.js';
 import { StorageSettingsPanel } from './components/StorageSettingsPanel.js';
@@ -146,111 +171,38 @@ function inferVendorClient(modelId: string): string {
 function renderNavIcon(id: SettingsSectionId) {
   switch (id) {
     case 'general':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <line x1="4" y1="6" x2="20" y2="6" />
-          <circle cx="9" cy="6" r="2" fill="var(--surface)" />
-          <line x1="4" y1="12" x2="20" y2="12" />
-          <circle cx="15" cy="12" r="2" fill="var(--surface)" />
-          <line x1="4" y1="18" x2="20" y2="18" />
-          <circle cx="10" cy="18" r="2" fill="var(--surface)" />
-        </svg>
-      );
+      return <SlidersHorizontal size={15} strokeWidth={ICON_STROKE} />;
     case 'appearance':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <circle cx="12" cy="12" r="9" />
-          <circle cx="9" cy="9.5" r="1" fill="currentColor" />
-          <circle cx="14.5" cy="8.5" r="1" fill="currentColor" />
-          <circle cx="16" cy="13.5" r="1" fill="currentColor" />
-          <path d="M12 21a3 3 0 0 1 0-6" />
-        </svg>
-      );
+      return <Palette size={15} strokeWidth={ICON_STROKE} />;
     case 'personalize':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z" />
-          <path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z" />
-        </svg>
-      );
+      return <Sparkles size={15} strokeWidth={ICON_STROKE} />;
     case 'providers':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="6.5" r="3" />
-          <circle cx="6.5" cy="16.5" r="3" />
-          <circle cx="17.5" cy="16.5" r="3" />
-          <path d="M10.4 9.1 8 13.9m5.6-4.8 2.4 4.8m-6.5 2.6h5" />
-        </svg>
-      );
+      return <Network size={15} strokeWidth={ICON_STROKE} />;
     case 'billing':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <circle cx="12" cy="12" r="9" />
-          <path d="M14.5 9.2c-.5-.8-1.4-1.2-2.5-1.2-1.5 0-2.5.8-2.5 1.9 0 1.2 1 1.7 2.6 2 1.7.3 2.7.9 2.7 2.1 0 1.2-1.1 2-2.7 2-1.2 0-2.2-.5-2.8-1.3M12 6.5v11" />
-        </svg>
-      );
+      return <CircleDollarSign size={15} strokeWidth={ICON_STROKE} />;
     case 'usage':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <path d="M4 20h16M7 16v-5M12 16V7M17 16v-8" />
-        </svg>
-      );
+      return <BarChart3 size={15} strokeWidth={ICON_STROKE} />;
     case 'shortcuts':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <rect x="3" y="6" width="18" height="12" rx="2.5" />
-          <path d="M7 10h.01M11 10h.01M15 10h.01M17 10h.01M8 14h8" />
-        </svg>
-      );
+      return <Keyboard size={15} strokeWidth={ICON_STROKE} />;
     case 'storage':
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <ellipse cx="12" cy="6.5" rx="7.5" ry="3" />
-          <path d="M4.5 6.5v5c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-5" />
-          <path d="M4.5 11.5v5c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-5" />
-        </svg>
-      );
+      return <Database size={15} strokeWidth={ICON_STROKE} />;
     default:
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-          <circle cx="12" cy="12" r="9" />
-          <line x1="12" y1="11" x2="12" y2="16" />
-          <circle cx="12" cy="8" r="0.8" fill="currentColor" />
-        </svg>
-      );
+      return <Info size={15} strokeWidth={ICON_STROKE} />;
   }
 }
 
 function renderVendorGlyph(vendor: string) {
   const lower = vendor.toLowerCase();
   if (lower.includes('深度求索') || lower.includes('deepseek')) {
-    return (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M3 14c2.5-5 7-7 12-5 2.5 1 4.2 3 5.5 5-2 2.8-5.5 4.5-9.5 4.5-3.6 0-6.5-1.7-8-4.5Z" />
-        <circle cx="14.5" cy="12.5" r="1" fill="currentColor" />
-      </svg>
-    );
+    return <Fish size={15} strokeWidth={ICON_STROKE} />;
   }
   if (lower.includes('minimax')) {
-    return (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-        <path d="M4 15V9m3 8V7m3 11V6m3 11V7m3 9V8m3 6v-4" />
-      </svg>
-    );
+    return <AudioWaveform size={15} strokeWidth={ICON_STROKE} />;
   }
   if (lower.includes('google') || lower.includes('anthropic')) {
-    return (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z" />
-      </svg>
-    );
+    return <Sparkles size={15} strokeWidth={ICON_STROKE} />;
   }
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-      <circle cx="12" cy="12" r="7" />
-      <circle cx="12" cy="12" r="2.2" />
-    </svg>
-  );
+  return <Cpu size={15} strokeWidth={ICON_STROKE} />;
 }
 
 interface ProviderModalDraft {
@@ -895,17 +847,12 @@ export function SettingsView({
       {/* Left Cindy Settings Sidebar */}
       <aside className="rk-settings-sb">
         <button type="button" className="rk-settings-back" onClick={onBack}>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M19 12H5m6-6-6 6 6 6" />
-          </svg>
+          <ArrowLeft size={15} strokeWidth={ICON_STROKE} />
           <span>设置</span>
         </button>
 
         <div className="rk-settings-search">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-            <circle cx="11" cy="11" r="7" />
-            <path d="m20 20-3.5-3.5" />
-          </svg>
+          <Search size={13} strokeWidth={ICON_STROKE} />
           <input
             value={navQuery}
             onChange={(e) => setNavQuery(e.target.value)}
@@ -1007,10 +954,7 @@ export function SettingsView({
                       className={`rk-mp-route-btn${selectedTarget === 'routing' ? ' active' : ''}`}
                       onClick={() => setSelectedTarget('routing')}
                     >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M12 3l1.8 4.4L18.2 9.2l-4.4 1.8L12 15.4l-1.8-4.4-4.4-1.8 4.4-1.8L12 3z" />
-                        <path d="M18.5 14.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z" />
-                      </svg>
+                      <Sparkles size={15} strokeWidth={ICON_STROKE} />
                       <span>智能路由</span>
                     </button>
                   </div>
@@ -1069,17 +1013,11 @@ export function SettingsView({
                           className="rk-mp-disabled-toggle tabular-nums"
                           onClick={() => setDisabledExpanded((v) => !v)}
                         >
-                          <svg
-                            width="11"
-                            height="11"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
+                          <ChevronRight
+                            size={12}
+                            strokeWidth={ICON_STROKE}
                             style={{ transform: disabledExpanded ? 'rotate(90deg)' : 'none', transition: 'transform 120ms ease' }}
-                          >
-                            <path d="m9 6 6 6-6 6" />
-                          </svg>
+                          />
                           <span>已停用 {disabledProviders.length}</span>
                         </button>
                         {disabledExpanded &&
@@ -1109,9 +1047,7 @@ export function SettingsView({
 
                   <div className="rk-mp-rail-foot">
                     <button type="button" className="rk-mp-add-btn" disabled={!connected} onClick={openCreateModal}>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                        <path d="M12 5v14M5 12h14" />
-                      </svg>
+                      <Plus size={14} strokeWidth={ICON_STROKE} />
                       <span>添加供应商</span>
                     </button>
                   </div>
@@ -1124,9 +1060,7 @@ export function SettingsView({
                       <div className="rk-mp-detail-head">
                         <div className="rk-mp-head-left">
                           <div className="rk-mp-monogram lg">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M12 3l1.8 4.4L18.2 9.2l-4.4 1.8L12 15.4l-1.8-4.4-4.4-1.8 4.4-1.8L12 3z" />
-                            </svg>
+                            <Sparkles size={16} strokeWidth={ICON_STROKE} />
                           </div>
                           <div>
                             <div className="rk-mp-detail-name">智能路由</div>
@@ -1230,11 +1164,7 @@ export function SettingsView({
                                   aria-label="更多操作"
                                   onClick={() => setMoreMenuOpen((v) => !v)}
                                 >
-                                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                                    <circle cx="5.5" cy="12" r="1.5" />
-                                    <circle cx="12" cy="12" r="1.5" />
-                                    <circle cx="18.5" cy="12" r="1.5" />
-                                  </svg>
+                                  <MoreHorizontal size={15} strokeWidth={ICON_STROKE} />
                                 </button>
                                 {moreMenuOpen && (
                                   <div className="rk-mp-dropdown" role="menu">
@@ -1320,19 +1250,11 @@ export function SettingsView({
                               disabled={!connected || fetchingProviderModels}
                               onClick={() => void handleRefreshSelectedModels()}
                             >
-                              <svg
-                                width="14"
-                                height="14"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="1.9"
-                                strokeLinecap="round"
+                              <RefreshCw
+                                size={14}
+                                strokeWidth={ICON_STROKE}
                                 className={fetchingProviderModels ? 'rk-spin' : ''}
-                              >
-                                <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
-                                <path d="M21 3v5h-5" />
-                              </svg>
+                              />
                             </button>
                             <button
                               type="button"
@@ -1340,9 +1262,7 @@ export function SettingsView({
                               onClick={() => setGroupByVendor((v) => !v)}
                             >
                               <span>{groupByVendor ? '按厂商分组' : '平铺列表'}</span>
-                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                                <path d="m6 9 6 6 6-6" />
-                              </svg>
+                              <ChevronDown size={12} strokeWidth={ICON_STROKE} />
                             </button>
                             {!selectedProvider.isEnvDefault && (
                               <div className="rk-mp-menu-anchor" ref={manageMenuRef}>
@@ -1352,9 +1272,7 @@ export function SettingsView({
                                   onClick={() => setManageMenuOpen((v) => !v)}
                                 >
                                   <span>管理</span>
-                                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                                    <path d="m6 9 6 6 6-6" />
-                                  </svg>
+                                  <ChevronDown size={12} strokeWidth={ICON_STROKE} />
                                 </button>
                                 {manageMenuOpen && (
                                   <div className="rk-mp-dropdown" role="menu">
@@ -1452,10 +1370,7 @@ export function SettingsView({
                             ))}
                           </div>
                           <div className="rk-mp-model-search">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                              <circle cx="11" cy="11" r="7" />
-                              <path d="m20 20-3.5-3.5" />
-                            </svg>
+                            <Search size={13} strokeWidth={ICON_STROKE} />
                             <input
                               value={modelSearch}
                               onChange={(e) => setModelSearch(e.target.value)}
@@ -1502,20 +1417,14 @@ export function SettingsView({
                                         }))
                                       }
                                     >
-                                      <svg
-                                        width="11"
-                                        height="11"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        strokeWidth="2"
+                                      <ChevronDown
+                                        size={12}
+                                        strokeWidth={ICON_STROKE}
                                         style={{
                                           transform: collapsed ? 'rotate(-90deg)' : 'none',
                                           transition: 'transform 120ms ease',
                                         }}
-                                      >
-                                        <path d="m6 9 6 6 6-6" />
-                                      </svg>
+                                      />
                                       <span>{group.vendor}</span>
                                       <span className="rk-mp-vendor-count">{group.items.length}</span>
                                     </button>
@@ -1557,12 +1466,7 @@ export function SettingsView({
                                                   title="调整模型参数"
                                                   onClick={() => setEditingModelId(isEditing ? null : m.id)}
                                                 >
-                                                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                                                    <line x1="4" y1="8" x2="20" y2="8" />
-                                                    <circle cx="9" cy="8" r="2" fill="var(--surface-elevated)" />
-                                                    <line x1="4" y1="16" x2="20" y2="16" />
-                                                    <circle cx="15" cy="16" r="2" fill="var(--surface-elevated)" />
-                                                  </svg>
+                                                  <SlidersHorizontal size={13} strokeWidth={ICON_STROKE} />
                                                 </button>
                                               )}
                                               <button
@@ -1661,10 +1565,7 @@ export function SettingsView({
           <div className="rk-mp-modal">
             <div className="rk-mp-modal-head">
               <div className="rk-mp-modal-title-row">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M12 3l1.8 4.4L18.2 9.2l-4.4 1.8L12 15.4l-1.8-4.4-4.4-1.8 4.4-1.8L12 3z" />
-                  <path d="M19 15l.7 1.7 1.7.7-1.7.7-.7 1.7-.7-1.7-1.7-.7 1.7-.7.7-1.7z" />
-                </svg>
+                <Sparkles size={17} strokeWidth={ICON_STROKE} />
                 <h2>{modalDraft.mode === 'create' ? '添加自定义供应商' : '编辑自定义供应商'}</h2>
               </div>
               <p>配置与 OpenAI / Anthropic 兼容的供应商。</p>
@@ -1712,15 +1613,9 @@ export function SettingsView({
                     onClick={() => setShowApiKey((v) => !v)}
                   >
                     {showApiKey ? (
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                        <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
-                        <circle cx="12" cy="12" r="3" />
-                      </svg>
+                      <Eye size={15} strokeWidth={ICON_STROKE} />
                     ) : (
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                        <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 7 11 7a21.8 21.8 0 0 1-3.22 4.35" />
-                        <line x1="1" y1="1" x2="23" y2="23" />
-                      </svg>
+                      <EyeOff size={15} strokeWidth={ICON_STROKE} />
                     )}
                   </button>
                 </div>
@@ -1741,19 +1636,7 @@ export function SettingsView({
                   disabled={modalFetchBusy || !connected}
                   onClick={() => void handleModalFetchModels()}
                 >
-                  <svg
-                    width="13"
-                    height="13"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.9"
-                    strokeLinecap="round"
-                    className={modalFetchBusy ? 'rk-spin' : ''}
-                  >
-                    <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
-                    <path d="M21 3v5h-5" />
-                  </svg>
+                  <RefreshCw size={13} strokeWidth={ICON_STROKE} className={modalFetchBusy ? 'rk-spin' : ''} />
                   <span>{modalFetchBusy ? '获取中…' : '获取并选择模型'}</span>
                 </button>
               </div>
@@ -1850,17 +1733,11 @@ export function SettingsView({
                 className="rk-mp-collapse-trigger"
                 onClick={() => setModalManualOpen((v) => !v)}
               >
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
+                <ChevronDown
+                  size={13}
+                  strokeWidth={ICON_STROKE}
                   style={{ transform: modalManualOpen ? 'none' : 'rotate(-90deg)', transition: 'transform 120ms ease' }}
-                >
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                />
                 <span>手动添加模型</span>
               </button>
               {modalManualOpen && (
@@ -1921,17 +1798,11 @@ export function SettingsView({
                 className="rk-mp-collapse-trigger"
                 onClick={() => setModalAdvOpen((v) => !v)}
               >
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
+                <ChevronDown
+                  size={13}
+                  strokeWidth={ICON_STROKE}
                   style={{ transform: modalAdvOpen ? 'none' : 'rotate(-90deg)', transition: 'transform 120ms ease' }}
-                >
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                />
                 <span>高级连接设置</span>
               </button>
               {modalAdvOpen && (
@@ -1997,9 +1868,7 @@ export function SettingsView({
                   disabled={modalTestBusy || !connected}
                   onClick={() => void handleModalTestConnection()}
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M12 22v-5M9 8V2m6 6V2M7 8h10v4a5 5 0 0 1-10 0V8z" />
-                  </svg>
+                  <Plug size={13} strokeWidth={ICON_STROKE} />
                   <span>{modalTestBusy ? '测试中…' : '测试连接'}</span>
                 </button>
                 <div className="rk-mp-modal-hint">测试会发送简短生成请求，可能产生少量费用。</div>

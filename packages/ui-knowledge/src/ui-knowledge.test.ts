@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { WikiGraphSnapshot, WikiPageRecord, WorkflowRecord } from '@rakko/contracts';
 import {
+  DocumentDetailView,
+  KnowledgeHubView,
+  ProjectKnowledgeRail,
   UI_KNOWLEDGE_MANIFEST,
+  WikiMarkdownEditor,
   computeNodeNeighborhood,
   computeSopNodeContextSummary,
   mergeGraphWithWorkflows,
+  parseCsvPreview,
 } from './index.js';
 
 describe('@rakko/ui-knowledge graph & workflow context projection', () => {
@@ -156,5 +161,28 @@ describe('@rakko/ui-knowledge graph & workflow context projection', () => {
     );
     expect(proj.estimatedTokensTiered).toBeLessThan(proj.estimatedTokensLegacy);
     expect(proj.savedPercent).toBeGreaterThan(0);
+  });
+
+  it('B2.10: exports CodeMirror editor, detail view, copilot rail, and parses CSV raw previews safely', () => {
+    expect(typeof KnowledgeHubView).toBe('function');
+    expect(typeof DocumentDetailView).toBe('function');
+    expect(typeof WikiMarkdownEditor).toBe('function');
+    expect(typeof ProjectKnowledgeRail).toBe('function');
+
+    const csv = [
+      'order_id,channel,note',
+      'ORD-1,stripe,"fee, rounded"',
+      'ORD-2,adyen,"ok ""verified"""',
+      'ORD-3,stripe,clean',
+    ].join('\n');
+    const parsed = parseCsvPreview(csv, 2);
+    expect(parsed).toEqual({
+      headers: ['order_id', 'channel', 'note'],
+      rows: [
+        ['ORD-1', 'stripe', 'fee, rounded'],
+        ['ORD-2', 'adyen', 'ok "verified"'],
+      ],
+    });
+    expect(parseCsvPreview('single-column-only')).toBeNull();
   });
 });

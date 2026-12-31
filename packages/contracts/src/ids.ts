@@ -45,6 +45,7 @@ export const ID_PREFIXES = {
   wikiLog: 'wlg_',
   wikiRevision: 'wrv_',
   contextSnapshot: 'csn_',
+  knowledgeVault: 'kvl_',
 } as const;
 
 export type IdEntity = keyof typeof ID_PREFIXES;

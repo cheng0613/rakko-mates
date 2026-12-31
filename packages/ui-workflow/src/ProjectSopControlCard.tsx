@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ICON_STROKE, Play, Square } from '@rakko/design-system/icons';
 import type {
   HumanGateDecision,
   WorkflowGateEvidence,
@@ -162,6 +163,7 @@ export interface ProjectSopControlCardProps {
   projectName?: string;
   workingDir: string;
   focusRunId?: string;
+  variant?: 'dock' | 'rail';
   invokeRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   subscribeWorkflowRun?: (runId: string, onEvent: (ev: StreamEventMessage) => void) => () => void;
   subscribeSession?: (sessionId: string, afterSeq: number, onEvent: (ev: StreamEventMessage) => void) => () => void;
@@ -181,6 +183,7 @@ export function ProjectSopControlCard({
   projectName,
   workingDir,
   focusRunId,
+  variant = 'dock',
   invokeRpc,
   subscribeWorkflowRun,
   subscribeSession,
@@ -189,6 +192,7 @@ export function ProjectSopControlCard({
   onOpenPreviewUrl,
   onNotify,
 }: ProjectSopControlCardProps) {
+  const isRail = variant === 'rail';
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [runs, setRuns] = useState<WorkflowRunRecord[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
@@ -197,7 +201,7 @@ export function ProjectSopControlCard({
   const [loadingEvidence, setLoadingEvidence] = useState(false);
   const [gateComment, setGateComment] = useState('');
   const [rejectTargetId, setRejectTargetId] = useState('');
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(isRail);
   const [busy, setBusy] = useState(false);
 
   const loadEvidence = useCallback(
@@ -272,9 +276,9 @@ export function ProjectSopControlCard({
     setSelectedRunId('');
     setDetail(null);
     setEvidence(null);
-    setExpanded(false);
+    setExpanded(isRail);
     void refreshProjectRuns();
-  }, [projectId]);
+  }, [projectId, isRail]);
 
   useEffect(() => {
     if (!focusRunId || !connected) return;
@@ -393,7 +397,10 @@ export function ProjectSopControlCard({
   if (!projectId || runs.length === 0) return null;
 
   return (
-    <section className="rk-proj-sop-dock" aria-label="项目 SOP 总控台">
+    <section
+      className={`rk-proj-sop-dock${isRail ? ' rail-mode' : ''}`}
+      aria-label="项目 SOP 运行总控"
+    >
       <div className="rk-proj-sop-dock-head">
         <button
           type="button"
@@ -401,28 +408,26 @@ export function ProjectSopControlCard({
           onClick={() => setExpanded((v) => !v)}
         >
           <span className="rk-proj-sop-dock-title">
-            项目 SOP 总控
-            {projectName ? ` · ${projectName}` : ''}
+            {isRail ? '最近运行' : `项目 SOP 总控${projectName ? ` · ${projectName}` : ''}`}
           </span>
           {runningCount > 0 && <span className="rk-pill-warn tabular-nums">运行中 {runningCount}</span>}
           {waitingCount > 0 && <span className="rk-pill-warn tabular-nums">待审批 {waitingCount}</span>}
           {runningCount === 0 && waitingCount === 0 && (
-            <span className="rk-pill tabular-nums">
-              {runs.length > 0 ? `最近 ${runs.length} 次运行` : `${workflows.length} 条可用流程 · 聊天框输入 @slug 触发`}
-            </span>
+            <span className="rk-pill tabular-nums">{runs.length} 次</span>
           )}
         </button>
 
         <div className="rk-capsules">
           {detail?.run.status === 'running' && (
             <button type="button" className="rk-btn-danger" disabled={busy} onClick={() => void handleStopRun()}>
-              ■ 停止运行
+              <Square size={11} strokeWidth={ICON_STROKE} fill="currentColor" />
+              <span>停止</span>
             </button>
           )}
           <button type="button" className="rk-btn-ghost-sm" onClick={() => void refreshProjectRuns()}>
             刷新
           </button>
-          {onOpenWorkflowCanvas && (
+          {!isRail && onOpenWorkflowCanvas && (
             <button
               type="button"
               className="rk-btn-ghost-sm"
@@ -457,7 +462,7 @@ export function ProjectSopControlCard({
                 </button>
               ))}
             </div>
-            {workflows.length > 0 && (
+            {!isRail && workflows.length > 0 && (
               <div className="rk-capsules">
                 {workflows.slice(0, 3).map((wf) => (
                   <button
@@ -468,7 +473,8 @@ export function ProjectSopControlCard({
                     title={`立即在项目主控启动 @${wf.slug}`}
                     onClick={() => void handleQuickRun(wf)}
                   >
-                    ▶ @{wf.slug}
+                    <Play size={11} strokeWidth={ICON_STROKE} />
+                    <span>@{wf.slug}</span>
                   </button>
                 ))}
               </div>
@@ -562,7 +568,7 @@ export function ProjectSopControlCard({
             </div>
           ) : (
             <div className="rk-sb-empty-hint">
-              当前项目暂无 SOP 运行记录。点击上方「▶ @slug」或在下方对话框输入 <code>@sop-slug 你的需求</code>，所有节点状态将统一汇总在此管控。
+              当前项目暂无 SOP 运行记录。点击上方「@slug」或在下方对话框输入 <code>@sop-slug 你的需求</code>，所有节点状态将统一汇总在此管控。
             </div>
           )}
         </div>

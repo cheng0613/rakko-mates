@@ -1,4 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FolderPlus,
+  GitBranch,
+  ICON_STROKE,
+  Laptop,
+  MessageSquare,
+  RefreshCw,
+  Search,
+} from '@rakko/design-system/icons';
 import type {
   GitWorkspaceInspection,
   ProjectDeploymentTarget,
@@ -193,7 +206,12 @@ export function NewTaskContextBar({
       return <div className="rk-wt-sync muted">正在检查仓库与分支状态…</div>;
     }
     if (newProjectMode && (!gitInspection || !gitInspection.isGit)) {
-      return <div className="rk-wt-sync ok">✓ 新建项目将自动初始化 Git（默认分支 main）并应用所选策略</div>;
+      return (
+        <div className="rk-wt-sync ok">
+          <Check size={12} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+          <span>新建项目将自动初始化 Git（默认分支 main）并应用所选策略</span>
+        </div>
+      );
     }
     if (!gitInspection || !gitInspection.isGit) {
       return <div className="rk-wt-sync muted">当前目录不是 Git 仓库，将直接在项目目录运行</div>;
@@ -202,7 +220,12 @@ export function NewTaskContextBar({
       gitInspection.defaultRemoteRef && selectedBaseRef === gitInspection.defaultRemoteRef,
     );
     if (usingRemoteRef || gitInspection.syncStatus === 'up_to_date') {
-      return <div className="rk-wt-sync ok">✓ 已选用云端最新版本，无需额外同步</div>;
+      return (
+        <div className="rk-wt-sync ok">
+          <Check size={12} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+          <span>已选用云端最新版本，无需额外同步</span>
+        </div>
+      );
     }
     if (gitInspection.syncStatus === 'behind') {
       return (
@@ -241,14 +264,9 @@ export function NewTaskContextBar({
           title="选择任务运行设备"
           onClick={() => setOpenMenu((m) => (m === 'device' ? null : 'device'))}
         >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="2" y="4" width="20" height="13" rx="2" />
-            <path d="M2 20h20" />
-          </svg>
+          <Laptop size={13} strokeWidth={ICON_STROKE} />
           <span>本机</span>
-          <svg className="rk-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
+          <ChevronDown size={12} strokeWidth={ICON_STROKE} className="rk-pill-chev" />
         </button>
 
         {openMenu === 'device' && (
@@ -260,18 +278,13 @@ export function NewTaskContextBar({
               onClick={() => setOpenMenu(null)}
             >
               <span className="rk-ctx-device-ic">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="2" y="4" width="20" height="13" rx="2" />
-                  <path d="M2 20h20" />
-                </svg>
+                <Laptop size={16} strokeWidth={ICON_STROKE} />
               </span>
               <span className="rk-ctx-device-text">
                 <span className="rk-ctx-device-title">本机</span>
                 <span className="rk-ctx-device-sub">在这台电脑上运行</span>
               </span>
-              <svg className="rk-ctx-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
+              <Check size={15} strokeWidth={2} className="rk-ctx-check" />
             </button>
             <div className="rk-ctx-divider" />
             <button
@@ -281,10 +294,7 @@ export function NewTaskContextBar({
               title="远端设备与云端执行节点将在 Stage D 开放"
             >
               <span className="rk-ctx-device-ic">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="2" y="4" width="20" height="13" rx="2" />
-                  <path d="M2 20h20" />
-                </svg>
+                <Laptop size={16} strokeWidth={ICON_STROKE} />
               </span>
               <span className="rk-ctx-device-text">
                 <span className="rk-ctx-device-title">
@@ -317,25 +327,18 @@ export function NewTaskContextBar({
             </>
           ) : newProjectMode ? (
             <>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                <path d="M12 11v6M9 14h6" />
-              </svg>
+              <FolderPlus size={13} strokeWidth={ICON_STROKE} />
               <span className="rk-truncate" style={{ maxWidth: 140 }}>
                 {newProjectName.trim() || '新建项目'}
               </span>
             </>
           ) : (
             <>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-              </svg>
+              <MessageSquare size={13} strokeWidth={ICON_STROKE} />
               <span>对话</span>
             </>
           )}
-          <svg className="rk-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
+          <ChevronDown size={12} strokeWidth={ICON_STROKE} className="rk-pill-chev" />
         </button>
 
         {openMenu === 'project' && (
@@ -350,15 +353,11 @@ export function NewTaskContextBar({
               }}
             >
               <span className="rk-ctx-chat-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                </svg>
+                <MessageSquare size={16} strokeWidth={ICON_STROKE} />
                 <span>对话</span>
               </span>
               {!selectedProject && !newProjectMode && (
-                <svg className="rk-ctx-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
+                <Check size={14} strokeWidth={2} className="rk-ctx-check" />
               )}
             </button>
 
@@ -387,10 +386,7 @@ export function NewTaskContextBar({
             </div>
 
             <div className="rk-ctx-search">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                <circle cx="11" cy="11" r="7" />
-                <path d="m20 20-3.5-3.5" />
-              </svg>
+              <Search size={14} strokeWidth={ICON_STROKE} />
               <input
                 autoFocus
                 value={projectSearch}
@@ -439,11 +435,7 @@ export function NewTaskContextBar({
                           {remote && p.repoUrl ? p.repoUrl : p.rootPath}
                         </span>
                       </span>
-                      {active && (
-                        <svg className="rk-ctx-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
-                      )}
+                      {active && <Check size={14} strokeWidth={2} className="rk-ctx-check" />}
                     </button>
                   );
                 })
@@ -459,10 +451,7 @@ export function NewTaskContextBar({
                 onOpenNewProject();
               }}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                <path d="M12 11v6M9 14h6" />
-              </svg>
+              <FolderPlus size={16} strokeWidth={ICON_STROKE} />
               <span>新建项目</span>
             </button>
           </div>
@@ -478,21 +467,14 @@ export function NewTaskContextBar({
             title="配置任务工作区、Worktree 模式与起点分支"
             onClick={() => setOpenMenu((m) => (m === 'worktree' ? null : 'worktree'))}
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="6" y1="3" x2="6" y2="15" />
-              <circle cx="18" cy="6" r="3" />
-              <circle cx="6" cy="18" r="3" />
-              <path d="M18 9a9 9 0 0 1-9 9" />
-            </svg>
+            <GitBranch size={13} strokeWidth={ICON_STROKE} />
             <span className="rk-truncate" style={{ maxWidth: 136 }}>
               {effectiveBranchLabel}
             </span>
             <span className="rk-wt-pill-sep" aria-hidden="true" />
             <span className={`rk-wt-pill-dot${worktreeEnabled ? ' on' : ''}`} aria-hidden="true" />
             <span className="rk-wt-pill-mode">{worktreeEnabled ? 'worktree' : '主目录'}</span>
-            <svg className="rk-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m6 9 6 6 6-6" />
-            </svg>
+            <ChevronDown size={12} strokeWidth={ICON_STROKE} className="rk-pill-chev" />
           </button>
 
           {openMenu === 'worktree' && (
@@ -508,10 +490,7 @@ export function NewTaskContextBar({
                       disabled={gitFetching}
                       onClick={() => void onFetchGitRemote()}
                     >
-                      <svg className={gitFetching ? 'rk-spin' : undefined} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                        <polyline points="21 3 21 9 15 9" />
-                      </svg>
+                      <RefreshCw size={13} strokeWidth={ICON_STROKE} className={gitFetching ? 'rk-spin' : undefined} />
                       <span>{gitFetching ? '检查中…' : '检查更新'}</span>
                     </button>
                   )}
@@ -626,17 +605,11 @@ export function NewTaskContextBar({
                   className="rk-wt-disclosure"
                   onClick={() => setModesHelpOpen((v) => !v)}
                 >
-                  <svg
-                    width="11"
-                    height="11"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.1"
+                  <ChevronRight
+                    size={12}
+                    strokeWidth={ICON_STROKE}
                     style={{ transform: modesHelpOpen ? 'rotate(90deg)' : undefined, transition: 'transform 140ms ease' }}
-                  >
-                    <polyline points="9 6 15 12 9 18" />
-                  </svg>
+                  />
                   <span>三种模式有什么区别？</span>
                 </button>
                 {modesHelpOpen && (
@@ -665,10 +638,7 @@ export function NewTaskContextBar({
                   <div className="rk-ctx-divider" />
                   <div className="rk-wt-branches-wrap">
                     <div className="rk-ctx-search">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                        <circle cx="11" cy="11" r="7" />
-                        <path d="m20 20-3.5-3.5" />
-                      </svg>
+                      <Search size={14} strokeWidth={ICON_STROKE} />
                       <input
                         value={branchSearch}
                         onChange={(e) => setBranchSearch(e.target.value)}
@@ -713,11 +683,7 @@ export function NewTaskContextBar({
                                     )}
                                   </div>
                                 </div>
-                                {active && (
-                                  <svg className="rk-ctx-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                                    <polyline points="20 6 9 17 4 12" />
-                                  </svg>
-                                )}
+                                {active && <Check size={14} strokeWidth={2} className="rk-ctx-check" />}
                               </button>
                             );
                           })}
@@ -753,11 +719,7 @@ export function NewTaskContextBar({
                                     <div className="rk-wt-branch-sub">基于云端最新代码开始</div>
                                   )}
                                 </div>
-                                {active && (
-                                  <svg className="rk-ctx-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                                    <polyline points="20 6 9 17 4 12" />
-                                  </svg>
-                                )}
+                                {active && <Check size={14} strokeWidth={2} className="rk-ctx-check" />}
                               </button>
                             );
                           })}
@@ -790,11 +752,7 @@ export function NewTaskContextBar({
                                     {lb.isCurrent && <span className="rk-wt-inline-tag">当前</span>}
                                   </div>
                                 </div>
-                                {active && (
-                                  <svg className="rk-ctx-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                                    <polyline points="20 6 9 17 4 12" />
-                                  </svg>
-                                )}
+                                {active && <Check size={14} strokeWidth={2} className="rk-ctx-check" />}
                               </button>
                             );
                           })}
@@ -818,10 +776,7 @@ export function NewTaskContextBar({
                 className="rk-wt-guide-foot"
                 onClick={() => setGuideOpen((v) => !v)}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
-                  <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
-                </svg>
+                <BookOpen size={14} strokeWidth={ICON_STROKE} />
                 <span>不熟悉分支与 worktree? 30 秒图解</span>
               </button>
               {guideOpen && (

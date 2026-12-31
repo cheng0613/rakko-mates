@@ -8,6 +8,7 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^6.0.1",
     "@rakko/contracts": "workspace:*",
     "@rakko/design-system": "workspace:*",
     "@rakko/ui-app-hosting": "workspace:*",

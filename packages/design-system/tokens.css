@@ -19,17 +19,17 @@
 
   --line-height-tight: 1.25;
   --line-height-base: 1.55;
-  --line-height-prose: 1.68;
+  --line-height-prose: 1.72;
 
   --size-topbar-h: 44px;
-  --size-sidebar-w: 280px;
-  --size-sidebar-min: 210px;
-  --size-sidebar-max: 380px;
+  --size-sidebar-w: 308px;
+  --size-sidebar-min: 230px;
+  --size-sidebar-max: 420px;
   --size-sidebar-mini: 64px;
   --size-rp-w: 360px;
   --size-rp-min: 300px;
   --size-rp-max: 780px;
-  --size-chat-col-max: 740px;
+  --size-chat-col-max: 768px;
   --size-page-col-max: 920px;
   --size-scrubber-w: 44px;
   --size-flyout-w: 288px;
@@ -80,36 +80,37 @@
 
 :root,
 [data-theme='light'] {
-  --surface: #FAFAFA;
-  --surface-subtle: #F0F0F1;
-  --surface-panel: #F4F5F6;
+  --surface: #FFFFFF;
+  --surface-subtle: #F7F7F7;
+  --surface-panel: #FAFAFA;
   --surface-elevated: #FFFFFF;
-  --surface-hover: #E5E5E6;
-  --surface-selected: #FFFFFF;
-  --surface-code: #ECECED;
-  --surface-chip: #EAEAEB;
-  --border-default: #DBDBDC;
-  --border-subtle: #E7E7E8;
-  --border-strong: #C7C7C9;
+  --surface-hover: #EFEFEF;
+  --surface-selected: #EBEBEC;
+  --surface-code: #F3F3F4;
+  --surface-chip: #F2F2F3;
+  --surface-running-soft: #FCF4F1;
+  --border-default: #E6E6E7;
+  --border-subtle: #F0F0F1;
+  --border-strong: #D4D4D6;
   --border-focus: #4078F2;
-  --text-primary: #383A42;
-  --text-description: #4F525D;
-  --text-secondary: #696C77;
-  --text-tertiary: #8E919C;
-  --text-placeholder: #A0A1A7;
-  --ink-solid: #383A42;
+  --text-primary: #1F2329;
+  --text-description: #454A54;
+  --text-secondary: #666B76;
+  --text-tertiary: #8E939E;
+  --text-placeholder: #A8ADB7;
+  --ink-solid: #1F2329;
   --ink-on-solid: #FFFFFF;
   --accent: #4078F2;
-  --accent-soft: #E8F0FE;
-  --accent-border: #B7CFFB;
-  --status-success: #50A14F;
-  --status-success-soft: #ECF7EC;
-  --status-warning: #C18401;
-  --status-warning-soft: #FDF6E3;
-  --status-warning-border: #F0D999;
-  --status-danger: #E45649;
-  --status-danger-soft: #FDECEC;
-  --running-amber: #C87A19;
+  --accent-soft: #EEF4FF;
+  --accent-border: #C6DAFC;
+  --status-success: #3E9A4E;
+  --status-success-soft: #EDF7EE;
+  --status-warning: #B97808;
+  --status-warning-soft: #FDF7E7;
+  --status-warning-border: #F0DDA8;
+  --status-danger: #DC4C41;
+  --status-danger-soft: #FDEEEC;
+  --running-amber: #C8721E;
   --halo-c1: #0184BC;
   --halo-c2: #4078F2;
   --halo-c3: #A626A4;
@@ -122,15 +123,15 @@
   --tag-blue: #4078F2;
   --tag-purple: #A626A4;
   --tag-terracotta: #0184BC;
-  --shadow-card: 0 1px 2px rgba(56, 58, 66, 0.05), 0 0 0 1px rgba(56, 58, 66, 0.04);
-  --shadow-composer: 0 2px 12px rgba(56, 58, 66, 0.06), 0 1px 2px rgba(56, 58, 66, 0.04);
-  --shadow-menu: 0 14px 36px rgba(56, 58, 66, 0.14), 0 2px 8px rgba(56, 58, 66, 0.07);
-  --tooltip-bg: #383A42;
+  --shadow-card: 0 1px 2px rgba(31, 35, 41, 0.04);
+  --shadow-composer: 0 2px 10px rgba(31, 35, 41, 0.045), 0 1px 2px rgba(31, 35, 41, 0.03);
+  --shadow-menu: 0 12px 32px rgba(31, 35, 41, 0.11), 0 2px 8px rgba(31, 35, 41, 0.06);
+  --tooltip-bg: #24272E;
   --tooltip-fg: #FAFAFA;
   --tooltip-border: rgba(255, 255, 255, 0.08);
-  --shadow-tooltip: 0 8px 22px rgba(56, 58, 66, 0.18), 0 2px 6px rgba(56, 58, 66, 0.10);
-  --scrubber-idle: rgba(56, 58, 66, 0.22);
-  --scrubber-muted: rgba(56, 58, 66, 0.48);
+  --shadow-tooltip: 0 8px 22px rgba(31, 35, 41, 0.16), 0 2px 6px rgba(31, 35, 41, 0.09);
+  --scrubber-idle: rgba(31, 35, 41, 0.20);
+  --scrubber-muted: rgba(31, 35, 41, 0.46);
 }
 
 [data-theme='dark'] {
@@ -142,6 +143,7 @@
   --surface-selected: #323842;
   --surface-code: #21252B;
   --surface-chip: #333842;
+  --surface-running-soft: #322826;
   --border-default: #3A3F4B;
   --border-subtle: #313640;
   --border-strong: #4B5263;
@@ -201,10 +203,13 @@ body,
   height: 100%;
   background: var(--surface);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-family: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Segoe UI Variable', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   font-size: var(--font-size-base);
   line-height: var(--line-height-base);
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 button,
@@ -224,7 +229,7 @@ button {
 }
 
 .font-mono {
-  font-family: 'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: 'JetBrains Mono', 'Cascadia Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 /* Global Cindy Dark-Pill Tooltip (driven 100% by design tokens) */

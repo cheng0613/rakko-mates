@@ -1306,4 +1306,272 @@ process.stdin.on('data', (chunk) => {
       repo.close();
     }
   });
+
+  it('B2.10-1: multi-vault spaces (personal/project/team), strict Worker & cross-user isolation, and unified inbox aggregation', async () => {
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const svc = createKnowledgeMemoryService({ repository: repo });
+    const ctxAlice = makeCtx({ actorUserId: 'usr_alice' });
+    const ctxBob = makeCtx({ workspaceId: ctxAlice.workspaceId, orgId: ctxAlice.orgId, actorUserId: 'usr_bob' });
+    const ctxWorker = makeCtx({
+      workspaceId: ctxAlice.workspaceId,
+      orgId: ctxAlice.orgId,
+      actorUserId: 'usr_alice',
+      orcaRole: 'worker',
+    });
+    try {
+      // 1. Default personal vault lazily created for Alice, and custom personal + readonly team vaults work
+      const initialVaults = await svc.vaultList(ctxAlice);
+      const personalMain = initialVaults.find((v) => v.scope === 'personal');
+      expect(personalMain).toBeDefined();
+      expect(personalMain?.title).toBe('个人知识库');
+      expect((personalMain?.pageCount ?? 0) >= 2).toBe(true);
+
+      const radar = await svc.vaultCreate(ctxAlice, {
+        scope: 'personal',
+        title: 'AI 架构雷达',
+        storageOrigin: 'cloud',
+      });
+      const teamStd = await svc.vaultCreate(ctxAlice, {
+        scope: 'team',
+        title: '研发架构规范库',
+        storageOrigin: 'cloud',
+        readonly: true,
+      });
+
+      // Write private note + uncompiled raw asset into Alice's personal vault
+      await svc.wikiWrite(ctxAlice, {
+        projectId: radar.id,
+        path: 'wiki/concepts/secret-roadmap.md',
+        title: '个人技术规划',
+        summary: '仅本人可见的个人秘密路线图',
+        content: '# 个人技术规划\n\n含私有关键词 ALICESECRET 与 [[missing-page]]。',
+      });
+      const personalAsset = await svc.assetPut(ctxAlice, {
+        projectId: radar.id,
+        name: 'private-notes.md',
+        kind: 'document',
+        mimeType: 'text/markdown',
+        textContent: 'Top secret Alice personal raw asset',
+      });
+      await svc.assetPut(ctxAlice, {
+        projectId: 'prj_billing',
+        name: 'reconcile-sample.csv',
+        kind: 'document',
+        mimeType: 'text/csv',
+        textContent: 'order_id,diff\nORD-1,1',
+      });
+
+      // 2. Strict personal vault isolation: Worker & Bob are hard-blocked (both wiki & raw/ assetGet)
+      await expect(svc.wikiRead(ctxWorker, { projectId: radar.id, path: 'wiki/concepts/secret-roadmap.md' })).rejects.toThrow(
+        /isolated|FORBIDDEN/i,
+      );
+      await expect(svc.assetGet(ctxWorker, { uriOrId: personalAsset.uri })).rejects.toThrow(/isolated|FORBIDDEN/i);
+      await expect(svc.assetGet(ctxBob, { uriOrId: personalAsset.uri })).rejects.toThrow(/another user|FORBIDDEN/i);
+      await expect(svc.wikiWrite(ctxWorker, { projectId: radar.id, path: 'wiki/concepts/hack.md', content: '# x' })).rejects.toThrow(
+        /isolated|FORBIDDEN/i,
+      );
+      await expect(svc.wikiRead(ctxBob, { projectId: radar.id, path: 'wiki/concepts/secret-roadmap.md' })).rejects.toThrow(
+        /another user|FORBIDDEN/i,
+      );
+
+      // Cross-project search must NOT leak Alice's personal vault to Bob or Worker
+      const aliceSearch = await svc.wikiSearchAcrossProjects(ctxAlice, { query: 'ALICESECRET' });
+      expect(aliceSearch.some((h) => h.projectId === radar.id)).toBe(true);
+      const bobSearch = await svc.wikiSearchAcrossProjects(ctxBob, { query: 'ALICESECRET' });
+      expect(bobSearch).toHaveLength(0);
+      const workerSearch = await svc.wikiSearchAcrossProjects(ctxWorker, { query: 'ALICESECRET' });
+      expect(workerSearch).toHaveLength(0);
+
+      // Readonly team vault blocks wikiWrite, but allows updating mountedProjectIds metadata
+      await expect(
+        svc.wikiWrite(ctxAlice, { projectId: teamStd.id, path: 'wiki/concepts/x.md', content: '# no' }),
+      ).rejects.toThrow(/read-only/i);
+      const mounted = await svc.vaultUpdate(ctxAlice, {
+        vaultId: teamStd.id,
+        mountedProjectIds: ['prj_billing'],
+      });
+      expect(mounted.mountedProjectIds).toEqual(['prj_billing']);
+
+      // Project pin lazily upserts project vault preference row
+      const pinnedProj = await svc.vaultUpdate(ctxAlice, {
+        vaultId: 'prj_billing',
+        pinned: true,
+        upsertProjectTitle: '订单结算中台',
+      });
+      expect(pinnedProj.pinned).toBe(true);
+      expect(pinnedProj.scope).toBe('project');
+
+      // 3. Unified Inbox aggregates uncompiled raw/ + broken_link across vaults, respecting personal isolation
+      const aliceInbox = await svc.vaultInboxSummary(ctxAlice, {
+        knownProjects: [{ id: 'prj_billing', name: '订单结算中台', storageOrigin: 'local' }],
+      });
+      expect(aliceInbox.uncompiledRawCount).toBeGreaterThanOrEqual(1);
+      expect(aliceInbox.items.some((i) => i.kind === 'uncompiled_raw' && i.vaultId === 'prj_billing')).toBe(true);
+      expect(aliceInbox.items.some((i) => i.kind === 'broken_link' && i.vaultId === radar.id)).toBe(true);
+
+      const workerInbox = await svc.vaultInboxSummary(ctxWorker, {
+        knownProjects: [{ id: 'prj_billing', name: '订单结算中台', storageOrigin: 'local' }],
+      });
+      expect(workerInbox.items.some((i) => i.vaultId === radar.id)).toBe(false);
+      expect(workerInbox.items.some((i) => i.vaultId === 'prj_billing')).toBe(true);
+
+      // Cannot delete default personal vault, CAN delete custom personal vault
+      await expect(svc.vaultDelete(ctxAlice, { vaultId: personalMain!.id })).rejects.toThrow(/cannot be deleted/i);
+      const delRes = await svc.vaultDelete(ctxAlice, { vaultId: radar.id });
+      expect(delRes.deleted).toBe(true);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it('Wave 1 Security & Integrity: enforces fail-closed personal vault guards across all endpoints and cleans blobs/tables atomically on vaultDelete', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-km-wave1-'));
+    const assetsRootDir = path.join(tmpDir, 'assets');
+    const exportDir = path.join(tmpDir, 'export');
+    const repo = new KnowledgeMemoryRepository(':memory:');
+    const svc = createKnowledgeMemoryService({ repository: repo, assetsRootDir });
+    const ctxAlice = makeCtx({ actorUserId: 'usr_alice_sec' });
+    const ctxBob = makeCtx({ orgId: ctxAlice.orgId, workspaceId: ctxAlice.workspaceId, actorUserId: 'usr_bob_sec' });
+    const ctxWorker = makeCtx({
+      orgId: ctxAlice.orgId,
+      workspaceId: ctxAlice.workspaceId,
+      actorUserId: 'usr_alice_sec',
+      orcaRole: 'worker',
+    });
+    const ctxGuest = makeCtx({
+      orgId: ctxAlice.orgId,
+      workspaceId: ctxAlice.workspaceId,
+      actorUserId: 'usr_alice_sec',
+      channelOrigin: { channel: 'feishu', externalUserId: 'ext_1', verified: false },
+    });
+
+    try {
+      // 1. Fail-closed BEFORE Alice's personal vault row is even materialized!
+      const unmaterializedAliceVaultId = 'kvl_personal_usr_alice_sec';
+      await expect(
+        svc.wikiWrite(ctxBob, {
+          projectId: unmaterializedAliceVaultId,
+          path: 'wiki/concepts/hijack.md',
+          content: '# Hijack attempt before vault creation',
+        }),
+      ).rejects.toThrow(/belongs to another user/i);
+      await expect(
+        svc.wikiRead(ctxWorker, { projectId: unmaterializedAliceVaultId, path: 'wiki/index.md' }),
+      ).rejects.toThrow(/isolated from personal/i);
+      await expect(
+        svc.assetPut(ctxGuest, { projectId: unmaterializedAliceVaultId, name: 'x.md', textContent: 'guest' }),
+      ).rejects.toThrow(/Unverified external/i);
+
+      // 2. Materialize Alice's personal vault with page, asset, snapshot, and context entry
+      await svc.vaultList(ctxAlice);
+      const personalAsset = await svc.assetPut(ctxAlice, {
+        projectId: unmaterializedAliceVaultId,
+        name: 'private-notes.md',
+        kind: 'document',
+        textContent: 'Alice private secrets',
+      });
+      await svc.wikiWrite(ctxAlice, {
+        projectId: unmaterializedAliceVaultId,
+        path: 'wiki/concepts/secret.md',
+        title: 'Secret Note',
+        content: '# Secret v1\nPrivate key plan.',
+      });
+      const snap = await svc.contextSnapshotCreate(ctxAlice, {
+        projectId: unmaterializedAliceVaultId,
+        label: 'alice-snap-1',
+      });
+
+      // 3. Previously missed endpoints MUST reject Worker / Bob / unverified guest with FORBIDDEN
+      for (const badCtx of [ctxWorker, ctxBob, ctxGuest]) {
+        await expect(
+          svc.wikiReadVersion(badCtx, {
+            projectId: unmaterializedAliceVaultId,
+            path: 'wiki/concepts/secret.md',
+            version: 1,
+          }),
+        ).rejects.toThrow(/FORBIDDEN|isolated|another user|Unverified/i);
+        await expect(
+          svc.wikiExportToDir(badCtx, { projectId: unmaterializedAliceVaultId, targetDir: exportDir }),
+        ).rejects.toThrow(/FORBIDDEN|isolated|another user|Unverified/i);
+        await expect(
+          svc.wikiIngestRaw(badCtx, {
+            projectId: unmaterializedAliceVaultId,
+            assetUriOrId: personalAsset.uri,
+          }),
+        ).rejects.toThrow(/FORBIDDEN|isolated|another user|Unverified/i);
+        await expect(
+          svc.contextSnapshotCreate(badCtx, { projectId: unmaterializedAliceVaultId, label: 'steal' }),
+        ).rejects.toThrow(/FORBIDDEN|isolated|another user|Unverified/i);
+        await expect(
+          svc.contextSnapshotGet(badCtx, { snapshotId: snap.id }),
+        ).rejects.toThrow(/FORBIDDEN|isolated|another user|Unverified/i);
+        await expect(
+          svc.resolveNodeContextBlock(badCtx, {
+            projectId: unmaterializedAliceVaultId,
+            pinnedWikiPaths: ['wiki/concepts/secret.md'],
+            readWikiPaths: [],
+          }),
+        ).rejects.toThrow(/FORBIDDEN|isolated|another user|Unverified/i);
+
+        // wikiReadCrossProject silently strips unauthorized personal refs instead of leaking content
+        const cross = await svc.wikiReadCrossProject(badCtx, {
+          refs: [{ projectId: unmaterializedAliceVaultId, paths: ['wiki/concepts/secret.md'] }],
+        });
+        expect(cross.pagesLoaded).toBe(0);
+        expect(cross.promptBlock).toBe('');
+      }
+
+      // 4. Atomic deleteKnowledgeVault cleans all 7 tables + orphan disk blobs while preserving shared blobs
+      const customVault = await svc.vaultCreate(ctxAlice, {
+        scope: 'personal',
+        title: 'Temp Research',
+        storageOrigin: 'local',
+      });
+      const sharedPayload = 'SHARED_CONTENT_DEDUP_BLOB_PAYLOAD';
+      const uniquePayload = 'UNIQUE_ORPHAN_BLOB_PAYLOAD_FOR_DELETE';
+      const uniqueAsset = await svc.assetPut(ctxAlice, {
+        projectId: customVault.id,
+        name: 'unique.bin',
+        textContent: uniquePayload,
+      });
+      const sharedInCustom = await svc.assetPut(ctxAlice, {
+        projectId: customVault.id,
+        name: 'shared.txt',
+        textContent: sharedPayload,
+      });
+      const sharedInMain = await svc.assetPut(ctxAlice, {
+        projectId: unmaterializedAliceVaultId,
+        name: 'shared-copy.txt',
+        textContent: sharedPayload,
+      });
+      const uniqueStored = repo.getProjectAssetById(uniqueAsset.id)!;
+      const sharedStored = repo.getProjectAssetById(sharedInCustom.id)!;
+      expect(uniqueStored.blobPath && fs.existsSync(uniqueStored.blobPath)).toBe(true);
+      expect(sharedStored.blobPath && fs.existsSync(sharedStored.blobPath)).toBe(true);
+      expect(sharedStored.sha256).toBe(repo.getProjectAssetById(sharedInMain.id)!.sha256);
+
+      await svc.contextArchive(ctxAlice, {
+        projectId: customVault.id,
+        kind: 'note',
+        title: 'To be deleted',
+        summary: 'Should not remain after vaultDelete',
+      });
+      await svc.contextSnapshotCreate(ctxAlice, { projectId: customVault.id, label: 'snap-to-delete' });
+
+      const del = await svc.vaultDelete(ctxAlice, { vaultId: customVault.id });
+      expect(del.deleted).toBe(true);
+
+      // Orphan blob deleted from disk, shared blob preserved!
+      expect(fs.existsSync(uniqueStored.blobPath!)).toBe(false);
+      expect(fs.existsSync(sharedStored.blobPath!)).toBe(true);
+
+      // Context entries, snapshots, and FTS search hits are all gone
+      expect(repo.listProjectContextEntries(ctxAlice.workspaceId, customVault.id, 10)).toHaveLength(0);
+      expect(repo.listContextSnapshots(ctxAlice.workspaceId, customVault.id, 10)).toHaveLength(0);
+      expect(repo.searchWikiPages(ctxAlice.workspaceId, customVault.id, 'Temp Research', 10)).toHaveLength(0);
+    } finally {
+      repo.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

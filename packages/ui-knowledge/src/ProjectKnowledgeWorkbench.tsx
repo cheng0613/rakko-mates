@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   classifyWikiSection,
   type ContextSnapshotDiff,
   type ContextSnapshotRecord,
+  type KnowledgeVaultOrigin,
+  type KnowledgeVaultScope,
   type ProjectAssetContent,
   type ProjectAssetRecord,
-  type ProjectContextLocateHit,
-  type ProjectContextLocateResult,
   type WikiDiffResult,
   type WikiGraphSnapshot,
   type WikiIngestResult,
@@ -14,8 +14,10 @@ import {
   type WikiNeighborsResult,
   type WikiPageRecord,
   type WikiRevisionRecord,
+  type WikiSectionId,
   type WorkflowRecord,
 } from '@rakko/contracts';
+import { DocumentDetailView, type DocumentDetailTab } from './DocumentDetailView.js';
 import { KnowledgeGraphCanvas, type KnowledgeGraphFilter } from './KnowledgeGraphCanvas.js';
 import {
   computeNodeNeighborhood,
@@ -23,21 +25,36 @@ import {
   mergeGraphWithWorkflows,
   type PositionedGraphNode,
 } from './graph-model.js';
+import { KnowledgeIcons } from './icons.js';
 
 export type KnowledgeWorkbenchView = 'workflow' | 'tiers' | 'graph';
-type InspectorTab = 'summary' | 'relations' | 'agent' | 'full' | 'history';
 
 export interface ProjectKnowledgeWorkbenchProps {
   connected: boolean;
   projectId: string;
   projectName: string;
-  workingDir: string;
+  workingDir?: string;
+  vaultScope?: KnowledgeVaultScope;
+  vaultDescription?: string;
+  storageOrigin?: KnowledgeVaultOrigin;
+  readonly?: boolean;
+  mountedProjectIds?: string[];
+  allProjects?: Array<{ id: string; name: string }>;
+  initialView?: KnowledgeWorkbenchView | undefined;
   initialSelectedPath?: string | undefined;
   initialPreviewAssetUri?: string | undefined;
+  initialOpenEdit?: boolean | undefined;
   invokeKmRpc: <T = unknown>(method: string, params?: unknown) => Promise<T>;
   invokeWorkflowRpc?: <T = unknown>(method: string, params?: unknown) => Promise<T>;
+  onToggleSidebar?: () => void;
+  onToggleMountProject?: (projectId: string) => Promise<void> | void;
+  onOpenInSessionRail?: () => void;
+  onInsertMention?: (path: string) => void;
+  onVaultMutated?: () => void;
   onNotice?: (msg: string) => void;
 }
+
+type DetailTarget = { kind: 'wiki'; path: string; tab?: DocumentDetailTab } | { kind: 'raw'; assetUri: string };
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -50,19 +67,39 @@ function classifyTier(path: string): 'L0' | 'L1' {
   return sec === 'schema' || sec === 'navigation' ? 'L0' : 'L1';
 }
 
+function formatOriginLabel(origin: KnowledgeVaultOrigin): string {
+  if (origin === 'cloud') return '云端';
+  if (origin === 'synced') return '双端同步';
+  return '本机';
+}
+
 export function ProjectKnowledgeWorkbench({
   connected,
   projectId,
   projectName,
-  workingDir,
+  workingDir = '',
+  vaultScope = 'project',
+  vaultDescription = '',
+  storageOrigin = 'local',
+  readonly = false,
+  mountedProjectIds = [],
+  allProjects = [],
+  initialView,
   initialSelectedPath,
   initialPreviewAssetUri,
+  initialOpenEdit = false,
   invokeKmRpc,
   invokeWorkflowRpc,
+  onToggleSidebar,
+  onToggleMountProject,
+  onOpenInSessionRail,
+  onInsertMention,
+  onVaultMutated,
   onNotice,
 }: ProjectKnowledgeWorkbenchProps) {
+  const isProject = vaultScope === 'project';
   const [view, setView] = useState<KnowledgeWorkbenchView>(
-    initialPreviewAssetUri || initialSelectedPath ? 'tiers' : 'workflow',
+    initialView ?? (isProject ? 'workflow' : 'tiers'),
   );
   const [pages, setPages] = useState<WikiPageRecord[]>([]);
   const [assets, setAssets] = useState<ProjectAssetRecord[]>([]);
@@ -71,59 +108,74 @@ export function ProjectKnowledgeWorkbench({
   const [snapshots, setSnapshots] = useState<ContextSnapshotRecord[]>([]);
   const [lintReport, setLintReport] = useState<WikiLintReport | null>(null);
 
-  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>('');
-  const [selectedSopNodeId, setSelectedSopNodeId] = useState<string>('');
-  const [tieredBudgetMode, setTieredBudgetMode] = useState<boolean>(true);
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
+  const [selectedSopNodeId, setSelectedSopNodeId] = useState('');
+  const [tieredBudgetMode, setTieredBudgetMode] = useState(true);
 
-  const [tierFilter, setTierFilter] = useState<'all' | 'L0' | 'L1' | 'L2'>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [locateHits, setLocateHits] = useState<ProjectContextLocateHit[] | null>(null);
+  const [tierFilter, setTierFilter] = useState<'all' | 'L0' | 'L1' | 'L2' | 'pending'>('all');
+  const [vaultSearch, setVaultSearch] = useState('');
   const [graphFilter, setGraphFilter] = useState<KnowledgeGraphFilter>('all');
+  const [selectedGraphId, setSelectedGraphId] = useState('');
 
-  const [selectedGraphId, setSelectedGraphId] = useState<string>(
-    initialPreviewAssetUri
-      ? `raw:${initialPreviewAssetUri}`
-      : initialSelectedPath
-        ? `wiki:${initialSelectedPath}`
-        : '',
+  // Document / Raw Asset Detail Drilldown + Back-stack
+  const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(
+    initialSelectedPath
+      ? { kind: 'wiki', path: initialSelectedPath, tab: initialOpenEdit ? 'edit' : 'read' }
+      : initialPreviewAssetUri
+        ? { kind: 'raw', assetUri: initialPreviewAssetUri }
+        : null,
   );
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('summary');
-
+  const [detailHistory, setDetailHistory] = useState<DetailTarget[]>([]);
   const [neighborsResult, setNeighborsResult] = useState<WikiNeighborsResult | null>(null);
   const [previewAsset, setPreviewAsset] = useState<ProjectAssetContent | null>(null);
   const [revisions, setRevisions] = useState<WikiRevisionRecord[]>([]);
   const [activeDiff, setActiveDiff] = useState<WikiDiffResult | null>(null);
   const [snapshotDiff, setSnapshotDiff] = useState<ContextSnapshotDiff | null>(null);
-  const [showSnapshotsModal, setShowSnapshotsModal] = useState(false);
 
-  const [editing, setEditing] = useState(false);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [draftSummary, setDraftSummary] = useState('');
-  const [draftContent, setDraftContent] = useState('');
-
-  const [showNewPage, setShowNewPage] = useState(false);
-  const [newPagePath, setNewPagePath] = useState('wiki/concepts/spec.md');
+  // Menus & Modals
+  const [openMenu, setOpenMenu] = useState<'add' | 'more' | 'mount' | null>(null);
+  const [modal, setModal] = useState<'paste_raw' | 'new_page' | 'snapshots' | 'lint' | null>(null);
   const [newPageTitle, setNewPageTitle] = useState('');
-  const [showPasteRaw, setShowPasteRaw] = useState(false);
+  const [newPageSection, setNewPageSection] = useState<WikiSectionId>('concepts');
   const [rawPasteName, setRawPasteName] = useState('');
   const [rawPasteContent, setRawPasteContent] = useState('');
-  const [ingestingAssetId, setIngestingAssetId] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const uploadRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!isProject && view === 'workflow') setView('tiers');
+  }, [isProject, view]);
+
+  useEffect(() => {
+    if (initialView) setView(initialView);
+  }, [initialView]);
+
+  useEffect(() => {
+    if (initialSelectedPath) {
+      setDetailTarget({ kind: 'wiki', path: initialSelectedPath, tab: initialOpenEdit ? 'edit' : 'read' });
+    } else if (initialPreviewAssetUri) {
+      setDetailTarget({ kind: 'raw', assetUri: initialPreviewAssetUri });
+    }
+  }, [initialSelectedPath, initialPreviewAssetUri, initialOpenEdit]);
 
   const refreshAll = useCallback(async () => {
     if (!connected || !projectId) return;
-    await invokeKmRpc('wikiEnsureIndex', { projectId, projectName }).catch(() => {});
+    if (!readonly) {
+      await invokeKmRpc('wikiEnsureIndex', { projectId, projectName }).catch(() => {});
+    }
     const [pgs, asts, graph, snaps, wfs] = await Promise.all([
       invokeKmRpc<WikiPageRecord[]>('wikiList', { projectId }).catch(() => []),
       invokeKmRpc<ProjectAssetRecord[]>('assetList', { projectId, limit: 150 }).catch(() => []),
       invokeKmRpc<WikiGraphSnapshot>('wikiGetGraphSnapshot', { projectId }).catch(() => null),
       invokeKmRpc<ContextSnapshotRecord[]>('contextSnapshotList', { projectId, limit: 30 }).catch(() => []),
-      invokeWorkflowRpc
+      isProject && invokeWorkflowRpc
         ? invokeWorkflowRpc<WorkflowRecord[]>('listWorkflows', { projectId }).catch(() => [])
         : Promise.resolve([]),
     ]);
-    const projectWfs = wfs.filter((w) => w.projectId === projectId || w.bindingKind === 'bound' || w.bindingKind === 'owned');
+    const projectWfs = isProject
+      ? wfs.filter((w) => w.projectId === projectId || w.bindingKind === 'bound' || w.bindingKind === 'owned')
+      : [];
     setPages(pgs);
     setAssets(asts);
     setGraphSnapshot(graph);
@@ -133,7 +185,7 @@ export function ProjectKnowledgeWorkbench({
     setSelectedWorkflowId((prev) =>
       projectWfs.some((w) => w.id === prev) ? prev : (projectWfs[0]?.id ?? ''),
     );
-    if (projectWfs.length === 0) {
+    if (isProject && projectWfs.length === 0) {
       setView((prev) => (prev === 'workflow' ? 'tiers' : prev));
     }
     setSelectedGraphId((prev) => {
@@ -144,27 +196,11 @@ export function ProjectKnowledgeWorkbench({
       if (asts[0]) return `raw:${asts[0].uri}`;
       return '';
     });
-  }, [connected, projectId, projectName, invokeKmRpc, invokeWorkflowRpc]);
+  }, [connected, projectId, projectName, readonly, isProject, invokeKmRpc, invokeWorkflowRpc]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
-
-  useEffect(() => {
-    if (initialSelectedPath) {
-      setSelectedGraphId(`wiki:${initialSelectedPath}`);
-      setInspectorOpen(true);
-      setView('tiers');
-    }
-  }, [initialSelectedPath, projectId]);
-
-  useEffect(() => {
-    if (initialPreviewAssetUri) {
-      setSelectedGraphId(`raw:${initialPreviewAssetUri}`);
-      setInspectorOpen(true);
-      setView('tiers');
-    }
-  }, [initialPreviewAssetUri, projectId]);
 
   const activeWorkflow = useMemo(
     () => workflows.find((w) => w.id === selectedWorkflowId) ?? workflows[0] ?? null,
@@ -185,139 +221,131 @@ export function ProjectKnowledgeWorkbench({
     [graphSnapshot, workflows],
   );
 
-  const selectedNeighborhood = useMemo(
+  const selectedGraphNeighborhood = useMemo(
     () => (selectedGraphId ? computeNodeNeighborhood(mergedGraph, selectedGraphId) : null),
     [mergedGraph, selectedGraphId],
   );
 
-  const activeWikiPath = selectedGraphId.startsWith('wiki:') ? selectedGraphId.slice('wiki:'.length) : '';
-  const activeRawUri = selectedGraphId.startsWith('raw:') ? selectedGraphId.slice('raw:'.length) : '';
+  const activeDetailGraphId = detailTarget
+    ? detailTarget.kind === 'wiki'
+      ? `wiki:${detailTarget.path}`
+      : `raw:${detailTarget.assetUri}`
+    : '';
+  const detailNeighborhood = useMemo(
+    () => (activeDetailGraphId ? computeNodeNeighborhood(mergedGraph, activeDetailGraphId) : null),
+    [mergedGraph, activeDetailGraphId],
+  );
+
   const activePage = useMemo(
-    () => (activeWikiPath ? pages.find((p) => p.path === activeWikiPath) ?? null : null),
-    [pages, activeWikiPath],
+    () =>
+      detailTarget?.kind === 'wiki'
+        ? pages.find((p) => p.path === detailTarget.path) ?? null
+        : null,
+    [detailTarget, pages],
   );
   const activeAsset = useMemo(
-    () => (activeRawUri ? assets.find((a) => a.uri === activeRawUri) ?? null : null),
-    [assets, activeRawUri],
+    () =>
+      detailTarget?.kind === 'raw'
+        ? assets.find((a) => a.uri === detailTarget.assetUri) ?? null
+        : null,
+    [detailTarget, assets],
   );
-  const activeGraphSopNode = useMemo(() => {
-    if (!selectedGraphId.startsWith('sop:')) return null;
-    const node = mergedGraph.nodes.find((n) => n.id === selectedGraphId);
-    if (!node || !node.workflowId || !node.nodeId) return null;
-    const wf = workflows.find((w) => w.id === node.workflowId);
-    const wfNode = wf?.definition.nodes.find((n) => n.id === node.nodeId);
-    return wf && wfNode ? computeSopNodeContextSummary(wf, wfNode, pages) : null;
-  }, [selectedGraphId, mergedGraph.nodes, workflows, pages]);
 
   const selectedSopProjection = useMemo(() => {
     if (!activeWorkflow || !selectedSopNodeId) return null;
     const node = activeWorkflow.definition.nodes.find((n) => n.id === selectedSopNodeId);
-    if (!node) return null;
-    return computeSopNodeContextSummary(activeWorkflow, node, pages);
+    return node ? computeSopNodeContextSummary(activeWorkflow, node, pages) : null;
   }, [activeWorkflow, selectedSopNodeId, pages]);
 
-  // Load Agent-perspective neighbors when a wiki page or raw asset is selected
+  // Fetch neighbors, revisions, raw asset content when inside Detail view
   useEffect(() => {
-    const target = activeWikiPath || activeRawUri;
-    if (!connected || !projectId || !target) {
+    if (!connected || !projectId || !detailTarget) {
       setNeighborsResult(null);
+      setRevisions([]);
+      setActiveDiff(null);
+      setPreviewAsset(null);
       return;
     }
+    const target = detailTarget.kind === 'wiki' ? detailTarget.path : detailTarget.assetUri;
     void invokeKmRpc<WikiNeighborsResult>('wikiGetNeighbors', {
       projectId,
       path: target,
       depth: 1,
       includeBacklinks: true,
     })
-      .then((res) => setNeighborsResult(res))
+      .then(setNeighborsResult)
       .catch(() => setNeighborsResult(null));
-  }, [connected, projectId, activeWikiPath, activeRawUri, activePage?.version, invokeKmRpc]);
 
-  // Load revision history for active wiki page
-  useEffect(() => {
-    if (!connected || !projectId || !activeWikiPath) {
+    if (detailTarget.kind === 'wiki') {
+      setPreviewAsset(null);
+      void invokeKmRpc<WikiRevisionRecord[]>('wikiHistory', {
+        projectId,
+        path: detailTarget.path,
+        limit: 30,
+      })
+        .then(setRevisions)
+        .catch(() => setRevisions([]));
+    } else {
       setRevisions([]);
       setActiveDiff(null);
-      return;
+      void invokeKmRpc<ProjectAssetContent>('assetGet', {
+        uriOrId: detailTarget.assetUri,
+        includeContent: true,
+      })
+        .then(setPreviewAsset)
+        .catch(() => setPreviewAsset(null));
     }
-    void invokeKmRpc<WikiRevisionRecord[]>('wikiHistory', { projectId, path: activeWikiPath, limit: 30 })
-      .then((revs) => setRevisions(revs))
-      .catch(() => setRevisions([]));
-  }, [connected, projectId, activeWikiPath, activePage?.version, invokeKmRpc]);
-
-  // Load raw asset text content on selection
-  useEffect(() => {
-    if (!connected || !activeRawUri) {
-      setPreviewAsset(null);
-      return;
-    }
-    void invokeKmRpc<ProjectAssetContent>('assetGet', { uriOrId: activeRawUri, includeContent: true })
-      .then((res) => setPreviewAsset(res))
-      .catch(() => setPreviewAsset(null));
-  }, [connected, activeRawUri, invokeKmRpc]);
-
-  useEffect(() => {
-    if (activePage) {
-      setDraftTitle(activePage.title);
-      setDraftSummary(activePage.summary);
-      setDraftContent(activePage.content);
-      setEditing(false);
-    }
-  }, [activePage?.id, activePage?.version]);
+  }, [connected, projectId, detailTarget, activePage?.version, invokeKmRpc]);
 
   const ingestedAssetUris = useMemo(() => {
-    const set = new Set<string>();
+    const s = new Set<string>();
     for (const p of pages) {
-      for (const uri of p.sourceAssetUris) set.add(uri);
+      for (const uri of p.sourceAssetUris) s.add(uri);
     }
-    return set;
+    return s;
   }, [pages]);
 
   const backlinkCountByPath = useMemo(() => {
     const map = new Map<string, number>();
     for (const e of mergedGraph.edges) {
       if (e.kind === 'wikilink' && e.target.startsWith('wiki:')) {
-        const key = e.target.slice('wiki:'.length);
+        const key = e.target.slice(5);
         map.set(key, (map.get(key) ?? 0) + 1);
       }
     }
     return map;
   }, [mergedGraph.edges]);
 
-  const readerCountByPath = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const e of mergedGraph.edges) {
-      if ((e.kind === 'pins' || e.kind === 'reads') && e.source.startsWith('wiki:')) {
-        const key = e.source.slice('wiki:'.length);
-        map.set(key, (map.get(key) ?? 0) + 1);
-      }
-    }
-    return map;
-  }, [mergedGraph.edges]);
+  // Unmounted L1 pages for selected SOP node (must stay above any early return to satisfy Rules of Hooks)
+  const unmountedForSop = useMemo(() => {
+    if (!selectedSopProjection) return [];
+    const used = new Set([
+      ...selectedSopProjection.pinnedPages.map((p) => p.path),
+      ...selectedSopProjection.readPages.map((p) => p.path),
+      ...selectedSopProjection.writePages.map((p) => p.path),
+    ]);
+    return pages.filter((p) => classifyTier(p.path) === 'L1' && !used.has(p.path));
+  }, [selectedSopProjection, pages]);
 
-  const handleRunLocate = async () => {
-    const q = searchQuery.trim();
-    if (!connected || !q) {
-      setLocateHits(null);
-      return;
+  const openDetailTarget = (next: DetailTarget) => {
+    if (detailTarget) {
+      setDetailHistory((prev) => [...prev.slice(-15), detailTarget]);
     }
-    setBusy(true);
-    try {
-      const res = await invokeKmRpc<ProjectContextLocateResult>('projectContextLocate', {
-        projectId,
-        query: q,
-        expandLinks: true,
-        includeHistory: false,
-        limit: 20,
-      });
-      setLocateHits(res.hits);
-    } finally {
-      setBusy(false);
+    setDetailTarget(next);
+    setOpenMenu(null);
+  };
+
+  const handleBackFromDetail = () => {
+    if (detailHistory.length > 0) {
+      const prev = detailHistory[detailHistory.length - 1]!;
+      setDetailHistory((h) => h.slice(0, -1));
+      setDetailTarget(prev);
+    } else {
+      setDetailTarget(null);
     }
   };
 
   const handleIngestRaw = async (asset: ProjectAssetRecord) => {
-    setIngestingAssetId(asset.id);
     setBusy(true);
     try {
       const res = await invokeKmRpc<WikiIngestResult>('wikiIngestRaw', {
@@ -326,16 +354,14 @@ export function ProjectKnowledgeWorkbench({
         autoUpdateIndex: true,
       });
       await refreshAll();
-      setSelectedGraphId(`wiki:${res.sourcePagePath}`);
-      setInspectorOpen(true);
-      setInspectorTab('summary');
+      onVaultMutated?.();
+      openDetailTarget({ kind: 'wiki', path: res.sourcePagePath, tab: 'read' });
       onNotice?.(
         `Ingest 完成（${res.compiledBy === 'llm_fast' ? 'Fast LLM' : '结构摘要'}）→ ${res.sourcePagePath}`,
       );
     } catch (err) {
       onNotice?.(`Ingest 失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setIngestingAssetId('');
       setBusy(false);
     }
   };
@@ -358,7 +384,7 @@ export function ProjectKnowledgeWorkbench({
       });
       setRawPasteName('');
       setRawPasteContent('');
-      setShowPasteRaw(false);
+      setModal(null);
       if (autoIngest) {
         const res = await invokeKmRpc<WikiIngestResult>('wikiIngestRaw', {
           projectId,
@@ -366,13 +392,13 @@ export function ProjectKnowledgeWorkbench({
           autoUpdateIndex: true,
         });
         await refreshAll();
-        setSelectedGraphId(`wiki:${res.sourcePagePath}`);
-        setInspectorOpen(true);
+        onVaultMutated?.();
+        openDetailTarget({ kind: 'wiki', path: res.sourcePagePath, tab: 'read' });
         onNotice?.(`已保存原典并编译至 ${res.sourcePagePath}`);
       } else {
         await refreshAll();
-        setSelectedGraphId(`raw:${asset.uri}`);
-        setInspectorOpen(true);
+        onVaultMutated?.();
+        openDetailTarget({ kind: 'raw', assetUri: asset.uri });
         onNotice?.(`已归档不可变原典 raw/${asset.name}`);
       }
     } catch (err) {
@@ -391,35 +417,33 @@ export function ProjectKnowledgeWorkbench({
       const isText =
         file.type.startsWith('text/') ||
         /\.(md|txt|json|yaml|yml|ts|tsx|js|py|csv|sql|html|css)$/i.test(file.name);
+      let saved: ProjectAssetRecord;
       if (isText) {
-        const textContent = await file.text();
-        const saved = await invokeKmRpc<ProjectAssetRecord>('assetPut', {
+        saved = await invokeKmRpc<ProjectAssetRecord>('assetPut', {
           projectId,
           name: file.name,
           kind: 'document',
           mimeType: file.type || 'text/plain',
-          textContent,
+          textContent: await file.text(),
           indexInKb: true,
         });
-        await refreshAll();
-        setSelectedGraphId(`raw:${saved.uri}`);
-        onNotice?.(`已上传原典 raw/${saved.name}`);
       } else {
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
         let bin = '';
         for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]!);
-        const saved = await invokeKmRpc<ProjectAssetRecord>('assetPut', {
+        saved = await invokeKmRpc<ProjectAssetRecord>('assetPut', {
           projectId,
           name: file.name,
           kind: file.type.startsWith('image/') ? 'image' : 'file',
           mimeType: file.type || 'application/octet-stream',
           dataBase64: btoa(bin),
         });
-        await refreshAll();
-        setSelectedGraphId(`raw:${saved.uri}`);
-        onNotice?.(`已上传原典 raw/${saved.name}`);
       }
+      await refreshAll();
+      onVaultMutated?.();
+      openDetailTarget({ kind: 'raw', assetUri: saved.uri });
+      onNotice?.(`已上传原典 raw/${saved.name}`);
     } catch (err) {
       onNotice?.(`上传失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -428,27 +452,30 @@ export function ProjectKnowledgeWorkbench({
   };
 
   const handleCreatePage = async () => {
-    const p = newPagePath.trim();
-    if (!p) return;
-    const title = newPageTitle.trim() || p.split('/').pop()?.replace(/\.md$/i, '') || '新知识页';
+    const title = newPageTitle.trim() || '新知识页';
+    const rawSlug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 36);
+    const slug = rawSlug && /[a-z0-9]/.test(rawSlug) ? rawSlug : `page-${String(Date.now()).slice(-4)}`;
+    const path = `wiki/${newPageSection}/${slug}.md`;
     setBusy(true);
     try {
       await invokeKmRpc('wikiWrite', {
         projectId,
-        path: p,
+        path,
         title,
         summary: `${title} · 核心摘要`,
-        content: `# ${title}\n\n- 核心结论：\n- 关联页面：[[index]]\n`,
-        logSummary: `新建页面 ${p}`,
+        content: `# ${title}\n\n## 核心结论\n\n- 待补充，键入 \`[[\` 可关联本空间其他知识页（如 [[index.md]]）。\n`,
+        logSummary: `新建页面 ${path}`,
       });
-      setShowNewPage(false);
+      setModal(null);
       setNewPageTitle('');
       await refreshAll();
-      setSelectedGraphId(`wiki:${p.startsWith('wiki/') || p.toLowerCase() === 'schema.md' ? p : `wiki/${p}`}`);
-      setInspectorOpen(true);
-      setInspectorTab('full');
-      setEditing(true);
-      onNotice?.(`已新建页面 ${p}`);
+      onVaultMutated?.();
+      openDetailTarget({ kind: 'wiki', path, tab: 'edit' });
+      onNotice?.(`已新建页面 ${path}`);
     } catch (err) {
       onNotice?.(`新建页面失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -456,21 +483,34 @@ export function ProjectKnowledgeWorkbench({
     }
   };
 
-  const handleSavePage = async () => {
+  const handleSaveWikiPage = async (draft: {
+    title: string;
+    summary: string;
+    section: WikiSectionId;
+    content: string;
+  }) => {
     if (!activePage) return;
     setBusy(true);
     try {
+      const oldSec = classifyWikiSection(activePage.path);
+      const isSpecial = oldSec === 'schema' || oldSec === 'navigation';
+      const fileName = activePage.path.split('/').pop() || 'page.md';
+      const nextPath = !isSpecial && draft.section !== oldSec ? `wiki/${draft.section}/${fileName}` : activePage.path;
       await invokeKmRpc('wikiWrite', {
         projectId,
-        path: activePage.path,
-        title: draftTitle.trim() || activePage.title,
-        summary: draftSummary.trim() || undefined,
-        content: draftContent,
-        logSummary: `人工更新「${draftTitle.trim() || activePage.title}」`,
+        path: nextPath,
+        title: draft.title || activePage.title,
+        summary: draft.summary || undefined,
+        content: draft.content,
+        logSummary: `人工更新「${draft.title || activePage.title}」`,
       });
-      setEditing(false);
+      if (nextPath !== activePage.path) {
+        await invokeKmRpc('wikiDelete', { projectId, path: activePage.path }).catch(() => {});
+        setDetailTarget({ kind: 'wiki', path: nextPath, tab: 'read' });
+      }
       await refreshAll();
-      onNotice?.(`已保存 ${activePage.path}`);
+      onVaultMutated?.();
+      onNotice?.(`已保存 ${nextPath}`);
     } catch (err) {
       onNotice?.(`保存失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -478,27 +518,35 @@ export function ProjectKnowledgeWorkbench({
     }
   };
 
-  const handleDeletePage = async () => {
+  const handleDeleteActiveWiki = async () => {
     if (!activePage) return;
     setBusy(true);
     try {
       await invokeKmRpc('wikiDelete', { projectId, path: activePage.path });
-      setSelectedGraphId('');
+      setDetailTarget(null);
+      setDetailHistory([]);
       await refreshAll();
+      onVaultMutated?.();
       onNotice?.(`已删除 ${activePage.path}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handlePromoteOrDemote = async (wikiPath: string, action: 'promote' | 'demote') => {
-    if (!activeWorkflow || !selectedSopProjection || !invokeWorkflowRpc) {
-      onNotice?.('当前独立视图未连接流程写权限');
+  const handleMutateSopContext = async (
+    workflowId: string,
+    nodeId: string,
+    wikiPath: string,
+    action: 'promote' | 'demote' | 'attach',
+  ) => {
+    const wf = workflows.find((w) => w.id === workflowId);
+    if (!wf || !invokeWorkflowRpc) {
+      onNotice?.('当前视图未连接流程写权限');
       return;
     }
-    const def = structuredClone(activeWorkflow.definition);
+    const def = structuredClone(wf.definition);
     const pinned = new Set(def.contextPolicy?.pinnedWikiPaths ?? []);
-    const targetNode = def.nodes.find((n) => n.id === selectedSopProjection.nodeId);
+    const targetNode = def.nodes.find((n) => n.id === nodeId);
     if (!targetNode) return;
     const cfg = (targetNode.config ?? {}) as Record<string, unknown>;
     const ctxCfg =
@@ -510,8 +558,11 @@ export function ProjectKnowledgeWorkbench({
     if (action === 'promote') {
       pinned.add(wikiPath);
       reads.delete(wikiPath);
-    } else {
+    } else if (action === 'demote') {
       pinned.delete(wikiPath);
+      pinned.delete(wikiPath.replace(/^wiki\//, ''));
+      reads.add(wikiPath);
+    } else {
       reads.add(wikiPath);
     }
 
@@ -527,14 +578,20 @@ export function ProjectKnowledgeWorkbench({
     setBusy(true);
     try {
       await invokeWorkflowRpc('saveWorkflow', {
-        workflowId: activeWorkflow.id,
-        slug: activeWorkflow.slug,
-        name: activeWorkflow.name,
-        projectId: activeWorkflow.projectId ?? projectId,
+        workflowId: wf.id,
+        slug: wf.slug,
+        name: wf.name,
+        projectId: wf.projectId ?? projectId,
         definition: def,
       });
       await refreshAll();
-      onNotice?.(action === 'promote' ? `已将 ${wikiPath} 升格为必读全文` : `已将 ${wikiPath} 降为按需摘要`);
+      onNotice?.(
+        action === 'promote'
+          ? `已将 ${wikiPath} 升格为必读全文`
+          : action === 'demote'
+            ? `已将 ${wikiPath} 降为按需摘要`
+            : `已将 ${wikiPath} 挂载给当前节点读取`,
+      );
     } catch (err) {
       onNotice?.(`更新流程配置失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -542,22 +599,13 @@ export function ProjectKnowledgeWorkbench({
     }
   };
 
-  const handleRunLint = async () => {
+  const handleRunLintModal = async () => {
+    setOpenMenu(null);
     setBusy(true);
     try {
       const report = await invokeKmRpc<WikiLintReport>('wikiLint', { projectId });
       setLintReport(report);
-      setView('graph');
-      setGraphFilter('lint');
-      const firstIssueNode = mergedGraph.nodes.find((n) => n.lintIssue);
-      if (firstIssueNode) {
-        setSelectedGraphId(firstIssueNode.id);
-        setInspectorOpen(true);
-        setInspectorTab('summary');
-      }
-      onNotice?.(
-        report.issues.length === 0 ? 'Lint 体检通过：0 项异常' : `Lint 检出 ${report.issues.length} 项待处理`,
-      );
+      setModal('lint');
     } finally {
       setBusy(false);
     }
@@ -569,18 +617,22 @@ export function ProjectKnowledgeWorkbench({
       const label = `快照 · ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
       await invokeKmRpc('contextSnapshotCreate', { projectId, label });
       await refreshAll();
-      onNotice?.(`已固化知识库快照：${label}`);
+      onNotice?.(`已固化快照：${label}`);
     } finally {
       setBusy(false);
     }
   };
 
   const handleExportWiki = async () => {
-    if (!workingDir) return;
+    setOpenMenu(null);
+    if (!workingDir) {
+      onNotice?.('非本地代码项目暂不支持导出目录镜像');
+      return;
+    }
     setBusy(true);
     try {
       await invokeKmRpc('wikiExportToDir', { projectId, targetDir: workingDir });
-      onNotice?.(`已导出至 ${workingDir}/.rakko/wiki/`);
+      onNotice?.(`已导出标准 3 层镜像至 ${workingDir}/.rakko/wiki/`);
     } catch (err) {
       onNotice?.(`导出失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -588,1141 +640,1095 @@ export function ProjectKnowledgeWorkbench({
     }
   };
 
-  const l0Pages = useMemo(() => pages.filter((p) => classifyTier(p.path) === 'L0'), [pages]);
-  const l1Pages = useMemo(() => pages.filter((p) => classifyTier(p.path) === 'L1'), [pages]);
   const lintCount = lintReport ? lintReport.issues.length : mergedGraph.lintCount;
 
-  const selectGraphNode = (node: PositionedGraphNode) => {
-    setSelectedGraphId(node.id);
-    setInspectorOpen(true);
-    setInspectorTab('relations');
-  };
+  // Dedicated Document / Raw Detail View (keyed by target so tab/menu state resets cleanly on navigation)
+  if (detailTarget && (activePage || activeAsset)) {
+    return (
+      <DocumentDetailView
+        key={activeDetailGraphId}
+        vaultTitle={projectName}
+        storageOriginLabel={formatOriginLabel(storageOrigin)}
+        readonly={readonly}
+        canBackHistory={detailHistory.length > 0}
+        page={activePage}
+        asset={activeAsset}
+        assetContent={previewAsset}
+        assetCompiled={activeAsset ? ingestedAssetUris.has(activeAsset.uri) : false}
+        allPages={pages}
+        workflows={workflows}
+        neighborhood={detailNeighborhood}
+        neighborsResult={neighborsResult}
+        revisions={revisions}
+        activeDiff={activeDiff}
+        {...(detailTarget.kind === 'wiki' && detailTarget.tab ? { initialTab: detailTarget.tab } : {})}
+        busy={busy}
+        {...(onToggleSidebar ? { onToggleSidebar } : {})}
+        onBack={handleBackFromDetail}
+        onNavigateWikiPath={(p) => openDetailTarget({ kind: 'wiki', path: p, tab: 'read' })}
+        onNavigateAssetUri={(uri) => openDetailTarget({ kind: 'raw', assetUri: uri })}
+        onSaveWiki={handleSaveWikiPage}
+        onDeleteWiki={handleDeleteActiveWiki}
+        onIngestAsset={handleIngestRaw}
+        onLoadDiff={async (fromVersion, toVersion) => {
+          if (!activePage) return;
+          const diff = await invokeKmRpc<WikiDiffResult>('wikiDiff', {
+            projectId,
+            path: activePage.path,
+            fromVersion,
+            toVersion,
+          }).catch(() => null);
+          setActiveDiff(diff);
+        }}
+        onRevertVersion={async (targetVersion) => {
+          if (!activePage) return;
+          setBusy(true);
+          try {
+            await invokeKmRpc('wikiRevert', {
+              projectId,
+              path: activePage.path,
+              targetVersion,
+              reason: '知识库详情页人工回滚',
+            });
+            await refreshAll();
+            onNotice?.(`已回滚至 v${targetVersion}`);
+          } finally {
+            setBusy(false);
+          }
+        }}
+        {...(invokeWorkflowRpc
+          ? {
+              onToggleSopPin: (wfId, nId, wPath, act) => handleMutateSopContext(wfId, nId, wPath, act),
+            }
+          : {})}
+        {...(onInsertMention ? { onInsertMention } : {})}
+        {...(onNotice ? { onNotice } : {})}
+      />
+    );
+  }
+
+  // Filtered items for Summary Tiers view
+  const vq = vaultSearch.trim().toLowerCase();
+  const filteredL0 = pages.filter((p) => {
+    if (classifyTier(p.path) !== 'L0') return false;
+    if (tierFilter !== 'all' && tierFilter !== 'L0') return false;
+    return !vq || `${p.title} ${p.path} ${p.summary}`.toLowerCase().includes(vq);
+  });
+  const filteredL1 = pages.filter((p) => {
+    if (classifyTier(p.path) !== 'L1') return false;
+    if (tierFilter !== 'all' && tierFilter !== 'L1') return false;
+    return !vq || `${p.title} ${p.path} ${p.summary}`.toLowerCase().includes(vq);
+  });
+  const filteredRaw = assets.filter((a) => {
+    const compiled = ingestedAssetUris.has(a.uri);
+    if (tierFilter === 'L0' || tierFilter === 'L1') return false;
+    if (tierFilter === 'pending' && compiled) return false;
+    return !vq || `${a.name} ${a.mimeType}`.toLowerCase().includes(vq);
+  });
 
   return (
-    <div className="rk-uk-shell">
-      {/* Top Quiet Bar */}
-      <header className="rk-uk-topbar">
-        <div className="rk-uk-topbar-left">
-          <strong className="rk-uk-heading">{projectName}</strong>
-          {activeWorkflow && <span className="rk-pill font-mono">@{activeWorkflow.slug}</span>}
+    <div className="rk-uk-shell" onClick={() => openMenu && setOpenMenu(null)}>
+      <input ref={uploadRef} type="file" style={{ display: 'none' }} onChange={(e) => void handleUploadFile(e)} />
+
+      {/* 44px Cindy Topbar */}
+      <header className="rk-kh-topbar">
+        <div className="rk-uk-meta-line">
+          {onToggleSidebar && (
+            <button
+              type="button"
+              className="rk-icon-btn"
+              title="展开/收起左侧空间栏"
+              onClick={onToggleSidebar}
+            >
+              {KnowledgeIcons.sidebar!()}
+            </button>
+          )}
+          <strong style={{ color: 'var(--text-primary)', fontSize: 13.5 }}>{projectName}</strong>
+          <span className="rk-uk-meta-sep">·</span>
+          <span>{formatOriginLabel(storageOrigin)}</span>
+          {readonly && (
+            <>
+              <span className="rk-uk-meta-sep">·</span>
+              <span>只读</span>
+            </>
+          )}
         </div>
 
-        <div className="rk-uk-segmented" role="tablist" aria-label="知识库视图切换">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === 'workflow'}
-            className={`rk-uk-seg-btn${view === 'workflow' ? ' active' : ''}`}
-            onClick={() => setView('workflow')}
-          >
-            按流程节点
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === 'tiers'}
-            className={`rk-uk-seg-btn${view === 'tiers' ? ' active' : ''}`}
-            onClick={() => setView('tiers')}
-          >
-            按摘要层级
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === 'graph'}
-            className={`rk-uk-seg-btn${view === 'graph' ? ' active' : ''}`}
-            onClick={() => setView('graph')}
-          >
-            关系图谱
-          </button>
-        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexShrink: 0 }}>
+          <div className="rk-uk-pill-seg" role="tablist" aria-label="知识库视图">
+            {isProject && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'workflow'}
+                className={`rk-uk-pill-seg-btn${view === 'workflow' ? ' active' : ''}`}
+                onClick={() => setView('workflow')}
+              >
+                按流程节点
+              </button>
+            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'tiers'}
+              className={`rk-uk-pill-seg-btn${view === 'tiers' ? ' active' : ''}`}
+              onClick={() => setView('tiers')}
+            >
+              按摘要层级
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'graph'}
+              className={`rk-uk-pill-seg-btn${view === 'graph' ? ' active' : ''}`}
+              onClick={() => setView('graph')}
+            >
+              关系图谱
+            </button>
+          </div>
 
-        <div className="rk-uk-topbar-right">
-          <button
-            type="button"
-            className={lintCount > 0 ? 'rk-pill-warn' : 'rk-btn-ghost'}
-            disabled={busy}
-            onClick={() => void handleRunLint()}
-          >
-            Lint ({lintCount})
-          </button>
-          <button type="button" className="rk-btn-ghost" onClick={() => setShowSnapshotsModal(true)}>
-            快照 ({snapshots.length})
-          </button>
-          <button type="button" className="rk-btn-ghost" onClick={() => setShowNewPage(true)}>
-            + 新建页
-          </button>
-          <button type="button" className="rk-btn-ghost" onClick={() => setShowPasteRaw(true)}>
-            + 粘贴原典
-          </button>
-          <button type="button" className="rk-btn-ghost" disabled={busy || !workingDir} onClick={() => void handleExportWiki()}>
-            导出
-          </button>
+          {!readonly && (
+            <div className="rk-uk-menu-wrap" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="rk-btn-solid"
+                style={{ height: 28, padding: '0 11px', borderRadius: 'var(--radius-pill)', fontSize: 12 }}
+                onClick={() => setOpenMenu((m) => (m === 'add' ? null : 'add'))}
+              >
+                {KnowledgeIcons.plus!()} 新建
+              </button>
+              {openMenu === 'add' && (
+                <div className="rk-uk-menu-pop">
+                  <button
+                    type="button"
+                    className="rk-uk-menu-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setModal('paste_raw');
+                    }}
+                  >
+                    <span className="rk-uk-menu-item-l">
+                      {KnowledgeIcons.inbox!()} 粘贴原始上下文 (raw/)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rk-uk-menu-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      uploadRef.current?.click();
+                    }}
+                  >
+                    <span className="rk-uk-menu-item-l">
+                      {KnowledgeIcons.upload!()} 上传本地文件 (PDF/CSV/图)
+                    </span>
+                  </button>
+                  <div className="rk-uk-menu-div" />
+                  <button
+                    type="button"
+                    className="rk-uk-menu-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setModal('new_page');
+                    }}
+                  >
+                    <span className="rk-uk-menu-item-l">
+                      {KnowledgeIcons.file!()} 新建 Wiki 知识页
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="rk-uk-menu-wrap" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="rk-icon-btn"
+              title="空间维护（Lint / 快照 / 导出）"
+              onClick={() => setOpenMenu((m) => (m === 'more' ? null : 'more'))}
+            >
+              {KnowledgeIcons.more!()}
+            </button>
+            {openMenu === 'more' && (
+              <div className="rk-uk-menu-pop">
+                <button type="button" className="rk-uk-menu-item" onClick={() => void handleRunLintModal()}>
+                  <span className="rk-uk-menu-item-l">
+                    {KnowledgeIcons.check!()} Lint 健康体检
+                  </span>
+                  <span className={lintCount > 0 ? 'rk-badge-warn tabular-nums' : 'rk-badge-ok tabular-nums'}>
+                    {lintCount}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="rk-uk-menu-item"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setModal('snapshots');
+                  }}
+                >
+                  <span className="rk-uk-menu-item-l">
+                    {KnowledgeIcons.clock!()} 上下文快照与 Diff
+                  </span>
+                  <span className="rk-uk-meta-line tabular-nums">{snapshots.length}</span>
+                </button>
+                {workingDir && (
+                  <button type="button" className="rk-uk-menu-item" onClick={() => void handleExportWiki()}>
+                    <span className="rk-uk-menu-item-l">
+                      {KnowledgeIcons.download!()} 导出 Markdown 镜像
+                    </span>
+                  </button>
+                )}
+                {isProject && onOpenInSessionRail && (
+                  <>
+                    <div className="rk-uk-menu-div" />
+                    <button
+                      type="button"
+                      className="rk-uk-menu-item"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenInSessionRail();
+                      }}
+                    >
+                      <span className="rk-uk-menu-item-l">
+                        {KnowledgeIcons.ext!()} 在会话右侧参考架打开
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* Main Split: Workspace + Right Inspector */}
-      <div className="rk-uk-body">
-        <section className={`rk-uk-workspace${view === 'graph' ? ' graph-mode' : ''}`}>
-          {/* VIEW 1: WORKFLOW / NODE VIEW */}
-          {view === 'workflow' && (
-            <>
-              {workflows.length === 0 ? (
-                <div className="rk-flat-card rk-uk-empty-box">
-                  <strong style={{ fontSize: 14 }}>当前项目尚未绑定 SOP 流程</strong>
-                  <p style={{ margin: '4px 0 10px', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                    在「流程」菜单为本项目创建或绑定 SOP 后，此处将按节点展示每个 Agent 的必读全文、1-hop 关联摘要与写入产物。
-                  </p>
-                  <div className="rk-capsules">
-                    <button type="button" className="rk-btn-solid" onClick={() => setView('tiers')}>
-                      先看按摘要层级视图
-                    </button>
-                    <button type="button" className="rk-btn-ghost" onClick={() => setView('graph')}>
-                      查看 Wiki 关系图谱
-                    </button>
-                  </div>
+      {/* FULL-BLEED KNOWLEDGE GRAPH VIEW (100% width & height directly under topbar!) */}
+      {view === 'graph' ? (
+        <KnowledgeGraphCanvas
+          graph={mergedGraph}
+          selectedId={selectedGraphId}
+          neighborhood={selectedGraphNeighborhood}
+          filter={graphFilter}
+          readonly={readonly}
+          onFilterChange={setGraphFilter}
+          onSelectNode={(n: PositionedGraphNode) => setSelectedGraphId(n.id)}
+          onOpenDetail={(n: PositionedGraphNode, openEdit) => {
+            if (n.kind === 'wiki_page' && n.path) {
+              openDetailTarget({ kind: 'wiki', path: n.path, tab: openEdit ? 'edit' : 'read' });
+            } else if (n.kind === 'raw_asset' && n.assetUri) {
+              openDetailTarget({ kind: 'raw', assetUri: n.assetUri });
+            }
+          }}
+          onOpenWorkflowNode={(wfId, nId) => {
+            setSelectedWorkflowId(wfId);
+            setSelectedSopNodeId(nId);
+            setView('workflow');
+          }}
+        />
+      ) : (
+        <div className="rk-kh-scroll">
+          <div className="rk-kh-container">
+            <div className="rk-kh-page-head">
+              <div>
+                <h1 className="rk-kh-page-title">{projectName}</h1>
+                <p className="rk-kh-page-sub">
+                  {vaultDescription ||
+                    (isProject
+                      ? '遵循 3 层 LLM Wiki（SCHEMA.md + raw/ + wiki/），支持按流程节点、摘要层级与全屏关系图谱查看。'
+                      : vaultScope === 'team'
+                        ? '工作区共享规范库，可一键只读挂载到任意项目或 SOP 节点。'
+                        : '仅本人可见的个人专题知识库（Orca Worker 硬隔离）。')}
+                </p>
+              </div>
+              {vaultScope === 'team' && allProjects.length > 0 && onToggleMountProject && (
+                <div className="rk-uk-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="rk-btn"
+                    style={{ borderRadius: 'var(--radius-pill)' }}
+                    onClick={() => setOpenMenu((m) => (m === 'mount' ? null : 'mount'))}
+                  >
+                    已挂载 {mountedProjectIds.length} 个项目 {KnowledgeIcons.chevD!()}
+                  </button>
+                  {openMenu === 'mount' && (
+                    <div className="rk-uk-menu-pop">
+                      {allProjects.map((p) => {
+                        const has = mountedProjectIds.includes(p.id);
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className="rk-uk-menu-item"
+                            onClick={() => void onToggleMountProject(p.id)}
+                          >
+                            <span className="rk-uk-menu-item-l rk-truncate">{p.name}</span>
+                            <span style={{ fontSize: 11.5, color: has ? 'var(--accent)' : 'var(--text-tertiary)' }}>
+                              {has ? '已挂载' : '挂载'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <>
-                  <div className="rk-uk-sop-header">
-                    <div className="rk-capsules">
-                      <strong style={{ fontSize: 13.5 }}>绑定流程：</strong>
-                      {workflows.length > 1 ? (
+              )}
+            </div>
+
+            {/* VIEW 1: WORKFLOW / SOP NODES */}
+            {view === 'workflow' && isProject && (
+              <>
+                {workflows.length === 0 ? (
+                  <div className="rk-c-card">
+                    <div className="rk-c-row">
+                      <div className="rk-c-row-main">
+                        <span className="rk-c-row-title">当前项目尚未绑定 SOP 流程</span>
+                        <span className="rk-c-row-desc">
+                          在项目会话或「流程」菜单创建 SOP 后，此处将按流程节点展示每个 Agent 的必读全文、按需摘要与写入产物。
+                        </span>
+                      </div>
+                      <div className="rk-c-row-right">
+                        <button type="button" className="rk-btn-solid" onClick={() => setView('tiers')}>
+                          按摘要层级浏览
+                        </button>
+                        <button type="button" className="rk-btn" onClick={() => setView('graph')}>
+                          关系图谱
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="rk-sop-bar-row">
+                      <div className="rk-sop-strip">
+                        {activeWorkflow?.definition.nodes.map((n, idx) => (
+                          <div key={n.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`rk-sop-node-pill${selectedSopNodeId === n.id ? ' active' : ''}`}
+                              onClick={() => setSelectedSopNodeId(n.id)}
+                            >
+                              <span>{n.label || n.id}</span>
+                              <span style={{ opacity: 0.72, fontSize: 11.5 }}>{n.type}</span>
+                            </button>
+                            {idx < activeWorkflow.definition.nodes.length - 1 && (
+                              <span className="rk-sop-arrow">→</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      {workflows.length > 1 && (
                         <select
-                          className="rk-field"
-                          style={{ width: 'auto', padding: '4px 8px' }}
-                          value={activeWorkflow?.id ?? ''}
+                          className="rk-uk-select-pill"
+                          aria-label="切换项目绑定的 SOP 流程"
+                          value={selectedWorkflowId}
                           onChange={(e) => setSelectedWorkflowId(e.target.value)}
                         >
-                          {workflows.map((w) => (
-                            <option key={w.id} value={w.id}>
-                              {w.name} (@{w.slug})
+                          {workflows.map((wf) => (
+                            <option key={wf.id} value={wf.id}>
+                              {wf.name} (@{wf.slug})
                             </option>
                           ))}
                         </select>
-                      ) : (
-                        <span style={{ fontWeight: 600 }}>{activeWorkflow?.name}</span>
                       )}
                     </div>
-                    {selectedSopProjection && (
-                      <button
-                        type="button"
-                        className="rk-btn-ghost"
-                        onClick={() => {
-                          setSelectedGraphId(`sop:${selectedSopProjection.workflowId}:${selectedSopProjection.nodeId}`);
-                          setGraphFilter('1hop');
-                          setView('graph');
-                          setInspectorOpen(true);
-                        }}
-                      >
-                        在图谱中高亮该节点 ↗
-                      </button>
-                    )}
-                  </div>
 
-                  {/* Horizontal SOP Node Strip */}
-                  <div className="rk-uk-sop-strip">
-                    {(activeWorkflow?.definition.nodes ?? []).map((n, idx) => {
-                      const proj = activeWorkflow ? computeSopNodeContextSummary(activeWorkflow, n, pages) : null;
-                      const isActive = n.id === selectedSopNodeId;
-                      return (
-                        <div key={n.id} className="rk-uk-sop-step-wrap">
-                          <button
-                            type="button"
-                            className={`rk-uk-sop-node${isActive ? ' active' : ''}`}
-                            onClick={() => setSelectedSopNodeId(n.id)}
-                          >
-                            <div className="rk-uk-sop-node-meta tabular-nums">
-                              <span>{String(idx + 1).padStart(2, '0')}</span>
-                              <span className="font-mono">
-                                {proj?.teammateSlug ? `@${proj.teammateSlug}` : n.type}
-                              </span>
-                            </div>
-                            <div className="rk-uk-sop-node-title">{n.label?.trim() || n.id}</div>
-                            {proj && (
-                              <div className="rk-uk-sop-node-stats tabular-nums">
-                                必读 {proj.pinnedPages.length} · 摘要 {proj.readPages.length + proj.oneHopNeighbors.length} · 写{' '}
-                                {proj.writePaths.length}
-                              </div>
-                            )}
-                          </button>
-                          {idx < (activeWorkflow?.definition.nodes.length ?? 0) - 1 && (
-                            <span className="rk-uk-sop-arrow">→</span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Token Budget Comparison Card */}
-                  {selectedSopProjection && (() => {
-                    const used = tieredBudgetMode
-                      ? selectedSopProjection.estimatedTokensTiered
-                      : selectedSopProjection.estimatedTokensLegacy;
-                    const pct = Math.min(100, Math.round((used / selectedSopProjection.budgetTokens) * 100));
-                    const over = used > selectedSopProjection.budgetTokens;
-                    const pinPct = Math.round(pct * 0.52);
-                    const readPct = Math.round(pct * 0.30);
-                    const hopPct = tieredBudgetMode ? Math.max(0, pct - pinPct - readPct) : 0;
-                    return (
+                    {selectedSopProjection && activeWorkflow && (
                       <>
-                        <div className="rk-flat-card rk-uk-budget-card">
-                          <div className="rk-approval-head">
-                            <div className="rk-capsules">
-                              <strong style={{ fontSize: 13 }}>
-                                {selectedSopProjection.nodeLabel} · 上下文注入预算
-                              </strong>
-                              <span className={`${over ? 'rk-pill-danger' : 'rk-pill-ok'} tabular-nums`}>
-                                {used.toLocaleString()} / {selectedSopProjection.budgetTokens.toLocaleString()} tokens
-                                {over
-                                  ? ' · 超预算将截断'
-                                  : selectedSopProjection.savedPercent > 0 && tieredBudgetMode
-                                    ? ` · 省 ${selectedSopProjection.savedPercent}%`
-                                    : ''}
-                              </span>
+                        {/* Budget Card */}
+                        {(() => {
+                          const used = tieredBudgetMode
+                            ? selectedSopProjection.estimatedTokensTiered
+                            : selectedSopProjection.estimatedTokensLegacy;
+                          const pct = Math.min(100, Math.round((used / selectedSopProjection.budgetTokens) * 100));
+                          return (
+                            <div className="rk-c-card rk-budget-bar">
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                <div style={{ fontSize: 13, fontWeight: 500 }}>
+                                  {selectedSopProjection.nodeLabel} 上下文预算
+                                </div>
+                                <div className="rk-uk-meta-line tabular-nums">
+                                  <span>
+                                    已用 {used.toLocaleString()} / {selectedSopProjection.budgetTokens.toLocaleString()} tokens（{pct}%）
+                                  </span>
+                                  <span className="rk-uk-meta-sep">·</span>
+                                  <span>
+                                    {tieredBudgetMode
+                                      ? `分级摘要 + 1-hop（省 ${selectedSopProjection.savedPercent}%）`
+                                      : '旧版全文硬塞'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                                <div className="rk-budget-track">
+                                  <div className={`rk-budget-fill${pct > 85 ? ' over' : ''}`} style={{ width: `${pct}%` }} />
+                                </div>
+                                <div className="rk-uk-pill-seg">
+                                  <button
+                                    type="button"
+                                    className={`rk-uk-pill-seg-btn${tieredBudgetMode ? ' active' : ''}`}
+                                    onClick={() => setTieredBudgetMode(true)}
+                                  >
+                                    分级摘要
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`rk-uk-pill-seg-btn${!tieredBudgetMode ? ' active' : ''}`}
+                                    onClick={() => setTieredBudgetMode(false)}
+                                  >
+                                    旧版全文
+                                  </button>
+                                </div>
+                              </div>
                             </div>
-                            <div className="rk-uk-segmented compact">
-                              <button
-                                type="button"
-                                className={`rk-uk-seg-btn${tieredBudgetMode ? ' active' : ''}`}
-                                onClick={() => setTieredBudgetMode(true)}
-                              >
-                                分级摘要 + 1-hop
-                              </button>
-                              <button
-                                type="button"
-                                className={`rk-uk-seg-btn${!tieredBudgetMode ? ' active' : ''}`}
-                                onClick={() => setTieredBudgetMode(false)}
-                              >
-                                全文硬塞对比
-                              </button>
-                            </div>
-                          </div>
-                          <div className="rk-uk-budget-track">
-                            {over ? (
-                              <div className="rk-uk-budget-seg over" style={{ width: '100%' }} />
-                            ) : (
-                              <>
-                                <div className="rk-uk-budget-seg pin" style={{ width: `${pinPct}%` }} />
-                                <div className="rk-uk-budget-seg read" style={{ width: `${readPct}%` }} />
-                                <div className="rk-uk-budget-seg hop" style={{ width: `${hopPct}%` }} />
-                              </>
-                            )}
-                          </div>
-                          <div className="rk-uk-budget-legend tabular-nums">
-                            <span>Pinned 必读全文 ({selectedSopProjection.pinnedPages.length})</span>
-                            <span>Read 按需摘要 ({selectedSopProjection.readPages.length})</span>
-                            <span>1-hop 双向邻居摘要 ({tieredBudgetMode ? selectedSopProjection.oneHopNeighbors.length : 0})</span>
-                          </div>
-                        </div>
+                          );
+                        })()}
 
-                        {/* 3 Context Buckets */}
-                        <div className="rk-uk-buckets">
-                          <div className="rk-uk-bucket">
-                            <div className="rk-approval-head">
-                              <strong>必读全文（Pinned）</strong>
-                              <span className="rk-pill tabular-nums">{selectedSopProjection.pinnedPages.length}</span>
-                            </div>
-                            <div className="rk-uk-bucket-desc">节点启动时完整注入，确保硬约束不丢失</div>
+                        {/* Pinned Section */}
+                        <div className="rk-c-section">
+                          <div className="rk-c-section-head">
+                            <span className="rk-c-section-label">
+                              必读全文 · Pinned（{selectedSopProjection.pinnedPages.length}）
+                            </span>
+                            <span className="rk-c-section-hint">节点启动完整注入</span>
+                          </div>
+                          <div className="rk-c-card">
                             {selectedSopProjection.pinnedPages.length === 0 ? (
-                              <div className="rk-uk-empty-inline">暂未配置必读页（可从中间栏升格）</div>
+                              <div className="rk-c-row">
+                                <span className="rk-c-row-desc">暂无必读页，可从下方按需摘要或未挂载资料一键升格。</span>
+                              </div>
                             ) : (
                               selectedSopProjection.pinnedPages.map((p) => (
                                 <div
                                   key={p.id}
-                                  className={`rk-uk-doc-card${selectedGraphId === `wiki:${p.path}` ? ' selected' : ''}`}
-                                  onClick={() => {
-                                    setSelectedGraphId(`wiki:${p.path}`);
-                                    setInspectorOpen(true);
+                                  role="button"
+                                  tabIndex={0}
+                                  className="rk-c-row clickable"
+                                  onClick={() => openDetailTarget({ kind: 'wiki', path: p.path })}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') openDetailTarget({ kind: 'wiki', path: p.path });
                                   }}
                                 >
-                                  <div className="rk-uk-doc-title">{p.title}</div>
-                                  <div className="rk-uk-doc-summary">{p.summary || '（无摘要）'}</div>
-                                  <div className="rk-uk-doc-foot">
-                                    <span className="font-mono">{p.path} · v{p.version}</span>
+                                  <div className="rk-c-row-main">
+                                    <div className="rk-c-row-title-line">
+                                      <span className="rk-c-row-title">{p.title}</span>
+                                      <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                                        {p.path}
+                                      </span>
+                                    </div>
+                                    <div className="rk-c-row-desc">{p.summary || '点击查看详情'}</div>
+                                  </div>
+                                  <div className="rk-c-row-right">
                                     {invokeWorkflowRpc && (
                                       <button
                                         type="button"
-                                        className="rk-uk-mini-link"
+                                        className="rk-btn"
+                                        style={{ height: 26, fontSize: 12, borderRadius: 'var(--radius-pill)' }}
+                                        disabled={busy}
                                         onClick={(e) => {
                                           e.stopPropagation();
-                                          void handlePromoteOrDemote(p.path, 'demote');
+                                          void handleMutateSopContext(
+                                            activeWorkflow.id,
+                                            selectedSopProjection.nodeId,
+                                            p.path,
+                                            'demote',
+                                          );
                                         }}
                                       >
                                         降为摘要
                                       </button>
                                     )}
+                                    <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
                                   </div>
                                 </div>
                               ))
                             )}
                           </div>
+                        </div>
 
-                          <div className="rk-uk-bucket">
-                            <div className="rk-approval-head">
-                              <strong>关联摘要（Read + 1-hop）</strong>
-                              <span className="rk-pill tabular-nums">
-                                {selectedSopProjection.readPages.length +
-                                  (tieredBudgetMode ? selectedSopProjection.oneHopNeighbors.length : 0)}
-                              </span>
-                            </div>
-                            <div className="rk-uk-bucket-desc">先注一句话摘要与图谱关系，命中再调 wiki_read 读全文</div>
-                            {selectedSopProjection.readPages.map((p) => (
-                              <div
-                                key={p.id}
-                                className={`rk-uk-doc-card${selectedGraphId === `wiki:${p.path}` ? ' selected' : ''}`}
-                                onClick={() => {
-                                  setSelectedGraphId(`wiki:${p.path}`);
-                                  setInspectorOpen(true);
-                                }}
-                              >
-                                <div className="rk-approval-head">
-                                  <span className="rk-uk-doc-title">{p.title}</span>
-                                  <span className="rk-pill">Read</span>
-                                </div>
-                                <div className="rk-uk-doc-summary">{p.summary || '（无摘要）'}</div>
-                                <div className="rk-uk-doc-foot">
-                                  <span className="font-mono">{p.path}</span>
-                                  {invokeWorkflowRpc && (
-                                    <button
-                                      type="button"
-                                      className="rk-uk-mini-link"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void handlePromoteOrDemote(p.path, 'promote');
-                                      }}
-                                    >
-                                      升为必读
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
-                            {tieredBudgetMode &&
-                              selectedSopProjection.oneHopNeighbors.map((h) => (
-                                <div
-                                  key={`${h.page.id}-${h.relation}`}
-                                  className={`rk-uk-doc-card${selectedGraphId === `wiki:${h.page.path}` ? ' selected' : ''}`}
-                                  onClick={() => {
-                                    setSelectedGraphId(`wiki:${h.page.path}`);
-                                    setInspectorOpen(true);
-                                    setInspectorTab('relations');
-                                  }}
-                                >
-                                  <div className="rk-approval-head">
-                                    <span className="rk-uk-doc-title">{h.page.title}</span>
-                                    <span className="rk-pill-ok">
-                                      {h.relation === 'backlink' ? '← 反链' : '→ 出链'}
-                                    </span>
-                                  </div>
-                                  <div className="rk-uk-doc-summary">{h.page.summary || '（无摘要）'}</div>
-                                  <div className="rk-uk-doc-foot">
-                                    <span className="font-mono">via {h.viaPath}</span>
-                                    {invokeWorkflowRpc && (
-                                      <button
-                                        type="button"
-                                        className="rk-uk-mini-link"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          void handlePromoteOrDemote(h.page.path, 'promote');
-                                        }}
-                                      >
-                                        固定为必读
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-                            {selectedSopProjection.readPages.length === 0 &&
-                              selectedSopProjection.oneHopNeighbors.length === 0 && (
-                                <div className="rk-uk-empty-inline">该节点暂无直读或 1-hop 关联页</div>
-                              )}
+                        {/* Read + 1-Hop Section */}
+                        <div className="rk-c-section">
+                          <div className="rk-c-section-head">
+                            <span className="rk-c-section-label">
+                              按需摘要与 1-hop 邻接 · Read（{selectedSopProjection.readPages.length + selectedSopProjection.oneHopNeighbors.length}）
+                            </span>
+                            <span className="rk-c-section-hint">逼近预算优雅降级，Agent 可调 wiki_read 下钻</span>
                           </div>
-
-                          <div className="rk-uk-bucket">
-                            <div className="rk-approval-head">
-                              <strong>写入与沉淀（Write）</strong>
-                              <span className="rk-pill tabular-nums">{selectedSopProjection.writePaths.length}</span>
-                            </div>
-                            <div className="rk-uk-bucket-desc">节点产出回写至 Wiki 并同步归档 raw/ 原典</div>
-                            {selectedSopProjection.writePaths.length === 0 ? (
-                              <div className="rk-uk-empty-inline">只读/审批节点（运行摘要将自动沉淀至 wiki/outputs/）</div>
+                          <div className="rk-c-card">
+                            {selectedSopProjection.readPages.length === 0 &&
+                            selectedSopProjection.oneHopNeighbors.length === 0 ? (
+                              <div className="rk-c-row">
+                                <span className="rk-c-row-desc">当前节点未配置按需读取页。</span>
+                              </div>
                             ) : (
-                              selectedSopProjection.writePaths.map((wp) => {
-                                const found = pages.find((p) => p.path === wp);
-                                return (
+                              <>
+                                {selectedSopProjection.readPages.map((p) => (
                                   <div
-                                    key={wp}
-                                    className={`rk-uk-doc-card${selectedGraphId === `wiki:${wp}` ? ' selected' : ''}`}
-                                    onClick={() => {
-                                      if (found) {
-                                        setSelectedGraphId(`wiki:${found.path}`);
-                                        setInspectorOpen(true);
-                                      }
+                                    key={p.id}
+                                    role="button"
+                                    tabIndex={0}
+                                    className="rk-c-row clickable"
+                                    onClick={() => openDetailTarget({ kind: 'wiki', path: p.path })}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') openDetailTarget({ kind: 'wiki', path: p.path });
                                     }}
                                   >
-                                    <div className="rk-uk-doc-title">{found?.title ?? wp}</div>
-                                    <div className="rk-uk-doc-summary">
-                                      {found?.summary ?? '尚未生成，将在该节点首次运行后自动创建'}
+                                    <div className="rk-c-row-main">
+                                      <div className="rk-c-row-title-line">
+                                        <span className="rk-c-row-title">{p.title}</span>
+                                        <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                                          {p.path}
+                                        </span>
+                                      </div>
+                                      <div className="rk-c-row-desc">{p.summary || '点击查看详情'}</div>
                                     </div>
-                                    <div className="rk-uk-doc-foot">
-                                      <span className="font-mono">{wp}</span>
-                                      <span className="rk-pill tabular-nums">
-                                        下游 {readerCountByPath.get(wp) ?? 0} 节点消费
-                                      </span>
+                                    <div className="rk-c-row-right">
+                                      {invokeWorkflowRpc && (
+                                        <button
+                                          type="button"
+                                          className="rk-btn"
+                                          style={{ height: 26, fontSize: 12, borderRadius: 'var(--radius-pill)' }}
+                                          disabled={busy}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void handleMutateSopContext(
+                                              activeWorkflow.id,
+                                              selectedSopProjection.nodeId,
+                                              p.path,
+                                              'promote',
+                                            );
+                                          }}
+                                        >
+                                          升为必读
+                                        </button>
+                                      )}
+                                      <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
                                     </div>
                                   </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        </div>
-                      </>
-                    );
-                  })()}
-                </>
-              )}
-            </>
-          )}
-
-          {/* VIEW 2: SUMMARY TIERS VIEW */}
-          {view === 'tiers' && (
-            <>
-              <div className="rk-uk-tier-toolbar">
-                <div className="rk-capsules">
-                  <button
-                    type="button"
-                    className={`rk-kg-pill${tierFilter === 'all' ? ' active' : ''}`}
-                    onClick={() => setTierFilter('all')}
-                  >
-                    全部 ({pages.length + assets.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={`rk-kg-pill${tierFilter === 'L0' ? ' active' : ''}`}
-                    onClick={() => setTierFilter('L0')}
-                  >
-                    L0 索引与公约 ({l0Pages.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={`rk-kg-pill${tierFilter === 'L1' ? ' active' : ''}`}
-                    onClick={() => setTierFilter('L1')}
-                  >
-                    L1 编译摘要 ({l1Pages.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={`rk-kg-pill${tierFilter === 'L2' ? ' active' : ''}`}
-                    onClick={() => setTierFilter('L2')}
-                  >
-                    L2 不可变原典 ({assets.length})
-                  </button>
-                </div>
-
-                <div className="rk-capsules">
-                  <input
-                    className="rk-field"
-                    style={{ width: 220 }}
-                    placeholder="定位摘要 / 反链 / 原典…"
-                    value={searchQuery}
-                    onChange={(e) => {
-                      setSearchQuery(e.target.value);
-                      if (!e.target.value.trim()) setLocateHits(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleRunLocate();
-                    }}
-                  />
-                  <button type="button" className="rk-btn-ghost" onClick={() => void handleRunLocate()}>
-                    搜索
-                  </button>
-                  <label className="rk-btn-ghost" style={{ cursor: 'pointer' }}>
-                    上传原典
-                    <input type="file" style={{ display: 'none' }} onChange={(e) => void handleUploadFile(e)} />
-                  </label>
-                </div>
-              </div>
-
-              {locateHits && (
-                <div className="rk-flat-card" style={{ gap: 8 }}>
-                  <div className="rk-approval-head">
-                    <strong style={{ fontSize: 12.5 }}>定位命中 ({locateHits.length})</strong>
-                    <button type="button" className="rk-uk-mini-link" onClick={() => setLocateHits(null)}>
-                      清除搜索
-                    </button>
-                  </div>
-                  <div className="rk-uk-tier-grid">
-                    {locateHits.map((h) => (
-                      <div
-                        key={h.coordinate}
-                        className="rk-uk-summary-card"
-                        onClick={() => {
-                          if (h.source === 'asset') setSelectedGraphId(`raw:${h.coordinate}`);
-                          else if (h.path) setSelectedGraphId(`wiki:${h.path}`);
-                          setInspectorOpen(true);
-                        }}
-                      >
-                        <div className="rk-approval-head">
-                          <span className="font-mono rk-uk-card-path">{h.path ?? h.coordinate}</span>
-                          {h.viaRelation && (
-                            <span className="rk-pill-ok">
-                              {h.viaRelation === 'backlink' ? '← 反链扩展' : '→ 出链扩展'}
-                            </span>
-                          )}
-                        </div>
-                        <div className="rk-uk-doc-title">{h.title}</div>
-                        <div className="rk-uk-doc-summary">{h.snippet}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {(tierFilter === 'all' || tierFilter === 'L0') && (
-                <div className="rk-uk-tier-section">
-                  <div className="rk-uk-tier-head">
-                    <strong>L0 · 公约与路由总索引</strong>
-                    <span>每次会话自动注入 ≤3KB，作为 Agent 全局知识地图</span>
-                  </div>
-                  <div className="rk-uk-tier-grid">
-                    {l0Pages.map((p) => (
-                      <div
-                        key={p.id}
-                        className={`rk-uk-summary-card${selectedGraphId === `wiki:${p.path}` ? ' selected' : ''}`}
-                        onClick={() => {
-                          setSelectedGraphId(`wiki:${p.path}`);
-                          setInspectorOpen(true);
-                        }}
-                      >
-                        <div className="rk-approval-head">
-                          <span className="font-mono rk-uk-card-path">{p.path}</span>
-                          <span className="rk-pill">v{p.version}</span>
-                        </div>
-                        <div className="rk-uk-doc-title">{p.title}</div>
-                        <div className="rk-uk-doc-summary">{p.summary || '项目总索引与公约'}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {(tierFilter === 'all' || tierFilter === 'L1') && (
-                <div className="rk-uk-tier-section">
-                  <div className="rk-uk-tier-head">
-                    <strong>L1 · 编译摘要与主题页（wiki/）</strong>
-                    <span>默认先看一句话摘要与引用关系，点击卡片在右侧下钻全文或 Diff</span>
-                  </div>
-                  <div className="rk-uk-tier-grid">
-                    {l1Pages.map((p) => {
-                      const sec = classifyWikiSection(p.path);
-                      const bl = backlinkCountByPath.get(p.path) ?? 0;
-                      const rd = readerCountByPath.get(p.path) ?? 0;
-                      return (
-                        <div
-                          key={p.id}
-                          className={`rk-uk-summary-card${selectedGraphId === `wiki:${p.path}` ? ' selected' : ''}`}
-                          onClick={() => {
-                            setSelectedGraphId(`wiki:${p.path}`);
-                            setInspectorOpen(true);
-                          }}
-                        >
-                          <div className="rk-approval-head">
-                            <span className="font-mono rk-uk-card-path">{p.path}</span>
-                            <span className="rk-pill">{sec}</span>
-                          </div>
-                          <div className="rk-uk-doc-title">{p.title}</div>
-                          <div className="rk-uk-doc-summary">{p.summary || p.content.slice(0, 120)}</div>
-                          <div className="rk-uk-doc-foot tabular-nums">
-                            <span>反链 {bl} · 节点在读 {rd}</span>
-                            <span className="font-mono">
-                              {p.updatedByTeammate ? `@${p.updatedByTeammate} · ` : ''}v{p.version}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {l1Pages.length === 0 && (
-                      <div className="rk-uk-empty-inline">暂无 L1 摘要页，可先投入原典并执行 Ingest 或新建页面。</div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {(tierFilter === 'all' || tierFilter === 'L2') && (
-                <div className="rk-uk-tier-section">
-                  <div className="rk-uk-tier-head">
-                    <strong>L2 · 不可变原典区（raw/）</strong>
-                    <span>原始文档、对话与产出只追加不改写，未编译项可一键 Ingest 生成摘要</span>
-                  </div>
-                  <div className="rk-uk-tier-grid">
-                    {assets.map((a) => {
-                      const compiled = ingestedAssetUris.has(a.uri);
-                      return (
-                        <div
-                          key={a.id}
-                          className={`rk-uk-summary-card${selectedGraphId === `raw:${a.uri}` ? ' selected' : ''}`}
-                          onClick={() => {
-                            setSelectedGraphId(`raw:${a.uri}`);
-                            setInspectorOpen(true);
-                          }}
-                        >
-                          <div className="rk-approval-head">
-                            <span className="font-mono rk-uk-card-path">raw/{a.name}</span>
-                            <span className={compiled ? 'rk-pill-ok' : 'rk-pill-warn'}>
-                              {compiled ? '已编译' : '待 Ingest'}
-                            </span>
-                          </div>
-                          <div className="rk-uk-doc-title">{a.name}</div>
-                          <div className="rk-uk-doc-foot tabular-nums">
-                            <span>{formatBytes(a.sizeBytes)} · {a.mimeType}</span>
-                            {!compiled && (
-                              <button
-                                type="button"
-                                className="rk-uk-mini-link"
-                                disabled={ingestingAssetId === a.id}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleIngestRaw(a);
-                                }}
-                              >
-                                {ingestingAssetId === a.id ? '编译中…' : '一键 Ingest'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {assets.length === 0 && (
-                      <div className="rk-uk-empty-inline">暂无原典资产，点击右上角「+ 粘贴原典」或「上传原典」。</div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-
-          {/* VIEW 3: INTERACTIVE KNOWLEDGE GRAPH */}
-          {view === 'graph' && (
-            <KnowledgeGraphCanvas
-              graph={mergedGraph}
-              selectedId={selectedGraphId}
-              neighborhood={selectedNeighborhood}
-              filter={graphFilter}
-              onFilterChange={setGraphFilter}
-              onSelectNode={selectGraphNode}
-            />
-          )}
-        </section>
-
-        {/* SHARED RIGHT INSPECTOR DRAWER */}
-        {inspectorOpen && (activePage || activeAsset || activeGraphSopNode) && (
-          <aside className="rk-uk-inspector" aria-label="知识检视抽屉">
-            <div className="rk-uk-insp-head">
-              <div style={{ minWidth: 0 }}>
-                <div className="rk-uk-insp-title">
-                  {activePage?.title ?? activeAsset?.name ?? activeGraphSopNode?.nodeLabel}
-                </div>
-                <div className="rk-uk-insp-path font-mono">
-                  {activePage
-                    ? `${activePage.path} · v${activePage.version}`
-                    : activeAsset
-                      ? `raw/${activeAsset.name} · ${formatBytes(activeAsset.sizeBytes)}`
-                      : `SOP @${activeGraphSopNode?.workflowSlug} · ${activeGraphSopNode?.nodeId}`}
-                </div>
-              </div>
-              <button type="button" className="rk-btn-ghost" onClick={() => setInspectorOpen(false)}>
-                收起
-              </button>
-            </div>
-
-            {activeGraphSopNode ? (
-              <div className="rk-uk-insp-body">
-                <div className="rk-uk-impact-box">
-                  节点执行时优先注入 <strong>{activeGraphSopNode.pinnedPages.length} 篇必读全文</strong> +{' '}
-                  <strong>
-                    {activeGraphSopNode.readPages.length + activeGraphSopNode.oneHopNeighbors.length} 条摘要与 1-hop 邻接
-                  </strong>
-                  （约 {activeGraphSopNode.estimatedTokensTiered} tokens）。
-                </div>
-                <button
-                  type="button"
-                  className="rk-btn-solid"
-                  onClick={() => {
-                    setSelectedWorkflowId(activeGraphSopNode.workflowId);
-                    setSelectedSopNodeId(activeGraphSopNode.nodeId);
-                    setView('workflow');
-                  }}
-                >
-                  切到流程视图调整该节点上下文
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="rk-uk-insp-tabs">
-                  <button
-                    type="button"
-                    className={`rk-uk-insp-tab${inspectorTab === 'summary' ? ' active' : ''}`}
-                    onClick={() => setInspectorTab('summary')}
-                  >
-                    摘要
-                  </button>
-                  <button
-                    type="button"
-                    className={`rk-uk-insp-tab${inspectorTab === 'relations' ? ' active' : ''}`}
-                    onClick={() => setInspectorTab('relations')}
-                  >
-                    关系
-                  </button>
-                  <button
-                    type="button"
-                    className={`rk-uk-insp-tab${inspectorTab === 'agent' ? ' active' : ''}`}
-                    onClick={() => setInspectorTab('agent')}
-                  >
-                    Agent 视角
-                  </button>
-                  <button
-                    type="button"
-                    className={`rk-uk-insp-tab${inspectorTab === 'full' ? ' active' : ''}`}
-                    onClick={() => setInspectorTab('full')}
-                  >
-                    {activePage ? '全文 / 编辑' : '原文'}
-                  </button>
-                  {activePage && (
-                    <button
-                      type="button"
-                      className={`rk-uk-insp-tab${inspectorTab === 'history' ? ' active' : ''}`}
-                      onClick={() => setInspectorTab('history')}
-                    >
-                      历史 ({revisions.length})
-                    </button>
-                  )}
-                </div>
-
-                <div className="rk-uk-insp-body">
-                  {inspectorTab === 'summary' && (
-                    <>
-                      <div className="rk-uk-summary-box">
-                        {activePage
-                          ? activePage.summary || '（该页面暂未填写一句话摘要）'
-                          : previewAsset?.textContent?.slice(0, 260) ||
-                            `${activeAsset?.kind} · ${activeAsset?.mimeType}（不可变原典）`}
-                      </div>
-                      {activeAsset && !ingestedAssetUris.has(activeAsset.uri) && (
-                        <div className="rk-uk-warn-box">
-                          <strong>未编译原典：</strong>尚未通过 Ingest 生成摘要页，SOP 节点当前无法直接检索其摘要。
-                          <div style={{ marginTop: 8 }}>
-                            <button
-                              type="button"
-                              className="rk-btn-solid"
-                              disabled={busy}
-                              onClick={() => void handleIngestRaw(activeAsset)}
-                            >
-                              立即一键 Ingest 编译
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                      {activePage && selectedNeighborhood && (
-                        <div className="rk-uk-impact-box">
-                          <strong>反向影响分析：</strong>修改此页将影响{' '}
-                          <strong>{selectedNeighborhood.backlinkNodes.length} 篇反链文档</strong> 与{' '}
-                          <strong>{selectedNeighborhood.readingSopNodes.length} 个下游 SOP 节点</strong>
-                          {selectedNeighborhood.readingSopNodes.length > 0
-                            ? `（${selectedNeighborhood.readingSopNodes.map((n) => n.label).join('、')}）`
-                            : ''}
-                          。
-                        </div>
-                      )}
-                      <div className="rk-capsules">
-                        <button type="button" className="rk-btn-ghost" onClick={() => setInspectorTab('agent')}>
-                          查看 Agent 摘要 JSON
-                        </button>
-                        <button type="button" className="rk-btn-ghost" onClick={() => setInspectorTab('full')}>
-                          展开全文
-                        </button>
-                      </div>
-                    </>
-                  )}
-
-                  {inspectorTab === 'relations' && selectedNeighborhood && (
-                    <>
-                      {selectedNeighborhood.rawSourceNodes.length > 0 && (
-                        <div className="rk-uk-rel-group">
-                          <div className="rk-section-label">溯源原典（compiled_from）</div>
-                          {selectedNeighborhood.rawSourceNodes.map((n) => (
-                            <button key={n.id} type="button" className="rk-uk-rel-row" onClick={() => selectGraphNode(n)}>
-                              <span>{n.label}</span>
-                              <span className="rk-pill-warn">raw/</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {selectedNeighborhood.compiledTargetNodes.length > 0 && (
-                        <div className="rk-uk-rel-group">
-                          <div className="rk-section-label">已编译摘要页</div>
-                          {selectedNeighborhood.compiledTargetNodes.map((n) => (
-                            <button key={n.id} type="button" className="rk-uk-rel-row" onClick={() => selectGraphNode(n)}>
-                              <span>{n.label}</span>
-                              <span className="rk-pill-ok">wiki/</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      <div className="rk-uk-rel-group">
-                        <div className="rk-section-label">
-                          被谁引用 · 反链 Backlinks ({selectedNeighborhood.backlinkNodes.length})
-                        </div>
-                        {selectedNeighborhood.backlinkNodes.length === 0 ? (
-                          <div className="rk-uk-empty-inline">暂无反向引用</div>
-                        ) : (
-                          selectedNeighborhood.backlinkNodes.map((n) => (
-                            <button key={n.id} type="button" className="rk-uk-rel-row" onClick={() => selectGraphNode(n)}>
-                              <span>{n.label}</span>
-                              <span className="rk-pill-ok">← 反链</span>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                      <div className="rk-uk-rel-group">
-                        <div className="rk-section-label">
-                          引用了 · 出链 Outbound ({selectedNeighborhood.outboundNodes.length})
-                        </div>
-                        {selectedNeighborhood.outboundNodes.length === 0 ? (
-                          <div className="rk-uk-empty-inline">暂无出链</div>
-                        ) : (
-                          selectedNeighborhood.outboundNodes.map((n) => (
-                            <button key={n.id} type="button" className="rk-uk-rel-row" onClick={() => selectGraphNode(n)}>
-                              <span>{n.label}</span>
-                              <span className="rk-pill">→ 引用</span>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                      <div className="rk-uk-rel-group">
-                        <div className="rk-section-label">
-                          关联 SOP 节点 ({selectedNeighborhood.readingSopNodes.length + selectedNeighborhood.writingSopNodes.length})
-                        </div>
-                        {selectedNeighborhood.readingSopNodes.map((n) => (
-                          <button
-                            key={n.id}
-                            type="button"
-                            className="rk-uk-rel-row"
-                            onClick={() => {
-                              if (n.workflowId) setSelectedWorkflowId(n.workflowId);
-                              if (n.nodeId) setSelectedSopNodeId(n.nodeId);
-                              setView('workflow');
-                            }}
-                          >
-                            <span>{n.label}</span>
-                            <span className="rk-pill">读取</span>
-                          </button>
-                        ))}
-                        {selectedNeighborhood.writingSopNodes.map((n) => (
-                          <button
-                            key={n.id}
-                            type="button"
-                            className="rk-uk-rel-row"
-                            onClick={() => {
-                              if (n.workflowId) setSelectedWorkflowId(n.workflowId);
-                              if (n.nodeId) setSelectedSopNodeId(n.nodeId);
-                              setView('workflow');
-                            }}
-                          >
-                            <span>{n.label}</span>
-                            <span className="rk-pill-ok">写入</span>
-                          </button>
-                        ))}
-                      </div>
-                    </>
-                  )}
-
-                  {inspectorTab === 'agent' && (
-                    <>
-                      <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                        Agent 运行时调用 <code className="font-mono">wiki_neighbors</code> 收到的结构化图谱摘要（省 Token 防盲读全文）：
-                      </div>
-                      <pre className="rk-uk-code-block font-mono">
-                        {neighborsResult ? JSON.stringify(neighborsResult, null, 2) : '加载中…'}
-                      </pre>
-                    </>
-                  )}
-
-                  {inspectorTab === 'full' && (
-                    <>
-                      {activePage ? (
-                        editing ? (
-                          <div className="rk-rp-stack" style={{ gap: 8 }}>
-                            <input
-                              className="rk-field"
-                              value={draftTitle}
-                              onChange={(e) => setDraftTitle(e.target.value)}
-                              placeholder="页面标题"
-                            />
-                            <input
-                              className="rk-field"
-                              value={draftSummary}
-                              onChange={(e) => setDraftSummary(e.target.value)}
-                              placeholder="一句话摘要（用于 L0/1-hop 节点查询）"
-                            />
-                            <textarea
-                              className="rk-field font-mono"
-                              rows={14}
-                              value={draftContent}
-                              onChange={(e) => setDraftContent(e.target.value)}
-                            />
-                            <div className="rk-capsules">
-                              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleSavePage()}>
-                                保存新版本
-                              </button>
-                              <button type="button" className="rk-btn-ghost" onClick={() => setEditing(false)}>
-                                取消
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="rk-capsules">
-                              <button type="button" className="rk-btn-ghost" onClick={() => setEditing(true)}>
-                                编辑正文与摘要
-                              </button>
-                              {activePage.path !== 'wiki/index.md' && activePage.path !== 'SCHEMA.md' && (
-                                <button type="button" className="rk-btn-ghost" disabled={busy} onClick={() => void handleDeletePage()}>
-                                  删除页
-                                </button>
-                              )}
-                            </div>
-                            <pre className="rk-uk-code-block" style={{ whiteSpace: 'pre-wrap' }}>
-                              {activePage.content}
-                            </pre>
-                          </>
-                        )
-                      ) : activeAsset ? (
-                        <>
-                          <div className="rk-capsules">
-                            <span className="rk-pill font-mono">{activeAsset.uri}</span>
-                            <button
-                              type="button"
-                              className="rk-btn-ghost"
-                              disabled={busy}
-                              onClick={() =>
-                                void invokeKmRpc('assetDelete', { assetId: activeAsset.id }).then(() => {
-                                  setSelectedGraphId('');
-                                  void refreshAll();
-                                  onNotice?.(`已删除原典 raw/${activeAsset.name}`);
-                                })
-                              }
-                            >
-                              删除原典
-                            </button>
-                          </div>
-                          <pre className="rk-uk-code-block" style={{ whiteSpace: 'pre-wrap' }}>
-                            {previewAsset?.textContent ?? '（二进制原典，无法以纯文本预览）'}
-                          </pre>
-                        </>
-                      ) : null}
-                    </>
-                  )}
-
-                  {inspectorTab === 'history' && activePage && (
-                    <>
-                      {activeDiff && (
-                        <div className="rk-flat-card" style={{ gap: 6 }}>
-                          <div className="rk-approval-head">
-                            <strong className="font-mono" style={{ fontSize: 11.5 }}>
-                              Diff v{activeDiff.fromVersion} → v{activeDiff.toVersion} (+{activeDiff.addedLines}/-{activeDiff.removedLines})
-                            </strong>
-                            <button type="button" className="rk-uk-mini-link" onClick={() => setActiveDiff(null)}>
-                              关闭
-                            </button>
-                          </div>
-                          <pre className="rk-uk-code-block font-mono">{activeDiff.unifiedText || '无文本差异'}</pre>
-                        </div>
-                      )}
-                      {revisions.map((rev) => (
-                        <div key={rev.id} className="rk-uk-rel-row" style={{ cursor: 'default' }}>
-                          <div>
-                            <div className="font-mono" style={{ fontWeight: 600 }}>
-                              v{rev.version} {rev.teammateSlug ? `· @${rev.teammateSlug}` : ''}
-                            </div>
-                            <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                              {rev.commitMessage || '版本更新'}
-                            </div>
-                          </div>
-                          <div className="rk-capsules">
-                            {rev.version < activePage.version && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="rk-uk-mini-link"
-                                  onClick={() =>
-                                    void invokeKmRpc<WikiDiffResult>('wikiDiff', {
-                                      projectId,
-                                      path: activePage.path,
-                                      fromVersion: rev.version,
-                                      toVersion: activePage.version,
-                                    }).then((d) => setActiveDiff(d))
-                                  }
-                                >
-                                  Diff
-                                </button>
-                                <button
-                                  type="button"
-                                  className="rk-uk-mini-link"
-                                  onClick={() =>
-                                    void invokeKmRpc('wikiRevert', {
-                                      projectId,
-                                      path: activePage.path,
-                                      targetVersion: rev.version,
-                                    }).then(() => {
-                                      void refreshAll();
-                                      onNotice?.(`已回滚 ${activePage.path} 至 v${rev.version}`);
-                                    })
-                                  }
-                                >
-                                  回滚
-                                </button>
+                                ))}
+                                {selectedSopProjection.oneHopNeighbors.map((nb) => (
+                                  <button
+                                    key={`nb-${nb.page.id}`}
+                                    type="button"
+                                    className="rk-c-row clickable"
+                                    onClick={() => openDetailTarget({ kind: 'wiki', path: nb.page.path })}
+                                  >
+                                    <div className="rk-c-row-main">
+                                      <div className="rk-c-row-title-line">
+                                        <span className="rk-c-row-title">{nb.page.title}</span>
+                                        <span className="rk-badge">
+                                          {nb.relation === 'backlink' ? '← 1-hop 反链' : '→ 1-hop 出链'}
+                                        </span>
+                                      </div>
+                                      <div className="rk-c-row-desc">{nb.page.summary || nb.viaPath}</div>
+                                    </div>
+                                    <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
+                                  </button>
+                                ))}
                               </>
                             )}
                           </div>
                         </div>
+
+                        {/* Writes Section */}
+                        <div className="rk-c-section">
+                          <div className="rk-c-section-head">
+                            <span className="rk-c-section-label">
+                              本节点写入产物 · Writes（{selectedSopProjection.writePages.length}）
+                            </span>
+                            <span className="rk-c-section-hint">节点完成后沉淀回写</span>
+                          </div>
+                          <div className="rk-c-card">
+                            {selectedSopProjection.writePages.length === 0 ? (
+                              <div className="rk-c-row">
+                                <span className="rk-c-row-desc">当前节点为只读或未绑定写入目标页面。</span>
+                              </div>
+                            ) : (
+                              selectedSopProjection.writePages.map((p) => (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  className="rk-c-row clickable"
+                                  onClick={() => openDetailTarget({ kind: 'wiki', path: p.path })}
+                                >
+                                  <div className="rk-c-row-main">
+                                    <div className="rk-c-row-title-line">
+                                      <span className="rk-c-row-title">{p.title}</span>
+                                      <span className="rk-badge-ok">写入目标</span>
+                                    </div>
+                                    <div className="rk-c-row-desc">{p.summary || p.path}</div>
+                                  </div>
+                                  <div className="rk-c-row-right">
+                                    <span className="rk-uk-meta-line tabular-nums">v{p.version}</span>
+                                    <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
+                                  </div>
+                                </button>
+                              ))
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Unmounted Docs Section */}
+                        {unmountedForSop.length > 0 && (
+                          <div className="rk-c-section">
+                            <div className="rk-c-section-head">
+                              <span className="rk-c-section-label">
+                                未挂载到本节点的资料（{unmountedForSop.length}）
+                              </span>
+                              <span className="rk-c-section-hint">一键挂给当前节点读取</span>
+                            </div>
+                            <div className="rk-c-card">
+                              {unmountedForSop.slice(0, 10).map((p) => (
+                                <div
+                                  key={p.id}
+                                  role="button"
+                                  tabIndex={0}
+                                  className="rk-c-row clickable"
+                                  onClick={() => openDetailTarget({ kind: 'wiki', path: p.path })}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') openDetailTarget({ kind: 'wiki', path: p.path });
+                                  }}
+                                >
+                                  <div className="rk-c-row-main">
+                                    <div className="rk-c-row-title-line">
+                                      <span className="rk-c-row-title">{p.title}</span>
+                                      <span className="rk-badge-warn">未挂载</span>
+                                    </div>
+                                    <div className="rk-c-row-desc">{p.summary || p.path}</div>
+                                  </div>
+                                  {invokeWorkflowRpc && (
+                                    <button
+                                      type="button"
+                                      className="rk-btn"
+                                      style={{ height: 26, fontSize: 12, borderRadius: 'var(--radius-pill)' }}
+                                      disabled={busy}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleMutateSopContext(
+                                          activeWorkflow.id,
+                                          selectedSopProjection.nodeId,
+                                          p.path,
+                                          'attach',
+                                        );
+                                      }}
+                                    >
+                                      + 挂给本节点
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {/* VIEW 2: SUMMARY TIERS (L0 / L1 / L2 with Inline Filter Bar) */}
+            {view === 'tiers' && (
+              <>
+                <div className="rk-filter-bar">
+                  <div className="rk-uk-pill-seg">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['L0', 'L0 索引'],
+                        ['L1', 'L1 摘要'],
+                        ['L2', 'L2 原典'],
+                        ['pending', '待编译'],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={`rk-uk-pill-seg-btn${tierFilter === k ? ' active' : ''}`}
+                        onClick={() => setTierFilter(k)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="rk-mini-search">
+                    {KnowledgeIcons.search!()}
+                    <input
+                      type="text"
+                      placeholder="过滤本空间页面…"
+                      value={vaultSearch}
+                      onChange={(e) => setVaultSearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {filteredL0.length > 0 && (
+                  <div className="rk-c-section">
+                    <div className="rk-c-section-head">
+                      <span className="rk-c-section-label">L0 总索引与公约（{filteredL0.length}）</span>
+                      <span className="rk-c-section-hint">会话启动自动注入</span>
+                    </div>
+                    <div className="rk-c-card">
+                      {filteredL0.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="rk-c-row clickable"
+                          onClick={() => openDetailTarget({ kind: 'wiki', path: p.path })}
+                        >
+                          <div className="rk-c-row-main">
+                            <div className="rk-c-row-title-line">
+                              <span className="rk-c-row-title">{p.title}</span>
+                              <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                                {p.path}
+                              </span>
+                            </div>
+                            <div className="rk-c-row-desc">{p.summary || '总览索引与编译公约'}</div>
+                          </div>
+                          <div className="rk-c-row-right">
+                            <span className="rk-uk-meta-line tabular-nums">v{p.version}</span>
+                            <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
+                          </div>
+                        </button>
                       ))}
-                    </>
+                    </div>
+                  </div>
+                )}
+
+                {filteredL1.length > 0 && (
+                  <div className="rk-c-section">
+                    <div className="rk-c-section-head">
+                      <span className="rk-c-section-label">L1 编译摘要页（{filteredL1.length}）</span>
+                      <span className="rk-c-section-hint">点击进入沉浸阅读、全屏 CodeMirror 6 编辑与 Diff</span>
+                    </div>
+                    <div className="rk-c-card">
+                      {filteredL1.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="rk-c-row clickable"
+                          onClick={() => openDetailTarget({ kind: 'wiki', path: p.path })}
+                        >
+                          <div className="rk-c-row-main">
+                            <div className="rk-c-row-title-line">
+                              <span className="rk-c-row-title">{p.title}</span>
+                              <span className="font-mono" style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                                {p.path}
+                              </span>
+                            </div>
+                            <div className="rk-c-row-desc">{p.summary || '点击查看正文'}</div>
+                          </div>
+                          <div className="rk-c-row-right">
+                            <span className="rk-uk-meta-line tabular-nums">
+                              v{p.version} · 反链 {backlinkCountByPath.get(p.path) ?? 0}
+                            </span>
+                            <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {filteredRaw.length > 0 && (
+                  <div className="rk-c-section">
+                    <div className="rk-c-section-head">
+                      <span className="rk-c-section-label">L2 不可变原典 · raw/（{filteredRaw.length}）</span>
+                      <span className="rk-c-section-hint">AI 硬只读，支持 PDF / CSV 表格 / 图片直览与编译</span>
+                    </div>
+                    <div className="rk-c-card">
+                      {filteredRaw.map((a) => {
+                        const compiled = ingestedAssetUris.has(a.uri);
+                        return (
+                          <div
+                            key={a.id}
+                            role="button"
+                            tabIndex={0}
+                            className="rk-c-row clickable"
+                            onClick={() => openDetailTarget({ kind: 'raw', assetUri: a.uri })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') openDetailTarget({ kind: 'raw', assetUri: a.uri });
+                            }}
+                          >
+                            <div className="rk-c-row-main">
+                              <div className="rk-c-row-title-line">
+                                <span className="rk-c-row-title font-mono" style={{ fontSize: 12.5 }}>
+                                  raw/{a.name}
+                                </span>
+                                {!compiled && <span className="rk-badge-warn">待编译</span>}
+                                <span className="rk-badge font-mono">{a.kind}</span>
+                              </div>
+                              <div className="rk-c-row-desc">
+                                {formatBytes(a.sizeBytes)} · {a.mimeType}
+                              </div>
+                            </div>
+                            <div className="rk-c-row-right">
+                              {!compiled && !readonly && (
+                                <button
+                                  type="button"
+                                  className="rk-btn-solid"
+                                  style={{ height: 26, fontSize: 12, borderRadius: 'var(--radius-pill)' }}
+                                  disabled={busy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleIngestRaw(a);
+                                  }}
+                                >
+                                  编译
+                                </button>
+                              )}
+                              <span style={{ color: 'var(--text-tertiary)' }}>{KnowledgeIcons.chevR!()}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {filteredL0.length + filteredL1.length + filteredRaw.length === 0 && (
+                  <div className="rk-c-card">
+                    <div className="rk-c-row">
+                      <span className="rk-c-row-desc">当前筛选条件下暂无文档，点击右上角「+ 新建」投入资料或新建知识页。</span>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CINDY MODALS (Paste Raw / New Page / Snapshots / Lint) */}
+      {modal && (
+        <div className="rk-uk-modal-backdrop" onClick={() => setModal(null)}>
+          <div className="rk-uk-modal-card" onClick={(e) => e.stopPropagation()}>
+            {modal === 'paste_raw' && (
+              <>
+                <div className="rk-uk-modal-head">
+                  <h3>粘贴原始上下文到 raw/</h3>
+                  <button type="button" className="rk-icon-btn" onClick={() => setModal(null)}>
+                    {KnowledgeIcons.x!()}
+                  </button>
+                </div>
+                <div className="rk-uk-form-col">
+                  <label className="rk-uk-form-label">文件名</label>
+                  <input
+                    className="rk-field"
+                    placeholder="例如：架构评审纪要.md"
+                    value={rawPasteName}
+                    onChange={(e) => setRawPasteName(e.target.value)}
+                  />
+                </div>
+                <div className="rk-uk-form-col">
+                  <label className="rk-uk-form-label">原始内容（归档后 AI 硬只读）</label>
+                  <textarea
+                    className="rk-kr-ta"
+                    rows={7}
+                    placeholder="粘贴 PRD 节选、会议纪要、错误日志或外部规格…"
+                    value={rawPasteContent}
+                    onChange={(e) => setRawPasteContent(e.target.value)}
+                  />
+                </div>
+                <div className="rk-uk-modal-foot">
+                  <button
+                    type="button"
+                    className="rk-btn"
+                    disabled={busy || !rawPasteContent.trim()}
+                    onClick={() => void handleSavePastedRaw(false)}
+                  >
+                    仅归档 raw/
+                  </button>
+                  <button
+                    type="button"
+                    className="rk-btn-solid"
+                    disabled={busy || !rawPasteContent.trim()}
+                    onClick={() => void handleSavePastedRaw(true)}
+                  >
+                    {busy ? '处理中…' : '归档并立即编译'}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal === 'new_page' && (
+              <>
+                <div className="rk-uk-modal-head">
+                  <h3>新建 Wiki 知识页</h3>
+                  <button type="button" className="rk-icon-btn" onClick={() => setModal(null)}>
+                    {KnowledgeIcons.x!()}
+                  </button>
+                </div>
+                <div className="rk-uk-form-col">
+                  <label className="rk-uk-form-label">页面标题</label>
+                  <input
+                    className="rk-field"
+                    placeholder="例如：灰度切流回滚手册"
+                    value={newPageTitle}
+                    onChange={(e) => setNewPageTitle(e.target.value)}
+                  />
+                </div>
+                <div className="rk-uk-form-col">
+                  <label className="rk-uk-form-label">分类目录</label>
+                  <select
+                    className="rk-field"
+                    value={newPageSection}
+                    onChange={(e) => setNewPageSection(e.target.value as WikiSectionId)}
+                  >
+                    <option value="concepts">wiki/concepts/（主题与架构规格）</option>
+                    <option value="entities">wiki/entities/（模块、表结构与分工）</option>
+                    <option value="outputs">wiki/outputs/（阶段产出与总结）</option>
+                  </select>
+                </div>
+                <div className="rk-uk-modal-foot">
+                  <button type="button" className="rk-btn" onClick={() => setModal(null)}>
+                    取消
+                  </button>
+                  <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleCreatePage()}>
+                    创建并全屏编辑
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal === 'snapshots' && (
+              <>
+                <div className="rk-uk-modal-head">
+                  <h3>上下文快照与版本对比</h3>
+                  <button type="button" className="rk-icon-btn" onClick={() => setModal(null)}>
+                    {KnowledgeIcons.x!()}
+                  </button>
+                </div>
+                <div className="rk-c-card">
+                  {snapshots.length === 0 ? (
+                    <div className="rk-c-row">
+                      <span className="rk-c-row-desc">尚无快照，点击右下角「固化当前快照」保存此刻全部版本。</span>
+                    </div>
+                  ) : (
+                    snapshots.map((s, idx) => (
+                      <div key={s.id} className="rk-c-row" style={{ padding: '11px 14px' }}>
+                        <div className="rk-c-row-main">
+                          <div className="rk-c-row-title-line">
+                            <span className="rk-c-row-title">{s.label}</span>
+                            <span className="rk-badge tabular-nums">{Object.keys(s.wikiManifest).length} 页</span>
+                          </div>
+                          <span className="rk-uk-meta-line">{new Date(s.createdAtMs).toLocaleString()}</span>
+                        </div>
+                        {idx < snapshots.length - 1 && (
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() =>
+                              void invokeKmRpc<ContextSnapshotDiff>('contextSnapshotDiff', {
+                                projectId,
+                                fromSnapshotId: snapshots[idx + 1]!.id,
+                                toSnapshotId: s.id,
+                              })
+                                .then(setSnapshotDiff)
+                                .catch(() => {})
+                            }
+                          >
+                            对比上一版
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+                {snapshotDiff && (
+                  <div className="rk-c-card" style={{ padding: '10px 14px', fontSize: 12 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                      变更汇总：{snapshotDiff.wikiChanges.length} 页变化 · +{snapshotDiff.addedAssets.length} / -
+                      {snapshotDiff.removedAssets.length} 原典
+                    </div>
+                    {snapshotDiff.wikiChanges.slice(0, 12).map((c) => (
+                      <div key={c.path} className="font-mono" style={{ color: 'var(--text-secondary)' }}>
+                        [{c.change}] {c.path}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="rk-uk-modal-foot">
+                  <button type="button" className="rk-btn" onClick={() => setModal(null)}>
+                    关闭
+                  </button>
+                  {!readonly && (
+                    <button
+                      type="button"
+                      className="rk-btn-solid"
+                      disabled={busy}
+                      onClick={() => void handleCreateSnapshot()}
+                    >
+                      固化当前快照
+                    </button>
                   )}
                 </div>
               </>
             )}
-          </aside>
-        )}
-      </div>
 
-      {/* Modal: Create New Wiki Page */}
-      {showNewPage && (
-        <div className="rk-modal-backdrop" onClick={() => setShowNewPage(false)}>
-          <div className="rk-modal" onClick={(e) => e.stopPropagation()}>
-            <strong>新建 Wiki 知识页</strong>
-            <input
-              className="rk-field font-mono"
-              value={newPagePath}
-              onChange={(e) => setNewPagePath(e.target.value)}
-              placeholder="wiki/concepts/auth-design.md"
-            />
-            <input
-              className="rk-field"
-              value={newPageTitle}
-              onChange={(e) => setNewPageTitle(e.target.value)}
-              placeholder="页面标题"
-            />
-            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="rk-btn-ghost" onClick={() => setShowNewPage(false)}>
-                取消
-              </button>
-              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleCreatePage()}>
-                创建
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Paste Raw Context */}
-      {showPasteRaw && (
-        <div className="rk-modal-backdrop" onClick={() => setShowPasteRaw(false)}>
-          <div className="rk-modal" onClick={(e) => e.stopPropagation()}>
-            <strong>投入不可变原典（L2 raw/）</strong>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              原始内容只追加保存于 <code className="font-mono">raw/</code>（LLM 硬只读），支持保存后立即 Ingest 编译进知识图谱。
-            </div>
-            <input
-              className="rk-field"
-              value={rawPasteName}
-              onChange={(e) => setRawPasteName(e.target.value)}
-              placeholder="文件名（如：需求评审纪要.md）"
-            />
-            <textarea
-              className="rk-field"
-              rows={7}
-              value={rawPasteContent}
-              onChange={(e) => setRawPasteContent(e.target.value)}
-              placeholder="粘贴原始需求、会议纪要、接口文档或日志…"
-            />
-            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="rk-btn-ghost" onClick={() => setShowPasteRaw(false)}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="rk-btn-ghost"
-                disabled={busy || !rawPasteContent.trim()}
-                onClick={() => void handleSavePastedRaw(false)}
-              >
-                仅保存原典
-              </button>
-              <button
-                type="button"
-                className="rk-btn-solid"
-                disabled={busy || !rawPasteContent.trim()}
-                onClick={() => void handleSavePastedRaw(true)}
-              >
-                保存并立即 Ingest
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Context Snapshots */}
-      {showSnapshotsModal && (
-        <div className="rk-modal-backdrop" onClick={() => setShowSnapshotsModal(false)}>
-          <div className="rk-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="rk-approval-head">
-              <strong>知识库不可变快照 ({snapshots.length})</strong>
-              <button type="button" className="rk-btn-solid" disabled={busy} onClick={() => void handleCreateSnapshot()}>
-                + 固化当前快照
-              </button>
-            </div>
-            <div className="rk-rp-stack" style={{ maxHeight: 300, overflowY: 'auto', gap: 6 }}>
-              {snapshots.length === 0 ? (
-                <div className="rk-uk-empty-inline">暂无快照，固化后可供 SOP 锁版运行与跨版本对比。</div>
-              ) : (
-                snapshots.map((s, idx) => (
-                  <div key={s.id} className="rk-uk-rel-row" style={{ cursor: 'default' }}>
-                    <div>
-                      <div style={{ fontWeight: 600 }}>{s.label}</div>
-                      <div className="font-mono" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                        {Object.keys(s.wikiManifest).length} 页 · {s.assetUris.length} 原典
-                      </div>
-                    </div>
-                    {idx > 0 && snapshots[0] && (
-                      <button
-                        type="button"
-                        className="rk-uk-mini-link"
-                        onClick={() =>
-                          void invokeKmRpc<ContextSnapshotDiff>('contextSnapshotDiff', {
-                            projectId,
-                            fromSnapshotId: s.id,
-                            toSnapshotId: snapshots[0]!.id,
-                          }).then((d) => setSnapshotDiff(d))
-                        }
-                      >
-                        与最新对比
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-              {snapshotDiff && (
-                <div className="rk-uk-summary-box font-mono" style={{ fontSize: 11 }}>
-                  变更页面 {snapshotDiff.wikiChanges.length} · 新增原典 {snapshotDiff.addedAssets.length} · 移除原典{' '}
-                  {snapshotDiff.removedAssets.length}
+            {modal === 'lint' && (
+              <>
+                <div className="rk-uk-modal-head">
+                  <h3>知识库 Lint 健康体检</h3>
+                  <button type="button" className="rk-icon-btn" onClick={() => setModal(null)}>
+                    {KnowledgeIcons.x!()}
+                  </button>
                 </div>
-              )}
-            </div>
-            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="rk-btn-ghost" onClick={() => setShowSnapshotsModal(false)}>
-                关闭
-              </button>
-            </div>
+                <div className="rk-c-card">
+                  {!lintReport || lintReport.issues.length === 0 ? (
+                    <div className="rk-c-row">
+                      <span className="rk-c-row-desc">体检通过：0 断链 · 0 孤立页 · 0 未编译原典。</span>
+                    </div>
+                  ) : (
+                    lintReport.issues.map((iss, idx) => (
+                      <div key={`${iss.kind}-${iss.pagePath}-${idx}`} className="rk-c-row" style={{ padding: '11px 14px' }}>
+                        <div className="rk-c-row-main">
+                          <div className="rk-c-row-title-line">
+                            <span className="rk-c-row-title font-mono" style={{ fontSize: 12 }}>
+                              {iss.pagePath}
+                            </span>
+                            <span className="rk-badge-warn">{iss.kind}</span>
+                          </div>
+                          <div className="rk-c-row-desc">{iss.message}</div>
+                        </div>
+                        {iss.kind !== 'missing_schema' && iss.kind !== 'missing_index' && (
+                          <button
+                            type="button"
+                            className="rk-btn-ghost-sm"
+                            onClick={() => {
+                              setModal(null);
+                              if (iss.kind === 'unreferenced_asset' && iss.target) {
+                                openDetailTarget({ kind: 'raw', assetUri: iss.target });
+                              } else {
+                                openDetailTarget({ kind: 'wiki', path: iss.pagePath });
+                              }
+                            }}
+                          >
+                            查看
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="rk-uk-modal-foot">
+                  <button type="button" className="rk-btn" onClick={() => setModal(null)}>
+                    关闭
+                  </button>
+                  <button
+                    type="button"
+                    className="rk-btn-solid"
+                    onClick={() => {
+                      setModal(null);
+                      setView('graph');
+                      setGraphFilter('lint');
+                    }}
+                  >
+                    在全屏图谱中高亮异常
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

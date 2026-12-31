@@ -10,6 +10,51 @@ import {
 } from 'react';
 import '@xyflow/react/dist/style.css';
 import {
+  AlertTriangle,
+  AppWindow,
+  Archive,
+  ArrowLeft,
+  ArrowRight,
+  Bell,
+  BellOff,
+  BookOpen,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Cloud,
+  Columns2,
+  Diff,
+  FileText,
+  Folder,
+  Gauge,
+  GitBranch,
+  ICON_STROKE,
+  LayoutGrid,
+  Lightbulb,
+  Loader2,
+  Maximize2,
+  Menu,
+  MessageSquare,
+  Moon,
+  MoreHorizontal,
+  MoreVertical,
+  PanelLeft,
+  PanelRight,
+  Pin,
+  Plus,
+  PlusCircle,
+  Search,
+  Settings,
+  Shield,
+  Sparkles,
+  Sun,
+  Terminal,
+  Users,
+  Workflow,
+  X,
+} from '@rakko/design-system/icons';
+import {
   microsToUsd,
   type AttentionInboxItem,
   type DesktopBootstrap,
@@ -60,8 +105,10 @@ import {
 } from '@rakko/ui-workflow';
 import {
   SessionWorkbench,
+  deriveLiveActivityPhase,
   type AsyncQuestionItem,
   type HarnessOption,
+  type LiveStreamChunkKind,
   type ModelCatalogEntry,
   type OnboardingCardAction,
   type PendingApprovalItem,
@@ -71,11 +118,15 @@ import {
 } from '@rakko/ui-session';
 import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
-import { KnowledgeHubView } from '@rakko/ui-knowledge';
+import {
+  KnowledgeHubView,
+  ProjectKnowledgeRail,
+  type KnowledgeHubJumpRequest,
+  type SessionWikiHitEntry,
+} from '@rakko/ui-knowledge';
 import { NewProjectModal, type NewProjectSubmitPayload } from './components/NewProjectModal.js';
 import {
   ProjectFlowsQuickPanel,
-  ProjectWikiQuickPanel,
   buildProjectOnboardingEventData,
   buildSubtaskContextEventData,
 } from './components/ProjectQuickPanels.js';
@@ -213,8 +264,8 @@ interface OpenRightTab {
   isApp: boolean;
 }
 
-const SB_MIN_EXPANDED = 210;
-const SB_MAX_WIDTH = 380;
+const SB_MIN_EXPANDED = 230;
+const SB_MAX_WIDTH = 420;
 const SB_SNAP_MINI_THRESHOLD = 150;
 
 const RP_MIN_WIDTH = 300;
@@ -222,8 +273,12 @@ const RP_MAX_WIDTH = 780;
 const RP_SNAP_CLOSE_THRESHOLD = 160;
 
 const DEFAULT_WS_URL = (() => {
-  if (window.location.port && window.location.port !== '5173') {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (window.location.port === '5173') {
+    const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+    return isLoopback ? 'ws://127.0.0.1:3741/ws' : `${proto}//${window.location.host}/ws`;
+  }
+  if (window.location.port) {
     return `${proto}//${window.location.host}/ws`;
   }
   return 'ws://127.0.0.1:3741/ws';
@@ -299,8 +354,8 @@ export function App() {
   const [cmdQuery, setCmdQuery] = useState('');
   const [cmdSearchHits, setCmdSearchHits] = useState<SessionSearchHit[]>([]);
 
-  // Left Sidebar Resizable + Mini Rail (210..380px, snap <150px -> 64px)
-  const [sbWidth, setSbWidth] = useState(280);
+  // Left Sidebar Resizable + Mini Rail (230..420px, snap <150px -> 64px)
+  const [sbWidth, setSbWidth] = useState(308);
   const [sbMini, setSbMini] = useState(false);
   const [sbResizing, setSbResizing] = useState(false);
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>(
@@ -408,8 +463,10 @@ export function App() {
   const [mentionTeammates, setMentionTeammates] = useState<TeammateRecord[]>([]);
   const [mentionWikiPages, setMentionWikiPages] = useState<WikiPageRecord[]>([]);
   const [wikiQuickIngestNonce, setWikiQuickIngestNonce] = useState(0);
+  const [knowledgeHubJump, setKnowledgeHubJump] = useState<KnowledgeHubJumpRequest | null>(null);
   const [externalDraftRequest, setExternalDraftRequest] = useState<{ nonce: number; text: string } | null>(null);
   const [topbarProjMenuOpen, setTopbarProjMenuOpen] = useState(false);
+  const [sbMoreOpen, setSbMoreOpen] = useState(false);
 
   useEffect(() => {
     const pid = activeProjectId;
@@ -469,6 +526,7 @@ export function App() {
   const [events, setEvents] = useState<StreamEventMessage[]>([]);
   const [streamingText, setStreamingText] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
+  const [lastStreamKind, setLastStreamKind] = useState<LiveStreamChunkKind>('idle');
   const [activeTools, setActiveTools] = useState<Array<{ toolCallId: string; toolName: string }>>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [sessionStats, setSessionStats] = useState<SessionStatsSummary | null>(null);
@@ -804,6 +862,7 @@ export function App() {
         setEvents([]);
         setStreamingText('');
         setStreamingThinking('');
+        setLastStreamKind('idle');
         setActiveTools([]);
         setIsStreaming(false);
       }
@@ -1013,6 +1072,7 @@ export function App() {
     setEvents([]);
     setStreamingText('');
     setStreamingThinking('');
+    setLastStreamKind('idle');
     setActiveTools([]);
     setIsStreaming(false);
     if (!sessionId) {
@@ -1079,14 +1139,18 @@ export function App() {
           setIsStreaming(true);
           setStreamingText('');
           setStreamingThinking('');
+          setLastStreamKind('idle');
           setActiveTools([]);
         } else if ((chunk.kind === 'text_delta' || chunk.type === 'assistant.text.delta') && chunk.text) {
           setIsStreaming(true);
+          setLastStreamKind('text');
           setStreamingText((prev) => prev + chunk.text);
         } else if ((chunk.kind === 'thinking_delta' || chunk.type === 'assistant.thinking.delta') && chunk.text) {
           setIsStreaming(true);
+          setLastStreamKind('thinking');
           setStreamingThinking((prev) => prev + chunk.text);
         } else if (chunk.type === 'tool.call.started' && chunk.toolName) {
+          setLastStreamKind('tool');
           setActiveTools((prev) => [...prev, { toolCallId: chunk.toolCallId ?? '', toolName: chunk.toolName! }]);
         } else if (chunk.type === 'tool.call.completed') {
           setActiveTools((prev) => prev.filter((t) => t.toolCallId !== chunk.toolCallId));
@@ -1103,6 +1167,7 @@ export function App() {
           setIsStreaming(false);
           setStreamingText('');
           setStreamingThinking('');
+          setLastStreamKind('idle');
           setActiveTools([]);
         }
         return;
@@ -1469,6 +1534,7 @@ export function App() {
     setEvents([]);
     setStreamingText('');
     setStreamingThinking('');
+    setLastStreamKind('idle');
     setActiveTools([]);
     setIsStreaming(false);
     setSessionStats(null);
@@ -1743,6 +1809,7 @@ export function App() {
         setEvents([]);
         setStreamingText('');
         setStreamingThinking('');
+        setLastStreamKind('idle');
         setActiveTools([]);
       }
 
@@ -2389,6 +2456,7 @@ export function App() {
     setIsStreaming(true);
     setStreamingText('');
     setStreamingThinking('');
+    setLastStreamKind('idle');
     setActiveTools([]);
     try {
       await clientRef.current.rpc('session-runtime.sendTurn', {
@@ -2817,43 +2885,12 @@ export function App() {
 
   const topbarBranch = activeWorktree?.branch ?? (activeProject?.isGit ? activeProject.defaultBranch : undefined);
 
-  const moreDotsSvg = (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-      <circle cx="12" cy="5.5" r="1.65" />
-      <circle cx="12" cy="12" r="1.65" />
-      <circle cx="12" cy="18.5" r="1.65" />
-    </svg>
-  );
-  const archiveBoxSvg = (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="2.5" y="4" width="19" height="4" rx="1" />
-      <path d="M4.5 8v10.5a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5V8" />
-      <line x1="10" y1="12.5" x2="14" y2="12.5" />
-    </svg>
-  );
-  const mutedBellSvg = (
-    <svg className="rk-sb-muted-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-      <path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" />
-      <path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7" />
-      <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-      <line x1="2" y1="2" x2="22" y2="22" />
-    </svg>
-  );
-  const secChevronSvg = (
-    <svg className="rk-sb-sec-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-      <path d="m6 9 6 6 6-6" />
-    </svg>
-  );
-  const rightChevronSvg = (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d="m9 18 6-6-6-6" />
-    </svg>
-  );
-  const leftChevronSvg = (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="m15 18-6-6 6-6" />
-    </svg>
-  );
+  const moreDotsSvg = <MoreVertical size={14} strokeWidth={ICON_STROKE} />;
+  const archiveBoxSvg = <Archive size={14} strokeWidth={ICON_STROKE} />;
+  const mutedBellSvg = <BellOff size={11} strokeWidth={ICON_STROKE} className="rk-sb-muted-ic" />;
+  const secChevronSvg = <ChevronDown size={12} strokeWidth={ICON_STROKE} className="rk-sb-sec-chev" />;
+  const rightChevronSvg = <ChevronRight size={13} strokeWidth={ICON_STROKE} />;
+  const leftChevronSvg = <ChevronLeft size={13} strokeWidth={ICON_STROKE} />;
 
   const openItemCtxMenu = (e: ReactMouseEvent<HTMLButtonElement>, kind: 'session' | 'project', id: string) => {
     e.stopPropagation();
@@ -2884,13 +2921,31 @@ export function App() {
   const renderSessionRow = (s: SessionSummary) => {
     const isActive = mainView === 'session' && activeSessionId === s.id;
     const isMenuOpen = ctxMenu?.kind === 'session' && ctxMenu.id === s.id;
+    const isRunning = s.status === 'running';
     const tagVar = getTagCssVar(s.tagColor);
+    const shortDir = s.workingDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || s.workingDir;
+    const liveHint =
+      s.id === activeSessionId
+        ? deriveLiveActivityPhase({
+            isStreaming: isStreaming || isRunning,
+            pendingApprovalCount: approvals.filter((a) => a.sessionId === s.id).length,
+            pendingQuestionCount: questions.filter((q) => q.sessionId === s.id).length,
+            activeTools,
+            lastStreamKind,
+            hasThinking: streamingThinking.length > 0,
+            hasText: streamingText.length > 0,
+          })?.sidebarHint
+        : undefined;
+    const subPreview = isRunning
+      ? liveHint || s.lastMessagePreview || '正在探索与执行...'
+      : liveHint || s.lastMessagePreview || shortDir;
     return (
       <div
         key={s.id}
-        className={`rk-task-row${isActive ? ' active' : ''}${isMenuOpen ? ' menu-open' : ''}`}
+        className={`rk-task-row${isActive ? ' active' : ''}${isRunning && !isActive ? ' is-running' : ''}${isMenuOpen ? ' menu-open' : ''}`}
         role="button"
         aria-label={s.title}
+        title={s.workingDir}
         tabIndex={0}
         onClick={(e) => {
           if (e.ctrlKey || e.metaKey) {
@@ -2906,8 +2961,6 @@ export function App() {
       >
         <div className="rk-task-row-top">
           <span className="rk-task-row-title">
-            {s.isUnread && <span className="rk-sb-unread-dot" title="未读" />}
-            {s.status === 'running' && <span className="rk-task-dot running" />}
             {tagVar && <span className="rk-sb-tag-dot" style={{ background: tagVar }} title="颜色标签" />}
             <span className="rk-truncate">{s.title}</span>
             {activeOrcaLeadIds[s.id] && <span className="rk-pill-ok" style={{ fontSize: 10, padding: '0 5px' }}>Orca</span>}
@@ -2915,6 +2968,7 @@ export function App() {
           </span>
           <span className="rk-sb-row-right">
             <span className="rk-sb-row-meta">
+              {s.isUnread && <span className="rk-sb-unread-dot" title="未读" />}
               {s.updatedAtMs && <span className="rk-task-row-time tabular-nums">{formatRelativeTime(s.updatedAtMs)}</span>}
             </span>
             <span className="rk-sb-row-actions">
@@ -2942,7 +2996,10 @@ export function App() {
             </span>
           </span>
         </div>
-        <div className="rk-task-row-sub font-mono">{s.workingDir}</div>
+        <div className="rk-task-row-bottom">
+          <span className="rk-task-row-sub">{subPreview}</span>
+          {isRunning && <Loader2 size={13} strokeWidth={2} className="rk-task-spin" aria-label="运行中" />}
+        </div>
       </div>
     );
   };
@@ -2955,7 +3012,7 @@ export function App() {
     return (
       <div key={p.id} className="rk-sb-folder-wrap">
         <div
-          className={`rk-sb-folder-row${activeProject?.id === p.id ? ' active' : ''}${isMenuOpen ? ' menu-open' : ''}`}
+          className={`rk-sb-folder-row${isMenuOpen ? ' menu-open' : ''}`}
           role="button"
           aria-label={p.name}
           tabIndex={0}
@@ -2972,9 +3029,7 @@ export function App() {
             }
           }}
         >
-          <svg className="rk-folder-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-          </svg>
+          <Folder size={16} strokeWidth={ICON_STROKE} className="rk-folder-ic" />
           <span className="rk-sb-folder-name">
             {p.isUnread && <span className="rk-sb-unread-dot" title="未读" />}
             {tagVar && <span className="rk-sb-tag-dot" style={{ background: tagVar }} title="颜色标签" />}
@@ -2982,12 +3037,27 @@ export function App() {
             {p.isMuted && mutedBellSvg}
           </span>
           <span className="rk-sb-row-right">
-            <span className="rk-sb-row-meta">
-              <span className="rk-sb-nav-meta font-mono">
-                {p.sourceKind === 'git_repo' ? `☁ ${p.defaultBranch || 'git'}` : p.isGit ? p.defaultBranch || 'git' : 'dir'}
+            {p.sourceKind === 'git_repo' && (
+              <span className="rk-sb-row-meta">
+                <span className="rk-sb-nav-meta font-mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                  <Cloud size={11} strokeWidth={ICON_STROKE} />
+                  <span>{p.defaultBranch || 'git'}</span>
+                </span>
               </span>
-            </span>
+            )}
             <span className="rk-sb-row-actions">
+              <button
+                type="button"
+                className="rk-sb-row-act-btn"
+                title="新建项目任务"
+                aria-label="新建项目任务"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCreateProjectSubTask(p);
+                }}
+              >
+                <Plus size={14} strokeWidth={ICON_STROKE} />
+              </button>
               <button
                 type="button"
                 className={`rk-sb-row-act-btn${isMenuOpen ? ' active' : ''}`}
@@ -3016,40 +3086,13 @@ export function App() {
         </div>
         {isExpanded && (
           <div className="rk-sb-nested">
-            {childSessions.map((cs) => (
-              <button
-                key={cs.id}
-                type="button"
-                className={`rk-task-row rk-task-row-compact${activeSessionId === cs.id && mainView === 'session' ? ' active' : ''}`}
-                onClick={(e) => {
-                  if (e.ctrlKey || e.metaKey) {
-                    e.preventDefault();
-                    openSessionInNewWindow(cs.id);
-                    return;
-                  }
-                  handleSelectSession(cs.id);
-                }}
-              >
-                <div className="rk-task-row-top">
-                  <span className="rk-task-row-title">
-                    {cs.isUnread && <span className="rk-sb-unread-dot" />}
-                    {cs.status === 'running' && <span className="rk-task-dot running" />}
-                    <span className="rk-truncate">{cs.title}</span>
-                  </span>
-                  {cs.updatedAtMs && (
-                    <span className="rk-task-row-time tabular-nums">{formatRelativeTime(cs.updatedAtMs)}</span>
-                  )}
-                </div>
-              </button>
-            ))}
+            {childSessions.map(renderSessionRow)}
             <button
               type="button"
               className="rk-sb-new-subtask"
               onClick={() => void handleCreateProjectSubTask(p)}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
+              <Plus size={13} strokeWidth={ICON_STROKE} />
               <span>新建项目任务</span>
             </button>
           </div>
@@ -3305,10 +3348,7 @@ export function App() {
               aria-label="切换侧栏"
               onClick={() => setSbMini((v) => !v)}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <path d="M9 4v16" />
-              </svg>
+              <PanelLeft size={15} strokeWidth={ICON_STROKE} />
             </button>
             <button
               type="button"
@@ -3320,11 +3360,7 @@ export function App() {
                 setCmdQuery('');
               }}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                <line x1="4" y1="7" x2="20" y2="7" />
-                <line x1="4" y1="12" x2="20" y2="12" />
-                <line x1="4" y1="17" x2="20" y2="17" />
-              </svg>
+              <Menu size={15} strokeWidth={ICON_STROKE} />
             </button>
             <button
               type="button"
@@ -3332,9 +3368,7 @@ export function App() {
               title="返回任务工作台"
               onClick={() => setMainView('session')}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                <path d="M19 12H5m6-6-6 6 6 6" />
-              </svg>
+              <ArrowLeft size={15} strokeWidth={ICON_STROKE} />
             </button>
             <button
               type="button"
@@ -3345,9 +3379,7 @@ export function App() {
                 setAppWorkbenchTab('market');
               }}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                <path d="M5 12h14m-6-6 6 6-6 6" />
-              </svg>
+              <ArrowRight size={15} strokeWidth={ICON_STROKE} />
             </button>
           </div>
           <div className="rk-sb-top-group rk-sb-hide-mini">
@@ -3358,10 +3390,7 @@ export function App() {
               aria-label="设置"
               onClick={() => openSettingsPage('general')}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-              </svg>
+              <Settings size={15} strokeWidth={ICON_STROKE} />
             </button>
           </div>
         </div>
@@ -3375,36 +3404,16 @@ export function App() {
                 className={`rk-sb-nav-item${mainView === 'session' && !activeSessionId ? ' active' : ''}`}
                 onClick={() => handleCreateTask()}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <circle cx="12" cy="12" r="9" />
-                  <path d="M12 8v8M8 12h8" />
-                </svg>
+                <PlusCircle size={15} strokeWidth={ICON_STROKE} />
                 <span>新建</span>
-              </button>
-              <button
-                type="button"
-                className={`rk-sb-nav-item${mainView === 'mates' ? ' active' : ''}`}
-                onClick={() => setMainView('mates')}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                  <circle cx="9" cy="7" r="4" />
-                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                </svg>
-                <span>伙伴</span>
+                <span className="rk-sb-nav-meta font-mono">Ctrl+N</span>
               </button>
               <button
                 type="button"
                 className={`rk-sb-nav-item${mainView === 'flows' ? ' active' : ''}`}
                 onClick={() => setMainView('flows')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <rect x="3" y="4" width="6" height="6" rx="1.5" />
-                  <rect x="15" y="4" width="6" height="6" rx="1.5" />
-                  <rect x="9" y="15" width="6" height="6" rx="1.5" />
-                  <path d="M9 7h6M6 10v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2" />
-                </svg>
+                <Workflow size={15} strokeWidth={ICON_STROKE} />
                 <span>流程</span>
               </button>
               <button
@@ -3412,22 +3421,8 @@ export function App() {
                 className={`rk-sb-nav-item${mainView === 'project_wiki' ? ' active' : ''}`}
                 onClick={() => setMainView('project_wiki')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-                </svg>
+                <BookOpen size={15} strokeWidth={ICON_STROKE} />
                 <span>知识库</span>
-              </button>
-              <button
-                type="button"
-                className={`rk-sb-nav-item${mainView === 'schedules' ? ' active' : ''}`}
-                onClick={() => setMainView('schedules')}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <circle cx="12" cy="12" r="9" />
-                  <polyline points="12 7 12 12 15.5 14" />
-                </svg>
-                <span>定时任务</span>
               </button>
               <button
                 type="button"
@@ -3437,26 +3432,8 @@ export function App() {
                   setAppWorkbenchTab('market');
                 }}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
-                </svg>
+                <LayoutGrid size={15} strokeWidth={ICON_STROKE} />
                 <span>应用</span>
-              </button>
-              <button
-                type="button"
-                className={`rk-sb-nav-item${mainView === 'apps' && appWorkbenchTab === 'space' ? ' active' : ''}`}
-                onClick={() => {
-                  setMainView('apps');
-                  setAppWorkbenchTab('space');
-                }}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
-                </svg>
-                <span>Space 与 Git</span>
               </button>
               <button
                 type="button"
@@ -3466,57 +3443,141 @@ export function App() {
                   setCmdQuery('');
                 }}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m20 20-3.5-3.5" />
-                </svg>
+                <Search size={15} strokeWidth={ICON_STROKE} />
                 <span>搜索</span>
                 <span className="rk-sb-nav-meta font-mono">⌘K</span>
               </button>
-              <button type="button" className="rk-sb-nav-item" onClick={() => openRightTab('ecosystem')}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <path d="M12 3a6 6 0 0 0-6 6c0 2.5 1.5 4.2 3 5.5V17h6v-2.5c1.5-1.3 3-3 3-5.5a6 6 0 0 0-6-6Z" />
-                  <path d="M9 21h6" />
-                </svg>
-                <span>记忆 · Skills · MCP</span>
+              <button
+                type="button"
+                className={`rk-sb-nav-item${
+                  sbMoreOpen || mainView === 'mates' || mainView === 'schedules' || (mainView === 'apps' && appWorkbenchTab === 'space')
+                    ? ' active'
+                    : ''
+                }`}
+                aria-expanded={sbMoreOpen}
+                onClick={() => setSbMoreOpen((v) => !v)}
+              >
+                <MoreHorizontal size={15} strokeWidth={ICON_STROKE} />
+                <span>更多</span>
               </button>
+              {sbMoreOpen && (
+                <div className="rk-sb-more-panel" role="menu" aria-label="更多导航">
+                  <button
+                    type="button"
+                    className={`rk-sb-nav-item${mainView === 'mates' ? ' active' : ''}`}
+                    onClick={() => {
+                      setMainView('mates');
+                      setSbMoreOpen(false);
+                    }}
+                  >
+                    <Users size={14} strokeWidth={ICON_STROKE} />
+                    <span>伙伴</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`rk-sb-nav-item${mainView === 'schedules' ? ' active' : ''}`}
+                    onClick={() => {
+                      setMainView('schedules');
+                      setSbMoreOpen(false);
+                    }}
+                  >
+                    <Clock size={14} strokeWidth={ICON_STROKE} />
+                    <span>定时任务</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`rk-sb-nav-item${mainView === 'apps' && appWorkbenchTab === 'space' ? ' active' : ''}`}
+                    onClick={() => {
+                      setMainView('apps');
+                      setAppWorkbenchTab('space');
+                      setSbMoreOpen(false);
+                    }}
+                  >
+                    <GitBranch size={14} strokeWidth={ICON_STROKE} />
+                    <span>Space 与 Git</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rk-sb-nav-item"
+                    onClick={() => {
+                      openRightTab('ecosystem');
+                      setSbMoreOpen(false);
+                    }}
+                  >
+                    <Sparkles size={14} strokeWidth={ICON_STROKE} />
+                    <span>记忆 · Skills · MCP</span>
+                  </button>
+                </div>
+              )}
             </nav>
 
-            {/* Pinned Hosted Micro-Apps Strip (opens in Right Side Panel!) */}
-            <div aria-label="已钉选应用">
-              <div className="rk-sb-sec-head">
-                <span>已钉选应用</span>
-              </div>
-              <div className="rk-avatar-strip">
-                {pinnedHostedApps.map((ins) => (
+            {/* Compact Cindy-style Teammates circular avatar strip */}
+            {mentionTeammates.length > 0 && (
+              <div className="rk-sb-mates-wrap" aria-label="伙伴快捷入口">
+                <div className="rk-sb-sec-head">
                   <button
-                    key={ins.id}
                     type="button"
-                    className={`rk-app-avatar-btn${rpOpen && activeRightAppId === ins.appId ? ' active' : ''}`}
-                    title={`在右侧栏打开：${ins.appName ?? ins.appSlug ?? ins.appId} (v${ins.installedVersion})`}
-                    onClick={() => openHostedAppInSidePanel(ins.appId)}
+                    className="rk-sb-sec-link"
+                    title="管理全部伙伴"
+                    onClick={() => setMainView('mates')}
                   >
-                    <span style={{ fontSize: 12, fontWeight: 600 }}>
-                      {(ins.appName ?? ins.appSlug ?? 'A').slice(0, 1).toUpperCase()}
-                    </span>
-                    <span className="rk-app-status-dot" />
+                    伙伴
                   </button>
-                ))}
-                <button
-                  type="button"
-                  className="rk-app-avatar-btn rk-app-avatar-add"
-                  title="前往应用托管市场安装或新建微应用"
-                  onClick={() => {
-                    setMainView('apps');
-                    setAppWorkbenchTab('market');
-                  }}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                    <path d="M12 5v14M5 12h14" />
-                  </svg>
-                </button>
+                </div>
+                <div className="rk-sb-mates-strip">
+                  {mentionTeammates.slice(0, 6).map((tm, idx) => (
+                    <button
+                      key={tm.id}
+                      type="button"
+                      className={`rk-sb-mate-btn rk-sb-mate-tone-${idx % 6}`}
+                      title={`@${tm.slug} · ${tm.displayName}（点击在对话中 @ 召唤）`}
+                      onClick={() => {
+                        setMainView('session');
+                        setExternalDraftRequest({ nonce: Date.now(), text: `@${tm.slug} ` });
+                      }}
+                    >
+                      <span>{(tm.displayName || tm.slug || 'M').slice(0, 1).toUpperCase()}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
+
+            {/* Pinned Hosted Micro-Apps Strip (only shown when user pinned apps) */}
+            {pinnedHostedApps.length > 0 && (
+              <div aria-label="已钉选应用">
+                <div className="rk-sb-sec-head">
+                  <span>已钉选应用</span>
+                </div>
+                <div className="rk-avatar-strip">
+                  {pinnedHostedApps.map((ins) => (
+                    <button
+                      key={ins.id}
+                      type="button"
+                      className={`rk-app-avatar-btn${rpOpen && activeRightAppId === ins.appId ? ' active' : ''}`}
+                      title={`在右侧栏打开：${ins.appName ?? ins.appSlug ?? ins.appId} (v${ins.installedVersion})`}
+                      onClick={() => openHostedAppInSidePanel(ins.appId)}
+                    >
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>
+                        {(ins.appName ?? ins.appSlug ?? 'A').slice(0, 1).toUpperCase()}
+                      </span>
+                      <span className="rk-app-status-dot" />
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="rk-app-avatar-btn rk-app-avatar-add"
+                    title="前往应用托管市场安装或新建微应用"
+                    onClick={() => {
+                      setMainView('apps');
+                      setAppWorkbenchTab('market');
+                    }}
+                  >
+                    <Plus size={14} strokeWidth={ICON_STROKE} />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* 1. 置顶 (Mixed Pinned Projects + Sessions) */}
             <div aria-label="置顶列表">
@@ -3604,7 +3665,10 @@ export function App() {
                   <div className="rk-sb-list">
                     {archivedProjects.map((p) => (
                       <div key={p.id} className="rk-sb-archived-row">
-                        <span className="rk-truncate">📁 {p.name}</span>
+                        <span className="rk-truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <Folder size={13} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                          <span className="rk-truncate">{p.name}</span>
+                        </span>
                         <div className="rk-sb-archived-acts">
                           <button
                             type="button"
@@ -3654,11 +3718,7 @@ export function App() {
           <div className="rk-sb-bottom-stack">
             {inboxItems.length > 0 && (
               <button type="button" className="rk-attention-pill" onClick={() => openRightTab('inbox')}>
-                <svg className="rk-warn-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-                  <line x1="12" y1="9" x2="12" y2="13" />
-                  <line x1="12" y1="17" x2="12.01" y2="17" />
-                </svg>
+                <AlertTriangle size={14} strokeWidth={ICON_STROKE} className="rk-warn-ic" />
                 <span className="tabular-nums rk-truncate">{inboxItems.length} 项权限与待办待处理</span>
                 <span className="rk-chev" style={{ display: 'inline-flex', alignItems: 'center' }}>
                   {rightChevronSvg}
@@ -3701,28 +3761,20 @@ export function App() {
                   aria-label="待办与通知"
                   onClick={() => openRightTab('inbox')}
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
-                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                  </svg>
+                  <Bell size={13} strokeWidth={ICON_STROKE} />
                   <span>{inboxItems.length}</span>
                 </button>
                 <button
                   type="button"
                   className="rk-sb-circle-pill"
-                  title={theme === 'light' ? '切换 Atom One 深色主题' : '切换 Atom One 浅色主题'}
+                  title={theme === 'light' ? '切换深色主题' : '切换浅色主题'}
                   aria-label="切换主题"
                   onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
                 >
                   {theme === 'light' ? (
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                    </svg>
+                    <Moon size={13} strokeWidth={ICON_STROKE} />
                   ) : (
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                      <circle cx="12" cy="12" r="4" />
-                      <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-                    </svg>
+                    <Sun size={13} strokeWidth={ICON_STROKE} />
                   )}
                 </button>
               </div>
@@ -3733,10 +3785,7 @@ export function App() {
         {/* MINI RAIL BODY (64px · Exact Cindy Image 6 + Hover Flyouts) */}
         <div className="rk-sb-mini-body">
           <button type="button" className="rk-mini-icon-btn" title="新建" onClick={() => handleCreateTask()}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <circle cx="12" cy="12" r="9" />
-              <path d="M12 8v8M8 12h8" />
-            </svg>
+            <PlusCircle size={18} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3744,12 +3793,7 @@ export function App() {
             title="伙伴"
             onClick={() => setMainView('mates')}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-              <circle cx="9" cy="7" r="4" />
-              <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-            </svg>
+            <Users size={17} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3757,12 +3801,7 @@ export function App() {
             title="流程"
             onClick={() => setMainView('flows')}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <rect x="3" y="4" width="6" height="6" rx="1.5" />
-              <rect x="15" y="4" width="6" height="6" rx="1.5" />
-              <rect x="9" y="15" width="6" height="6" rx="1.5" />
-              <path d="M9 7h6M6 10v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2" />
-            </svg>
+            <Workflow size={17} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3770,10 +3809,7 @@ export function App() {
             title="知识库 (LLM Wiki)"
             onClick={() => setMainView('project_wiki')}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-            </svg>
+            <BookOpen size={17} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3781,10 +3817,7 @@ export function App() {
             title="定时任务"
             onClick={() => setMainView('schedules')}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <circle cx="12" cy="12" r="9" />
-              <polyline points="12 7 12 12 15.5 14" />
-            </svg>
+            <Clock size={17} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3795,12 +3828,7 @@ export function App() {
               setAppWorkbenchTab('market');
             }}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <rect x="3" y="3" width="7" height="7" rx="1.5" />
-              <rect x="14" y="3" width="7" height="7" rx="1.5" />
-              <rect x="3" y="14" width="7" height="7" rx="1.5" />
-              <rect x="14" y="14" width="7" height="7" rx="1.5" />
-            </svg>
+            <LayoutGrid size={17} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3811,9 +3839,7 @@ export function App() {
               setAppWorkbenchTab('space');
             }}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
-            </svg>
+            <GitBranch size={17} strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -3824,10 +3850,7 @@ export function App() {
               setCmdQuery('');
             }}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
-            </svg>
+            <Search size={17} strokeWidth={ICON_STROKE} />
           </button>
 
           {pinnedSessions.length + pinnedProjects.length > 0 && <div className="rk-mini-divider" />}
@@ -3840,9 +3863,7 @@ export function App() {
               title={s.title}
               onClick={() => handleSelectSession(s.id)}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                <path d="M4 7h16M8 7v11m8-11v9a2 2 0 0 0 2 2" />
-              </svg>
+              <Pin size={14} strokeWidth={ICON_STROKE} />
               <span className="rk-mini-pin-label">{s.title.slice(0, 4)}</span>
             </button>
           ))}
@@ -3857,9 +3878,7 @@ export function App() {
             onPointerLeave={scheduleCloseMiniFlyout}
             onClick={(e) => openMiniFlyoutMenu('projects', e.currentTarget)}
           >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-            </svg>
+            <Folder size={17} strokeWidth={ICON_STROKE} />
           </button>
 
           <button
@@ -3870,9 +3889,7 @@ export function App() {
             onPointerLeave={scheduleCloseMiniFlyout}
             onClick={(e) => openMiniFlyoutMenu('sessions', e.currentTarget)}
           >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-            </svg>
+            <MessageSquare size={17} strokeWidth={ICON_STROKE} />
           </button>
 
           <div className="rk-mini-bottom">
@@ -3883,11 +3900,7 @@ export function App() {
                 title={`${inboxItems.length} 项权限与待办待处理`}
                 onClick={() => openRightTab('inbox')}
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
-                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-                  <line x1="12" y1="9" x2="12" y2="13" />
-                  <line x1="12" y1="17" x2="12.01" y2="17" />
-                </svg>
+                <AlertTriangle size={13} strokeWidth={ICON_STROKE} />
               </button>
             )}
             <button
@@ -3908,10 +3921,7 @@ export function App() {
               title="待办与通知"
               onClick={() => openRightTab('inbox')}
             >
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
-                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-              </svg>
+              <Bell size={11} strokeWidth={ICON_STROKE} />
               <span>{inboxItems.length}</span>
             </button>
           </div>
@@ -4005,9 +4015,7 @@ export function App() {
                           onClick={() => setMiniFlyout({ ...miniFlyout, projectId: p.id })}
                         >
                           <div className="rk-mf-row-left">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                            </svg>
+                            <Folder size={16} strokeWidth={ICON_STROKE} />
                             <span className="rk-mf-row-name">{p.name}</span>
                           </div>
                           <span className="rk-mf-row-right tabular-nums">
@@ -4057,29 +4065,103 @@ export function App() {
             {sbMini && (
               <div className="rk-sb-top-group" style={{ marginRight: 4 }}>
                 <button type="button" className="rk-icon-btn" title="返回任务工作台" onClick={() => setMainView('session')}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                    <path d="M19 12H5m6-6-6 6 6 6" />
-                  </svg>
+                  <ArrowLeft size={15} strokeWidth={ICON_STROKE} />
                 </button>
                 <button type="button" className="rk-icon-btn" title="前往应用托管" onClick={() => setMainView('apps')}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                    <path d="M5 12h14m-6-6 6 6-6 6" />
-                  </svg>
+                  <ArrowRight size={15} strokeWidth={ICON_STROKE} />
                 </button>
               </div>
             )}
             <span className="rk-topbar-title">{topbarTitle}</span>
+            {mainView === 'session' && (Boolean(activeProject) || (Boolean(activeSession) && wsState === 'connected')) && (
+              <div className="rk-tb-proj-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  className="rk-icon-btn"
+                  title="更多操作"
+                  aria-label="会话与项目更多操作"
+                  aria-expanded={topbarProjMenuOpen}
+                  onClick={() => setTopbarProjMenuOpen((v) => !v)}
+                >
+                  {moreDotsSvg}
+                </button>
+                {topbarProjMenuOpen && (
+                  <div className="rk-tb-proj-menu align-left" role="menu">
+                    {Boolean(activeSession) && wsState === 'connected' && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="rk-tb-proj-menu-item"
+                        onClick={() => {
+                          setTopbarProjMenuOpen(false);
+                          const baseSlug =
+                            (activeSession?.title ?? 'coding-expert')
+                              .toLowerCase()
+                              .replace(/[^a-z0-9-]+/g, '-')
+                              .replace(/^-+|-+$/g, '') || `expert-${Date.now().toString().slice(-4)}`;
+                          setSaveTmSlug(baseSlug.slice(0, 32));
+                          setSaveTmName(activeSession?.title || '编码专家伙伴');
+                          setSaveTmRole('developer');
+                          setSaveTmPrompt(
+                            `你是专注于「${activeSession?.title || '工程研发'}」领域的专家 AI 伙伴，负责产出可验证的实现并同步更新项目 Wiki。`,
+                          );
+                          setSaveTmOpen(true);
+                        }}
+                      >
+                        沉淀为可复用伙伴
+                      </button>
+                    )}
+                    {activeProject && (
+                      <>
+                        {Boolean(activeSession) && wsState === 'connected' && <div className="rk-tb-proj-menu-sep" />}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="rk-tb-proj-menu-item"
+                          onClick={() => {
+                            setTopbarProjMenuOpen(false);
+                            void openProjectSettingsModal(activeProject);
+                          }}
+                        >
+                          项目设置
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="rk-tb-proj-menu-item"
+                          onClick={() => {
+                            setTopbarProjMenuOpen(false);
+                            void handleExportProjectBundle();
+                          }}
+                        >
+                          导出项目包
+                        </button>
+                        <div className="rk-tb-proj-menu-sep" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="rk-tb-proj-menu-item danger"
+                          onClick={() => {
+                            setTopbarProjMenuOpen(false);
+                            setArchiveProjectTarget(activeProject);
+                            setArchiveSummaryNote('');
+                            setArchiveCreateL5Snapshot(true);
+                          }}
+                        >
+                          归档项目
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             {mainView === 'session' && topbarBranch && (
               <span
                 className="rk-branch-tag font-mono"
                 title={activeWorktree ? `隔离 Worktree：${activeWorktree.path}` : topbarBranch}
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <line x1="6" y1="3" x2="6" y2="15" />
-                  <circle cx="18" cy="6" r="3" />
-                  <circle cx="6" cy="18" r="3" />
-                  <path d="M18 9a9 9 0 0 1-9 9" />
-                </svg>
+                <GitBranch size={12} strokeWidth={ICON_STROKE} />
                 {topbarBranch}
               </span>
             )}
@@ -4139,26 +4221,23 @@ export function App() {
           </div>
 
           <div className="rk-topbar-right">
-            {mainView === 'session' && Boolean(activeSession) && wsState === 'connected' && (
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                title="将当前对话专家沉淀为可复用 AI 伙伴，供项目 SOP 画布优先复用"
-                onClick={() => {
-                  const baseSlug = (activeSession?.title ?? 'coding-expert')
-                    .toLowerCase()
-                    .replace(/[^a-z0-9-]+/g, '-')
-                    .replace(/^-+|-+$/g, '') || `expert-${Date.now().toString().slice(-4)}`;
-                  setSaveTmSlug(baseSlug.slice(0, 32));
-                  setSaveTmName(activeSession?.title || '编码专家伙伴');
-                  setSaveTmRole('developer');
-                  setSaveTmPrompt(`你是专注于「${activeSession?.title || '工程研发'}」领域的专家 AI 伙伴，负责产出可验证的实现并同步更新项目 Wiki。`);
-                  setSaveTmOpen(true);
-                }}
-              >
-                + 沉淀为伙伴
-              </button>
-            )}
+            {mainView === 'session' &&
+              activeProject &&
+              !rpOpen &&
+              recentWfRuns.some(
+                (r) =>
+                  r.projectId === activeProject.id && (r.status === 'running' || r.status === 'waiting_human'),
+              ) && (
+                <button
+                  type="button"
+                  className="rk-collab-pill"
+                  title="查看运行中或待审批的 SOP 流程"
+                  onClick={() => openRightTab('project_flows')}
+                >
+                  <span className="rk-uk-dot warn" />
+                  <span>SOP 进行中</span>
+                </button>
+              )}
             {mainView === 'session' && (orcaTeam?.status === 'active' || orcaSplitOpen) && (
               <button
                 type="button"
@@ -4167,68 +4246,11 @@ export function App() {
                 aria-label="Orca 多 Agent 协同分屏"
                 onClick={() => setOrcaSplitOpen((v) => !v)}
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                  <rect x="3" y="4" width="18" height="16" rx="2" />
-                  <path d="M12 4v16" />
-                </svg>
+                <Columns2 size={13} strokeWidth={ICON_STROKE} />
                 <span className="tabular-nums">
                   Orca · {orcaWorkers.filter((w) => w.status !== 'archived').length}
                 </span>
               </button>
-            )}
-            {mainView === 'session' && activeProject && (
-              <div className="rk-tb-proj-menu-wrap" onClick={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  className="rk-icon-btn"
-                  title="项目更多操作（设置 / 导出 / 归档）"
-                  aria-label="项目更多操作"
-                  aria-expanded={topbarProjMenuOpen}
-                  onClick={() => setTopbarProjMenuOpen((v) => !v)}
-                >
-                  {moreDotsSvg}
-                </button>
-                {topbarProjMenuOpen && (
-                  <div className="rk-tb-proj-menu" role="menu">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="rk-tb-proj-menu-item"
-                      onClick={() => {
-                        setTopbarProjMenuOpen(false);
-                        void openProjectSettingsModal(activeProject);
-                      }}
-                    >
-                      项目设置
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="rk-tb-proj-menu-item"
-                      onClick={() => {
-                        setTopbarProjMenuOpen(false);
-                        void handleExportProjectBundle();
-                      }}
-                    >
-                      导出项目包
-                    </button>
-                    <div className="rk-tb-proj-menu-sep" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="rk-tb-proj-menu-item danger"
-                      onClick={() => {
-                        setTopbarProjMenuOpen(false);
-                        setArchiveProjectTarget(activeProject);
-                        setArchiveSummaryNote('');
-                        setArchiveCreateL5Snapshot(true);
-                      }}
-                    >
-                      归档项目
-                    </button>
-                  </div>
-                )}
-              </div>
             )}
           </div>
         </header>
@@ -4251,10 +4273,7 @@ export function App() {
               )
             }
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-              <rect x="3" y="4" width="18" height="16" rx="2" />
-              <path d="M15 4v16" />
-            </svg>
+            <PanelRight size={15} strokeWidth={ICON_STROKE} />
           </button>
         )}
 
@@ -4400,7 +4419,21 @@ export function App() {
             connected={wsState === 'connected'}
             projects={projects}
             {...(activeProject?.id ? { activeProjectId: activeProject.id } : {})}
+            jumpRequest={knowledgeHubJump}
+            onBack={() => setMainView('session')}
             onSelectProject={(pid) => setActiveProjectId(pid)}
+            onOpenProjectInSessionRail={(pid) => {
+              setActiveProjectId(pid);
+              setMainView('session');
+              setRpOpen(true);
+              setRpActiveTab('project_wiki');
+            }}
+            onInsertMentionInChat={(pid, wikiPath) => {
+              if (projects.some((p) => p.id === pid)) setActiveProjectId(pid);
+              setMainView('session');
+              setExternalDraftRequest({ nonce: Date.now(), text: `@${wikiPath} ` });
+              showToast(`已插入引用 @${wikiPath}`);
+            }}
             invokeKmRpc={invokeKmRpc}
             invokeWorkflowRpc={invokeWorkflowRpc}
             onNotice={showToast}
@@ -4422,26 +4455,6 @@ export function App() {
         ) : (
           <div className={`rk-stage-split${orcaSplitOpen ? ' split-open' : ''}`}>
             <div className="rk-stage-lead-pane">
-              {Boolean(activeSession) && (activeProject?.id || activeSession?.projectId) && (
-                <ProjectSopControlCard
-                  connected={wsState === 'connected'}
-                  projectId={activeProject?.id ?? activeSession!.projectId!}
-                  {...(activeProject?.name ? { projectName: activeProject.name } : {})}
-                  workingDir={activeProject?.rootPath ?? activeSession?.workingDir ?? (defaultWorkspaceRoot || '.')}
-                  {...(workflowTargetRunId ? { focusRunId: workflowTargetRunId } : {})}
-                  invokeRpc={invokeAppRpc}
-                  subscribeWorkflowRun={subscribeChildWorkflowRun}
-                  subscribeSession={subscribeChildSession}
-                  onOpenSession={(sid) => handleSelectSession(sid)}
-                  onOpenWorkflowCanvas={(runId) => {
-                    if (runId) setWorkflowTargetRunId(runId);
-                    setWorkflowOpenCanvasNonce((n) => n + 1);
-                    setMainView('flows');
-                  }}
-                  onOpenPreviewUrl={(url) => window.open(url, '_blank', 'noopener')}
-                  onNotify={(msg) => showToast(msg)}
-                />
-              )}
               <SessionWorkbench
                 bridge={bridge}
                 connected={wsState === 'connected'}
@@ -4544,6 +4557,7 @@ export function App() {
                 events={events}
                 streamingText={streamingText}
                 streamingThinking={streamingThinking}
+                lastStreamKind={lastStreamKind}
                 activeTools={activeTools}
                 isStreaming={isStreaming}
                 pendingApprovals={approvals}
@@ -4628,9 +4642,7 @@ export function App() {
                     title="折叠 Orca 协同分屏"
                     onClick={() => setOrcaSplitOpen(false)}
                   >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                      <path d="M18 6 6 18M6 6l12 12" />
-                    </svg>
+                    <X size={14} strokeWidth={ICON_STROKE} />
                   </button>
                 </div>
                 <div className="rk-stage-orca-body">
@@ -4693,10 +4705,7 @@ export function App() {
                       if (e.key === 'Enter') openRightTab('project_wiki');
                     }}
                   >
-                    <svg className="rk-rp-pin-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M12 17v5" />
-                      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                    </svg>
+                    <Pin size={11} strokeWidth={ICON_STROKE} className="rk-rp-pin-ic" aria-hidden="true" />
                     <span>知识库</span>
                     <span className="rk-rp-tab-count tabular-nums">{mentionWikiPages.length}</span>
                   </div>
@@ -4711,11 +4720,13 @@ export function App() {
                       if (e.key === 'Enter') openRightTab('project_flows');
                     }}
                   >
-                    <svg className="rk-rp-pin-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M12 17v5" />
-                      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                    </svg>
+                    <Pin size={11} strokeWidth={ICON_STROKE} className="rk-rp-pin-ic" aria-hidden="true" />
                     <span>流程</span>
+                    {recentWfRuns.some(
+                      (r) =>
+                        r.projectId === activeProject.id &&
+                        (r.status === 'running' || r.status === 'waiting_human'),
+                    ) && <span className="rk-uk-dot warn" />}
                     <span className="rk-rp-tab-count tabular-nums">{activeProjectFlows.length}</span>
                   </div>
                   {rpOpenTabs.length > 0 && <span className="rk-rp-tab-divider" aria-hidden="true" />}
@@ -4733,12 +4744,7 @@ export function App() {
                     if (e.key === 'Enter') openRightTab(t.id, t.label);
                   }}
                 >
-                  {t.isApp && (
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="3" y="3" width="18" height="18" rx="3" />
-                      <path d="M3 9h18" />
-                    </svg>
-                  )}
+                  {t.isApp && <AppWindow size={12} strokeWidth={ICON_STROKE} />}
                   <span className="rk-truncate" style={{ maxWidth: 120 }}>
                     {t.label}
                   </span>
@@ -4762,9 +4768,7 @@ export function App() {
                 aria-label="添加面板"
                 onClick={() => setRpActiveTab('launcher')}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
+                <Plus size={14} strokeWidth={ICON_STROKE} />
               </button>
             </div>
             <div className="rk-sb-top-group">
@@ -4777,42 +4781,111 @@ export function App() {
                   setRpWidth((cur) => (cur < maxW - 60 ? Math.min(640, maxW) : 360));
                 }}
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                  <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
-                </svg>
+                <Maximize2 size={13} strokeWidth={ICON_STROKE} />
               </button>
               <button type="button" className="rk-icon-btn" title="关闭右侧栏" onClick={() => setRpOpen(false)}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
+                <X size={14} strokeWidth={ICON_STROKE} />
               </button>
             </div>
           </div>
 
           <div className={`rk-rp-body${activeRightAppId ? ' app-flush' : ''}`}>
             {rpActiveTab === 'project_wiki' && activeProject ? (
-              <ProjectWikiQuickPanel
+              <ProjectKnowledgeRail
                 connected={wsState === 'connected'}
                 projectId={activeProject.id}
                 projectName={activeProject.name}
                 pages={mentionWikiPages}
+                workflows={activeProjectFlows}
+                sessionHits={events.reduce<SessionWikiHitEntry[]>((acc, ev, idx) => {
+                  if (ev.topic !== 'tool.call.started') return acc;
+                  const d = (ev.data ?? {}) as Record<string, unknown>;
+                  const toolName = typeof d.toolName === 'string' ? d.toolName : '';
+                  if (
+                    ![
+                      'wiki_read',
+                      'wiki_neighbors',
+                      'wiki_write',
+                      'wiki_search',
+                      'wiki_ingest_raw',
+                      'project_context_locate',
+                    ].includes(toolName)
+                  ) {
+                    return acc;
+                  }
+                  const inp = ((d.input ?? d.args) ?? {}) as Record<string, unknown>;
+                  const target = String(inp.path ?? inp.query ?? inp.assetUriOrId ?? toolName);
+                  const ts = typeof d.createdAtMs === 'number' ? d.createdAtMs : Date.now();
+                  acc.push({
+                    id: String(d.toolCallId ?? `${ev.seq ?? idx}-${toolName}-${target}`),
+                    path: target,
+                    action: toolName,
+                    timeLabel: new Date(ts).toTimeString().slice(0, 5),
+                    detail:
+                      toolName === 'wiki_neighbors'
+                        ? 'Agent 主动查 1-hop 双向邻接'
+                        : toolName === 'wiki_write'
+                          ? 'Agent 写入/更新知识页'
+                          : toolName === 'project_context_locate'
+                            ? 'Agent 联合检索 L0/L1/L2 上下文'
+                            : 'Agent 按需读取知识页',
+                  });
+                  return acc;
+                }, [])}
                 initialIngestOpenNonce={wikiQuickIngestNonce}
                 invokeKmRpc={invokeKmRpc}
+                invokeWorkflowRpc={invokeWorkflowRpc}
                 onPagesChanged={setMentionWikiPages}
-                onExpandFull={() => setMainView('project_wiki')}
+                onWorkflowsChanged={setActiveProjectFlows}
+                onInsertMention={(wikiPath) => {
+                  setExternalDraftRequest({ nonce: Date.now(), text: `@${wikiPath} ` });
+                  showToast(`已引用 @${wikiPath}`);
+                }}
+                onExpandFull={(opts) => {
+                  setKnowledgeHubJump({
+                    nonce: Date.now(),
+                    projectId: activeProject.id,
+                    ...(opts?.view ? { view: opts.view } : {}),
+                    ...(opts?.path ? { path: opts.path } : {}),
+                    ...(opts?.assetUri ? { assetUri: opts.assetUri } : {}),
+                    ...(opts?.edit ? { edit: opts.edit } : {}),
+                  });
+                  setMainView('project_wiki');
+                }}
                 onNotify={showToast}
               />
             ) : rpActiveTab === 'project_flows' && activeProject ? (
-              <ProjectFlowsQuickPanel
-                projectName={activeProject.name}
-                flows={activeProjectFlows}
-                onGenerateInChat={() => handleOnboardingAction('generate_flow')}
-                onStartFlowInChat={(wf) => {
-                  setExternalDraftRequest({ nonce: Date.now(), text: `@${wf.slug} ` });
-                  showToast(`已填入 @${wf.slug}，输入目标按回车即可启动流程`);
-                }}
-                onOpenCanvas={() => setMainView('flows')}
-              />
+              <div className="rk-rp-stack">
+                <ProjectSopControlCard
+                  variant="rail"
+                  connected={wsState === 'connected'}
+                  projectId={activeProject.id}
+                  projectName={activeProject.name}
+                  workingDir={activeProject.rootPath ?? activeSession?.workingDir ?? (defaultWorkspaceRoot || '.')}
+                  {...(workflowTargetRunId ? { focusRunId: workflowTargetRunId } : {})}
+                  invokeRpc={invokeAppRpc}
+                  subscribeWorkflowRun={subscribeChildWorkflowRun}
+                  subscribeSession={subscribeChildSession}
+                  onOpenSession={(sid) => handleSelectSession(sid)}
+                  onOpenWorkflowCanvas={(runId) => {
+                    if (runId) setWorkflowTargetRunId(runId);
+                    setWorkflowOpenCanvasNonce((n) => n + 1);
+                    setMainView('flows');
+                  }}
+                  onOpenPreviewUrl={(url) => window.open(url, '_blank', 'noopener')}
+                  onNotify={(msg) => showToast(msg)}
+                />
+                <ProjectFlowsQuickPanel
+                  projectName={activeProject.name}
+                  flows={activeProjectFlows}
+                  onGenerateInChat={() => handleOnboardingAction('generate_flow')}
+                  onStartFlowInChat={(wf) => {
+                    setExternalDraftRequest({ nonce: Date.now(), text: `@${wf.slug} ` });
+                    showToast(`已填入 @${wf.slug}，输入目标按回车即可启动流程`);
+                  }}
+                  onOpenCanvas={() => setMainView('flows')}
+                />
+              </div>
             ) : rpActiveTab === 'launcher' ? (
               <div className="rk-launcher">
                 <div className="rk-launcher-eyebrow">右侧栏</div>
@@ -4830,10 +4903,7 @@ export function App() {
                       onClick={() => openHostedAppInSidePanel(ins.appId)}
                     >
                       <div className="rk-launcher-ic">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                          <rect x="3" y="3" width="18" height="18" rx="3" />
-                          <path d="M3 9h18" />
-                        </svg>
+                        <AppWindow size={16} strokeWidth={ICON_STROKE} />
                       </div>
                       <div className="rk-launcher-info">
                         <div className="rk-launcher-name">{ins.appName ?? ins.appSlug ?? ins.appId}</div>
@@ -4850,10 +4920,7 @@ export function App() {
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('files')}>
                     <div className="rk-launcher-ic">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                        <path d="M14 2v6h6" />
-                      </svg>
+                      <FileText size={16} strokeWidth={ICON_STROKE} />
                     </div>
                     <div className="rk-launcher-info">
                       <div className="rk-launcher-name">文件浏览器</div>
@@ -4864,10 +4931,7 @@ export function App() {
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('diff')}>
                     <div className="rk-launcher-ic">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <rect x="3" y="3" width="18" height="18" rx="2" />
-                        <path d="M9 12h6M12 9v6" />
-                      </svg>
+                      <Diff size={16} strokeWidth={ICON_STROKE} />
                     </div>
                     <div className="rk-launcher-info">
                       <div className="rk-launcher-name">审查 (Diff)</div>
@@ -4881,9 +4945,7 @@ export function App() {
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('inbox')}>
                     <div className="rk-launcher-ic">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                      </svg>
+                      <Shield size={16} strokeWidth={ICON_STROKE} />
                     </div>
                     <div className="rk-launcher-info">
                       <div className="rk-launcher-name">待办与审批</div>
@@ -4897,10 +4959,7 @@ export function App() {
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('terminal')}>
                     <div className="rk-launcher-ic">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <polyline points="4 17 10 11 4 5" />
-                        <line x1="12" y1="19" x2="20" y2="19" />
-                      </svg>
+                      <Terminal size={16} strokeWidth={ICON_STROKE} />
                     </div>
                     <div className="rk-launcher-info">
                       <div className="rk-launcher-name">终端 (PTY)</div>
@@ -4914,10 +4973,7 @@ export function App() {
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('ecosystem')}>
                     <div className="rk-launcher-ic">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <path d="M12 3a6 6 0 0 0-6 6c0 2.5 1.5 4.2 3 5.5V17h6v-2.5c1.5-1.3 3-3 3-5.5a6 6 0 0 0-6-6Z" />
-                        <path d="M9 21h6" />
-                      </svg>
+                      <Lightbulb size={16} strokeWidth={ICON_STROKE} />
                     </div>
                     <div className="rk-launcher-info">
                       <div className="rk-launcher-name">记忆 · Skills · 外部 MCP</div>
@@ -4928,9 +4984,7 @@ export function App() {
 
                   <button type="button" className="rk-launcher-item" onClick={() => openRightTab('gateway')}>
                     <div className="rk-launcher-ic">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83" />
-                      </svg>
+                      <Gauge size={16} strokeWidth={ICON_STROKE} />
                     </div>
                     <div className="rk-launcher-info">
                       <div className="rk-launcher-name">模型与微美元账本</div>
@@ -5284,9 +5338,13 @@ export function App() {
                         }
                       }}
                     >
-                      <span className="rk-truncate">
-                        {ent.kind === 'dir' ? '📁 ' : '📄 '}
-                        {ent.name}
+                      <span className="rk-truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {ent.kind === 'dir' ? (
+                          <Folder size={13} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                        ) : (
+                          <FileText size={13} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                        )}
+                        <span className="rk-truncate">{ent.name}</span>
                       </span>
                       {ent.sizeBytes !== undefined && <span className="tabular-nums">{ent.sizeBytes}B</span>}
                     </button>
@@ -5883,10 +5941,7 @@ export function App() {
             role="menuitem"
             onClick={() => openSettingsPage('general')}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
+            <Settings size={16} strokeWidth={ICON_STROKE} />
             <span>设置</span>
           </button>
         </div>

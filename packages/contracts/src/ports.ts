@@ -113,6 +113,11 @@ export interface KnowledgeMemoryPort {
   projectContextLocate: PortMethod;
   wikiGetGraphSnapshot: PortMethod;
   wikiGetNeighbors: PortMethod;
+  vaultList: PortMethod;
+  vaultCreate: PortMethod;
+  vaultUpdate: PortMethod;
+  vaultDelete: PortMethod;
+  vaultInboxSummary: PortMethod;
   listSkills: PortMethod;
   loadSkill: PortMethod;
   saveWorkspaceSkill: PortMethod;

@@ -1,6 +1,6 @@
 # `rakko-mates` UI 设计宪法（DESIGN.md）
 
-> **文档版本**：`v1.2` · **更新日期**：`2026-12-30` · **状态**：`Active`（默认主题切换为 Cindy Atom One 浅色/深色双主题语义 Token 与 Size Token 正本）  
+> **文档版本**：`v1.3` · **更新日期**：`2026-12-31` · **状态**：`Active`（Cindy Paper Light / Atom One Dark 双主题语义 Token、Size Token 与 `@rakko/design-system/icons` 图标规范正本）  
 > **定位**：向 `makecindy/cindy` 看齐的极简、专业、任务导向界面规范。所有修改 `packages/design-system`、`packages/ui-*`、`apps/web`、`apps/desktop` 与 `apps/standalone-shell` 的开发者及 AI 会话，动手前必须先读本文件。  
 > **关联架构**：[docs/specs/06-web-workbench-ux.md](../specs/06-web-workbench-ux.md)
 
@@ -19,22 +19,22 @@
 
 | 语义角色 | CSS 变量 | Light（Atom One Light） | Dark（Atom One Dark） | 使用场景 |
 | --- | --- | --- | --- | --- |
-| **主画布底色** | `--surface` | `#FAFAFA` | `#282C34` | 中央对话流、Orca 分屏主区、设置与详情画布 |
-| **次级表面（左栏）** | `--surface-subtle` | `#F0F0F1` | `#21252B` | 左侧任务导航栏、分段开关底、表头 |
-| **右侧栏底色** | `--surface-panel` | `#F4F5F6` | `#242830` | 右侧多标签检查栏与托管应用容器底 |
+| **主画布底色** | `--surface` | `#FFFFFF` | `#282C34` | 中央对话流、Orca 分屏主区、设置与详情画布 |
+| **次级表面（左栏）** | `--surface-subtle` | `#F7F7F7` | `#21252B` | 左侧任务导航栏、分段开关底、表头 |
+| **右侧栏底色** | `--surface-panel` | `#FAFAFA` | `#242830` | 右侧多标签检查栏与托管应用容器底 |
 | **抬升浮层** | `--surface-elevated` | `#FFFFFF` | `#2F343E` | 底部输入框、用户气泡、步骤卡、Popovers、审批浮卡 |
-| **悬浮态** | `--surface-hover` | `#E5E5E6` | `#353B45` | 侧栏列表项 Hover、胶囊按钮 Hover |
-| **选中态底色** | `--surface-selected` | `#FFFFFF` | `#323842` | 当前激活任务卡片、当前 Tab |
-| **代码/芯片底色** | `--surface-code` / `--surface-chip` | `#ECECED` / `#EAEAEB` | `#21252B` / `#333842` | 行内代码、路径胶囊、轻量状态标签 |
-| **默认/强边框** | `--border-default` / `--border-strong` | `#DBDBDC` / `#C7C7C9` | `#3A3F4B` / `#4B5263` | 分区 `1px` 分隔线、输入框描边、悬停态边框 |
-| **弱分割线** | `--border-subtle` | `#E7E7E8` | `#313640` | 列表内部弱分割、消息元信息分隔 |
+| **悬浮态** | `--surface-hover` | `#EFEFEF` | `#353B45` | 侧栏列表项 Hover、胶囊按钮 Hover |
+| **选中态底色** | `--surface-selected` | `#EBEBEC` | `#323842` | 当前激活任务行（无硬框）、当前 Tab |
+| **代码/芯片/运行底色** | `--surface-code` / `--surface-chip` / `--surface-running-soft` | `#F3F3F4` / `#F2F2F3` / `#FCF4F1` | `#21252B` / `#333842` / `#322826` | 行内代码、路径胶囊、运行中任务柔和暖底 |
+| **默认/强边框** | `--border-default` / `--border-strong` | `#E6E6E7` / `#D4D4D6` | `#3A3F4B` / `#4B5263` | 分区 `1px` 极细分隔线、输入框描边、悬停态边框 |
+| **弱分割线** | `--border-subtle` | `#F0F0F1` | `#313640` | 列表内部弱分割、消息元信息分隔 |
 | **强焦点描边** | `--border-focus` | `#4078F2` | `#61AFEF` | 键盘焦点环、输入框聚焦态 |
-| **主文本** | `--text-primary` | `#383A42` | `#DCDFE4` | 标题、正文、用户输入、关键结论 |
-| **说明文本** | `--text-description` | `#4F525D` | `#ABB2BF` | 段落补充说明、审批详情 |
-| **次要文本** | `--text-secondary` | `#696C77` | `#8B92A0` | 侧栏导航项、胶囊文字、次级标签 |
-| **弱提示文本** | `--text-tertiary` | `#8E919C` | `#676E7D` | 时间戳、Token 统计、分组小标题 |
-| **占位符** | `--text-placeholder` | `#A0A1A7` | `#5C6370` | 输入框 Placeholder |
-| **主墨色实底** | `--ink-solid` / `--ink-on-solid` | `#383A42` / `#FFFFFF` | `#DCDFE4` / `#21252B` | 圆形发送按钮、主提交按钮、引擎轨激活态 |
+| **主文本** | `--text-primary` | `#1F2329` | `#DCDFE4` | 标题、正文、用户输入、关键结论 |
+| **说明文本** | `--text-description` | `#454A54` | `#ABB2BF` | 段落补充说明、审批详情 |
+| **次要文本** | `--text-secondary` | `#666B76` | `#8B92A0` | 侧栏导航项、胶囊文字、次级标签 |
+| **弱提示文本** | `--text-tertiary` | `#8E939E` | `#676E7D` | 时间戳、Token 统计、分组小标题 |
+| **占位符** | `--text-placeholder` | `#A8ADB7` | `#5C6370` | 输入框 Placeholder |
+| **主墨色实底** | `--ink-solid` / `--ink-on-solid` | `#1F2329` / `#FFFFFF` | `#DCDFE4` / `#21252B` | 圆形发送按钮、主提交按钮、引擎轨激活态 |
 | **品牌主色** | `--accent` / `--accent-soft` | `#4078F2` / `#E8F0FE` | `#61AFEF` / `#25374D` | 推理强度滑块、开关与克制高亮 |
 | **成功语义** | `--status-success` / `-soft` | `#50A14F` / `#ECF7EC` | `#98C379` / `#243528` | `done`、测试通过、沙箱运行中 |
 | **警告语义** | `--status-warning` / `-soft` | `#C18401` / `#FDF6E3` | `#E5C07B` / `#383224` | 等待审批、提醒浮条、draft 通道 |
@@ -62,9 +62,9 @@
   - `--font-size-caption`: `11.5px`（分组小标题、分支标签、任务路径副文、沙箱地址条、代码块）
   - `--font-size-xs`: `11px`（时间戳、导航数字徽章、版本号、快捷键标注）
   - `--font-size-2xs`: `10.5px`（极简图标栏快捷标签）
-  - 行高：`--line-height-tight: 1.25` / `--line-height-base: 1.55` / `--line-height-prose: 1.68`
+  - 行高：`--line-height-tight: 1.25` / `--line-height-base: 1.55` / `--line-height-prose: 1.72`
 - **布局与组件尺寸 Token**：
-  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 280px`（`210px ~ 380px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 740px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`、`--size-win-ctrl-w: 132px`
+  - 壳层尺寸：`--size-topbar-h: 44px`、`--size-sidebar-w: 308px`（`230px ~ 420px`，极简 `--size-sidebar-mini: 64px`）、`--size-rp-w: 360px`（`300px ~ 780px`）、`--size-chat-col-max: 768px`、`--size-page-col-max: 920px`、`--size-scrubber-w: 44px`、`--size-flyout-w: 288px`、`--size-win-ctrl-w: 132px`
   - 控件高度：`--size-ctrl-xs: 24px`（上下文芯片）、`--size-ctrl-sm: 28px`（图标按钮/右侧 Tab/消息药丸/模型子钮）、`--size-ctrl-md: 30px`（标准按钮/项目行/用户头像）、`--size-ctrl-lg: 32px`（侧栏主导航/输入圆钮 `+` `🔒` `🎤` `➤`）、`--size-ctrl-input: 34px`（表单 `input/select`/钉选应用方块）、`--size-ctrl-row: 36px`（搜索框/`+` 菜单行/模型引擎轨钮）、`--size-ctrl-mini-btn: 38px`（极简栏圆钮/浮窗行/沙箱地址工具条）
   - 圆角阶梯：`--radius-xs: 6px` / `--radius-sm: 8px` / `--radius-md: 10px` / `--radius-lg: 13px` / `--radius-xl: 14px` / `--radius-popover: 16px` / `--radius-composer: 18px` / `--radius-tooltip: 12px` / `--radius-pill: 999px`
 - **悬浮提示 Tooltip Token（Cindy 深色圆角胶囊样式，无尖角箭头）**：

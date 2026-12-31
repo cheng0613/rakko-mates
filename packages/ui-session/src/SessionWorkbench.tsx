@@ -17,6 +17,44 @@ import {
   type WorktreePolicyState,
 } from '@rakko/contracts';
 import type { HostShellBridge, StreamEventMessage } from '@rakko/ui-host-sdk';
+import {
+  Activity,
+  AlertCircle,
+  ArrowDown,
+  ArrowLeftRight,
+  Blocks,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  CircleDot,
+  Code2,
+  Columns2,
+  FileText,
+  Folder,
+  ICON_STROKE,
+  Image as ImageIcon,
+  Layers,
+  LayoutGrid,
+  ListChecks,
+  Lock,
+  LockOpen,
+  Mic,
+  Monitor,
+  Newspaper,
+  Paperclip,
+  Plus,
+  Puzzle,
+  Scissors,
+  Search,
+  Shield,
+  Sparkles,
+  Terminal,
+  Users,
+  Wrench,
+  X,
+} from '@rakko/design-system/icons';
 import { MarkdownView } from './MarkdownView.js';
 import { NewTaskContextBar, type ContextProjectItem } from './NewTaskContextBar.js';
 import { TurnScrubber, type ScrubberTurnItem } from './TurnScrubber.js';
@@ -40,6 +78,7 @@ export interface SessionSummary {
   tagColor?: SidebarTagColor;
   permissionMode: PermissionMode;
   status: string;
+  lastMessagePreview?: string;
   updatedAtMs?: number;
 }
 
@@ -172,6 +211,7 @@ export interface SessionWorkbenchProps {
   events: StreamEventMessage[];
   streamingText: string;
   streamingThinking?: string;
+  lastStreamKind?: LiveStreamChunkKind;
   activeTools?: Array<{ toolCallId: string; toolName: string }>;
   isStreaming: boolean;
   pendingApprovals: PendingApprovalItem[];
@@ -293,7 +333,7 @@ interface RenderedTurn {
   error?: string;
   costMicros?: number;
   createdAtMs?: number;
-  attachments?: Array<{ name: string; mimeType: string }>;
+  attachments?: Array<{ name: string; mimeType: string; dataUrl?: string }>;
   tools: ToolStepItem[];
   timeline?: TimelineDividerMeta;
   onboardingCard?: SessionOnboardingCardMeta;
@@ -307,7 +347,7 @@ const EFFORT_STEPS: ReadonlyArray<{ key: ReasoningEffort; label: string; rec: st
 ];
 
 const HARNESS_DISPLAY: Record<RuntimeKind, { name: string; letter: string }> = {
-  pi: { name: 'Pi', letter: '✦' },
+  pi: { name: 'Pi', letter: 'P' },
   opencode: { name: 'OpenCode', letter: 'O' },
   'claude-code': { name: 'Claude Code', letter: 'C' },
   codex: { name: 'Codex', letter: 'X' },
@@ -494,26 +534,383 @@ export function computeAnchoredPopoverPos(
   return { left: Math.round(left), top: Math.round(top), maxHeight, side };
 }
 
-function describeToolAction(toolName: string, input?: unknown): { verb: string; target: string } {
+export type ToolActionKind = 'file_write' | 'file_read' | 'command' | 'search' | 'tool';
+
+export interface ToolActionSummary {
+  kind: ToolActionKind;
+  verb: string;
+  target: string;
+  detail?: string;
+  isFileWrite: boolean;
+  addedLines?: number;
+  removedLines?: number;
+}
+
+export interface ChecklistStepItem {
+  title: string;
+  status: 'done' | 'in_progress' | 'pending' | 'skipped' | 'failed';
+}
+
+export interface ActiveStepSummary {
+  steps: ChecklistStepItem[];
+  total: number;
+  doneCount: number;
+  currentStepNumber: number;
+  progressRatio: number;
+  shouldShowPill: boolean;
+}
+
+export type LiveStreamChunkKind = 'idle' | 'thinking' | 'text' | 'tool';
+
+export interface LiveActivityPhase {
+  label: string;
+  sidebarHint: string;
+  tone: 'amber' | 'waiting';
+}
+
+export interface TraceDisplayWindow<T> {
+  visible: T[];
+  hiddenCount: number;
+  hiddenSummary: string;
+}
+
+function countTextLines(text: unknown): number {
+  if (typeof text !== 'string' || !text.length) return 0;
+  return text.split('\n').length;
+}
+
+/** Strips boilerplate leading `cd <dir> &&` / `Set-Location <dir>;` so shell steps show the real command cleanly. */
+export function summarizeShellCommand(rawCommand: string, maxLen = 56): string {
+  let cmd = rawCommand.replace(/\s+/g, ' ').trim();
+  const cdPrefixRe = /^(?:(?:cd|chdir|pushd|set-location|sl)\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
+  const stripped = cmd.replace(cdPrefixRe, '').trim();
+  if (stripped) cmd = stripped;
+  return cmd.length > maxLen ? `${cmd.slice(0, maxLen - 1)}…` : cmd;
+}
+
+export function describeToolAction(toolName: string, input?: unknown): ToolActionSummary {
   const lower = toolName.toLowerCase();
   const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+  const rawCommand =
+    (typeof obj?.command === 'string' && obj.command) ||
+    (typeof obj?.CommandLine === 'string' && obj.CommandLine) ||
+    (typeof obj?.cmd === 'string' && obj.cmd) ||
+    '';
   const rawPath =
     (typeof obj?.path === 'string' && obj.path) ||
+    (typeof obj?.Path === 'string' && obj.Path) ||
     (typeof obj?.filePath === 'string' && obj.filePath) ||
     (typeof obj?.file === 'string' && obj.file) ||
-    (typeof obj?.command === 'string' && obj.command.slice(0, 42)) ||
     '';
-  const shortTarget = rawPath ? rawPath.split(/[\\/]/).pop() || rawPath : toolName;
-  if (lower.includes('edit') || lower.includes('write') || lower.includes('patch')) {
-    return { verb: '编辑', target: shortTarget };
+  const rawQuery =
+    (typeof obj?.query === 'string' && obj.query) ||
+    (typeof obj?.pattern === 'string' && obj.pattern) ||
+    (typeof obj?.Query === 'string' && obj.Query) ||
+    '';
+
+  const isCommand =
+    lower.includes('bash') ||
+    lower.includes('exec') ||
+    lower.includes('shell') ||
+    lower.includes('run_command') ||
+    (lower === 'run' && Boolean(rawCommand)) ||
+    (Boolean(rawCommand) && !rawPath);
+  if (isCommand) {
+    const cleanCmd = rawCommand ? summarizeShellCommand(rawCommand) : toolName;
+    return {
+      kind: 'command',
+      verb: '运行',
+      target: cleanCmd,
+      ...(rawCommand ? { detail: rawCommand } : {}),
+      isFileWrite: false,
+    };
   }
-  if (lower.includes('read') || lower.includes('view') || lower.includes('grep') || lower.includes('find')) {
-    return { verb: '读取', target: shortTarget };
+
+  const shortFile = rawPath ? rawPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || rawPath : toolName;
+  const isWrite = lower.includes('write') || lower.includes('create');
+  const isEdit = lower.includes('edit') || lower.includes('patch') || lower.includes('replace');
+
+  if (isWrite || isEdit) {
+    let addedLines: number | undefined;
+    let removedLines: number | undefined;
+    if (isWrite) {
+      const content = obj?.content ?? obj?.Content;
+      if (typeof content === 'string') {
+        addedLines = countTextLines(content);
+        removedLines = 0;
+      }
+    } else if (obj) {
+      const edits = Array.isArray(obj.edits ?? obj.Edits)
+        ? ((obj.edits ?? obj.Edits) as Array<Record<string, unknown>>)
+        : null;
+      if (edits && edits.length > 0) {
+        let add = 0;
+        let del = 0;
+        for (const ed of edits) {
+          add += countTextLines(ed.replacement ?? ed.Replacement ?? ed.newText ?? ed.new_string);
+          del += countTextLines(ed.target ?? ed.Target ?? ed.oldText ?? ed.old_string);
+        }
+        addedLines = add;
+        removedLines = del;
+      } else {
+        const rep = obj.replacement ?? obj.Replacement ?? obj.newText ?? obj.new_string;
+        const tgt = obj.target ?? obj.Target ?? obj.oldText ?? obj.old_string;
+        if (typeof rep === 'string' || typeof tgt === 'string') {
+          addedLines = countTextLines(rep);
+          removedLines = countTextLines(tgt);
+        }
+      }
+    }
+    return {
+      kind: 'file_write',
+      verb: isWrite ? '创建' : '编辑',
+      target: shortFile,
+      ...(rawPath ? { detail: rawPath } : {}),
+      isFileWrite: Boolean(rawPath),
+      ...(addedLines !== undefined ? { addedLines } : {}),
+      ...(removedLines !== undefined ? { removedLines } : {}),
+    };
   }
-  if (lower.includes('bash') || lower.includes('exec') || lower.includes('shell') || lower.includes('run')) {
-    return { verb: '执行', target: shortTarget };
+
+  if (lower.includes('grep') || lower.includes('search') || lower.includes('find') || lower.includes('glob')) {
+    const qTarget = rawQuery
+      ? rawQuery.length > 42
+        ? `${rawQuery.slice(0, 41)}…`
+        : rawQuery
+      : shortFile;
+    return {
+      kind: 'search',
+      verb: '搜索',
+      target: qTarget,
+      ...(rawQuery || rawPath ? { detail: rawQuery || rawPath } : {}),
+      isFileWrite: false,
+    };
   }
-  return { verb: '调用', target: shortTarget };
+
+  if (lower.includes('read') || lower.includes('view') || lower.includes('list')) {
+    return {
+      kind: 'file_read',
+      verb: '读取',
+      target: shortFile,
+      ...(rawPath ? { detail: rawPath } : {}),
+      isFileWrite: false,
+    };
+  }
+
+  return {
+    kind: 'tool',
+    verb: '调用',
+    target: rawPath ? shortFile : toolName,
+    ...(rawPath ? { detail: rawPath } : {}),
+    isFileWrite: false,
+  };
+}
+
+function formatTraceCountsSummary(tools: ReadonlyArray<{ toolName: string; input?: unknown }>): string {
+  let writes = 0;
+  let cmds = 0;
+  let reads = 0;
+  let searches = 0;
+  let others = 0;
+  for (const t of tools) {
+    const k = describeToolAction(t.toolName, t.input).kind;
+    if (k === 'file_write') writes += 1;
+    else if (k === 'command') cmds += 1;
+    else if (k === 'file_read') reads += 1;
+    else if (k === 'search') searches += 1;
+    else others += 1;
+  }
+  const parts: string[] = [];
+  if (writes > 0) parts.push(`${writes} 次文件修改`);
+  if (cmds > 0) parts.push(`${cmds} 次命令`);
+  if (reads > 0) parts.push(`${reads} 次读取`);
+  if (searches > 0) parts.push(`${searches} 次搜索`);
+  if (others > 0) parts.push(`${others} 次工具调用`);
+  return parts.join(' · ');
+}
+
+/** Keeps the Cindy working trace compact (<= maxVisible steps) while prioritizing file writes + latest activity. */
+export function buildTraceDisplayWindow<T extends { toolName: string; input?: unknown }>(
+  tools: ReadonlyArray<T>,
+  opts?: { maxVisible?: number; expandedAll?: boolean },
+): TraceDisplayWindow<T> {
+  const maxVisible = opts?.maxVisible ?? 4;
+  if (opts?.expandedAll || tools.length <= maxVisible) {
+    return { visible: [...tools], hiddenCount: 0, hiddenSummary: '' };
+  }
+  const keepIndices = new Set<number>();
+  // Always keep the latest 2 active steps
+  const tailKeep = Math.min(2, maxVisible);
+  for (let i = tools.length - tailKeep; i < tools.length; i += 1) {
+    keepIndices.add(i);
+  }
+  // Prioritize most recent file_write steps (Cindy-style highlight of created/edited files)
+  for (let i = tools.length - 1; i >= 0 && keepIndices.size < maxVisible; i -= 1) {
+    if (!keepIndices.has(i) && describeToolAction(tools[i]!.toolName, tools[i]!.input).isFileWrite) {
+      keepIndices.add(i);
+    }
+  }
+  // Fill remaining slots from the tail
+  for (let i = tools.length - 1; i >= 0 && keepIndices.size < maxVisible; i -= 1) {
+    keepIndices.add(i);
+  }
+  const visible: T[] = [];
+  const hidden: T[] = [];
+  for (let i = 0; i < tools.length; i += 1) {
+    if (keepIndices.has(i)) visible.push(tools[i]!);
+    else hidden.push(tools[i]!);
+  }
+  return {
+    visible,
+    hiddenCount: hidden.length,
+    hiddenSummary: formatTraceCountsSummary(hidden),
+  };
+}
+
+export function summarizeWorkHeadline(tools: ReadonlyArray<{ toolName: string; input?: unknown }>): string {
+  const detail = formatTraceCountsSummary(tools);
+  return detail ? `已工作 · ${detail}` : `已工作 ${tools.length} 步`;
+}
+
+export function extractGeneratedFiles(tools: ReadonlyArray<{ toolName: string; input?: unknown; status: string }>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of tools) {
+    if (t.status === 'error') continue;
+    const desc = describeToolAction(t.toolName, t.input);
+    if (desc.isFileWrite && desc.target && !seen.has(desc.target)) {
+      seen.add(desc.target);
+      out.push(desc.target);
+    }
+  }
+  return out;
+}
+
+export function extractChecklistSteps(tools: ReadonlyArray<{ toolName: string; input?: unknown }>): ChecklistStepItem[] {
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    const t = tools[i]!;
+    const lower = t.toolName.toLowerCase();
+    if (!lower.includes('step') && !lower.includes('todo') && !lower.includes('plan')) continue;
+    const obj = t.input && typeof t.input === 'object' ? (t.input as Record<string, unknown>) : undefined;
+    const rawList = obj?.steps ?? obj?.todos ?? obj?.items;
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const parsed: ChecklistStepItem[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const title = String(rec.title ?? rec.content ?? rec.label ?? '').trim();
+      if (!title) continue;
+      const st = String(rec.status ?? 'pending').toLowerCase();
+      parsed.push({
+        title,
+        status:
+          st === 'done' || st === 'completed'
+            ? 'done'
+            : st === 'in_progress' || st === 'running' || st === 'active'
+              ? 'in_progress'
+              : st === 'skipped'
+                ? 'skipped'
+                : st === 'failed' || st === 'error'
+                  ? 'failed'
+                  : 'pending',
+      });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+  return [];
+}
+
+/** Computes Cindy's composer-top `第 X / N 步` progress summary and auto-hide visibility. */
+export function computeActiveStepSummary(
+  steps: ReadonlyArray<ChecklistStepItem>,
+  isStreaming: boolean,
+): ActiveStepSummary {
+  const total = steps.length;
+  if (total === 0) {
+    return {
+      steps: [],
+      total: 0,
+      doneCount: 0,
+      currentStepNumber: 0,
+      progressRatio: 0,
+      shouldShowPill: false,
+    };
+  }
+  const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+  const hasUnfinished = steps.some((s) => s.status === 'in_progress' || s.status === 'pending');
+  const activeIdx = steps.findIndex((s) => s.status === 'in_progress');
+  const currentStepNumber =
+    activeIdx >= 0
+      ? activeIdx + 1
+      : doneCount >= total
+        ? total
+        : Math.min(total, doneCount + 1);
+  return {
+    steps: [...steps],
+    total,
+    doneCount,
+    currentStepNumber,
+    progressRatio: total > 0 ? Math.min(1, Math.max(0, doneCount / total)) : 0,
+    shouldShowPill: isStreaming || hasUnfinished,
+  };
+}
+
+/** Derives Cindy's fine-grained live activity phase for composer top-left + sidebar running subtitle. */
+export function deriveLiveActivityPhase(input: {
+  isStreaming: boolean;
+  pendingApprovalCount: number;
+  pendingQuestionCount: number;
+  activeTools: ReadonlyArray<{ toolName: string; input?: unknown }>;
+  lastStreamKind?: LiveStreamChunkKind;
+  hasThinking: boolean;
+  hasText: boolean;
+}): LiveActivityPhase | null {
+  if (input.pendingApprovalCount > 0) {
+    return { label: '等待确认权限...', sidebarHint: '等待审批...', tone: 'waiting' };
+  }
+  if (input.pendingQuestionCount > 0) {
+    return { label: '等待你的回复...', sidebarHint: '等待回复...', tone: 'waiting' };
+  }
+  if (!input.isStreaming) {
+    return null;
+  }
+  if (input.activeTools.length > 0) {
+    const nonChecklist = [...input.activeTools]
+      .reverse()
+      .find((t) => {
+        const l = t.toolName.toLowerCase();
+        return !l.includes('step') && !l.includes('todo');
+      });
+    const activeTool = nonChecklist ?? input.activeTools[input.activeTools.length - 1]!;
+    const activeLower = activeTool.toolName.toLowerCase();
+    if (activeLower.includes('step') || activeLower.includes('todo')) {
+      return { label: '正在更新进度...', sidebarHint: '规划中...', tone: 'amber' };
+    }
+    const desc = describeToolAction(activeTool.toolName, activeTool.input);
+    if (desc.kind === 'command') {
+      return { label: '运行命令中...', sidebarHint: '运行命令...', tone: 'amber' };
+    }
+    if (desc.kind === 'file_write') {
+      return { label: '正在修改文件...', sidebarHint: '修改文件...', tone: 'amber' };
+    }
+    if (desc.kind === 'file_read') {
+      return { label: '正在读取文件...', sidebarHint: '探索...', tone: 'amber' };
+    }
+    if (desc.kind === 'search') {
+      return { label: '正在搜索...', sidebarHint: '探索...', tone: 'amber' };
+    }
+    return { label: '运行中...', sidebarHint: '执行中...', tone: 'amber' };
+  }
+  if (
+    input.lastStreamKind === 'thinking' ||
+    (input.hasThinking && !input.hasText && input.lastStreamKind !== 'text')
+  ) {
+    return { label: '正在思考...', sidebarHint: '思考中...', tone: 'amber' };
+  }
+  if (input.lastStreamKind === 'text' || input.hasText) {
+    return { label: '正在回复...', sidebarHint: '回复中...', tone: 'amber' };
+  }
+  return { label: '等待模型响应...', sidebarHint: '等待响应...', tone: 'amber' };
 }
 
 const PERMISSION_LABELS: Record<PermissionMode, string> = {
@@ -532,12 +929,19 @@ export function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn
     const createdAtMs = typeof d.createdAtMs === 'number' ? d.createdAtMs : undefined;
 
     if (ev.topic === 'tool.call.started') {
-      pendingTools.push({
-        toolCallId: String(d.toolCallId ?? `tc_${i}`),
-        toolName: String(d.toolName ?? 'tool'),
-        input: d.input,
-        status: 'running',
-      });
+      const id = String(d.toolCallId ?? '').trim();
+      const existing = id ? pendingTools.find((t) => t.toolCallId === id) : undefined;
+      if (existing) {
+        if (d.input !== undefined) existing.input = d.input;
+        if (typeof d.toolName === 'string' && d.toolName) existing.toolName = d.toolName;
+      } else {
+        pendingTools.push({
+          toolCallId: id || `tc_${i}`,
+          toolName: String(d.toolName ?? 'tool'),
+          input: d.input,
+          status: 'running',
+        });
+      }
       continue;
     }
 
@@ -665,7 +1069,15 @@ export function groupEventsIntoTurns(events: StreamEventMessage[]): RenderedTurn
         text: String(d.text ?? ''),
         ...(createdAtMs ? { createdAtMs } : {}),
         ...(Array.isArray(d.attachments)
-          ? { attachments: d.attachments as Array<{ name: string; mimeType: string }> }
+          ? {
+              attachments: (d.attachments as Array<Record<string, unknown>>)
+                .filter((a) => a && typeof a === 'object')
+                .map((a) => ({
+                  name: String(a.name ?? ''),
+                  mimeType: String(a.mimeType ?? 'application/octet-stream'),
+                  ...(typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/') ? { dataUrl: a.dataUrl } : {}),
+                })),
+            }
           : {}),
         tools: [],
       });
@@ -875,6 +1287,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     events,
     streamingText,
     streamingThinking = '',
+    lastStreamKind = 'idle',
     activeTools = [],
     isStreaming,
     pendingApprovals,
@@ -960,10 +1373,18 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
   // Cindy Live Working Trace + Telemetry Card + New-Task Mode State
   const [traceCollapsed, setTraceCollapsed] = useState(false);
   const [expandedThinkingIds, setExpandedThinkingIds] = useState<Record<string, boolean>>({});
+  const [expandedWorkIds, setExpandedWorkIds] = useState<Record<string, boolean>>({});
+  const [expandedAllTraceKeys, setExpandedAllTraceKeys] = useState<Record<string, boolean>>({});
+  const [expandedStepKeys, setExpandedStepKeys] = useState<Record<string, boolean>>({});
+  const [expandedUserMetaIds, setExpandedUserMetaIds] = useState<Record<string, boolean>>({});
   const [expandedTimelineIds, setExpandedTimelineIds] = useState<Record<string, boolean>>({});
   const [expandedTimelineDetailIds, setExpandedTimelineDetailIds] = useState<Record<string, boolean>>({});
   const [telemetryPinned, setTelemetryPinned] = useState(false);
   const [telemetry, setTelemetry] = useState<LiveRunTelemetry | null>(null);
+  const [stepPopoverOpen, setStepPopoverOpen] = useState(false);
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
+  const [unreadScrollCount, setUnreadScrollCount] = useState(0);
+  const prevTurnCountRef = useRef(0);
   const streamMetricsRef = useRef<{
     startedAtMs: number;
     lastSampleMs: number;
@@ -989,8 +1410,16 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     setTelemetry(null);
     setTelemetryPinned(false);
     setTraceCollapsed(false);
+    setExpandedWorkIds({});
+    setExpandedAllTraceKeys({});
+    setExpandedStepKeys({});
+    setExpandedUserMetaIds({});
     setExpandedTimelineIds({});
     setExpandedTimelineDetailIds({});
+    setStepPopoverOpen(false);
+    setIsAwayFromBottom(false);
+    setUnreadScrollCount(0);
+    stickToBottomRef.current = true;
   }, [activeSession?.id]);
 
   // Live elapsed timer & rolling tok/s telemetry while streaming (never resets mid-turn on stats refresh)
@@ -1125,10 +1554,14 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     const onDocClick = (e: globalThis.MouseEvent) => {
       if (composerWrapRef.current && !composerWrapRef.current.contains(e.target as Node)) {
         setOpenPop(null);
+        setStepPopoverOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenPop(null);
+      if (e.key === 'Escape') {
+        setOpenPop(null);
+        setStepPopoverOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -1263,15 +1696,38 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
   useEffect(() => {
     const el = canvasRef.current;
-    if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-    if (scrubberItems.length > 0) setActiveScrubberIdx(scrubberItems.length - 1);
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      if (scrubberItems.length > 0) setActiveScrubberIdx(scrubberItems.length - 1);
+      prevTurnCountRef.current = turns.length;
+      return;
+    }
+    const deltaTurns = Math.max(0, turns.length - prevTurnCountRef.current);
+    prevTurnCountRef.current = turns.length;
+    if (deltaTurns > 0) {
+      setUnreadScrollCount((prev) => prev + deltaTurns);
+    } else if (isStreaming && (streamingText.length > 0 || activeTools.length > 0)) {
+      setUnreadScrollCount((prev) => (prev === 0 ? 1 : prev));
+    }
   }, [turns.length, streamingText, streamingThinking, activeTools.length, isStreaming, scrubberItems.length]);
+
+  const scrollToBottomSmooth = () => {
+    const el = canvasRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setIsAwayFromBottom(false);
+    setUnreadScrollCount(0);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
 
   const handleCanvasScroll = () => {
     const el = canvasRef.current;
     if (!el) return;
-    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+    stickToBottomRef.current = atBottom;
+    setIsAwayFromBottom(!atBottom);
+    if (atBottom) setUnreadScrollCount(0);
 
     if (scrubberItems.length > 0) {
       const rect = el.getBoundingClientRect();
@@ -1688,6 +2144,62 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
     [telemetry?.samples],
   );
 
+  // Cindy composer-top active step checklist + fine-grained live activity phase
+  const composerActiveSteps = useMemo(() => {
+    if (isStreaming) {
+      const liveSteps = extractChecklistSteps(liveTraceTools);
+      if (liveSteps.length > 0) return liveSteps;
+    }
+    for (let i = visibleTurns.length - 1; i >= 0; i -= 1) {
+      const t = visibleTurns[i]!;
+      if (t.kind === 'user') break;
+      if (t.kind === 'assistant' && t.tools.length > 0) {
+        const steps = extractChecklistSteps(t.tools);
+        if (steps.length > 0) return steps;
+      }
+    }
+    return [];
+  }, [isStreaming, liveTraceTools, visibleTurns]);
+
+  const stepSummary = useMemo(
+    () => computeActiveStepSummary(composerActiveSteps, isStreaming),
+    [composerActiveSteps, isStreaming],
+  );
+
+  useEffect(() => {
+    if (!stepSummary.shouldShowPill && stepPopoverOpen) {
+      setStepPopoverOpen(false);
+    }
+  }, [stepSummary.shouldShowPill, stepPopoverOpen]);
+
+  const runningToolWithInputs = useMemo(() => {
+    const runningFromTrace = liveTraceTools.filter((t) => t.status === 'running');
+    if (runningFromTrace.length > 0) return runningFromTrace;
+    return activeTools;
+  }, [liveTraceTools, activeTools]);
+
+  const livePhase = useMemo(
+    () =>
+      deriveLiveActivityPhase({
+        isStreaming,
+        pendingApprovalCount: pendingApprovals.length,
+        pendingQuestionCount: pendingQuestions.length,
+        activeTools: runningToolWithInputs,
+        lastStreamKind,
+        hasThinking: streamingThinking.length > 0,
+        hasText: streamingText.length > 0,
+      }),
+    [
+      isStreaming,
+      pendingApprovals.length,
+      pendingQuestions.length,
+      runningToolWithInputs,
+      lastStreamKind,
+      streamingThinking.length,
+      streamingText.length,
+    ],
+  );
+
   const atQueryLower = (atQuery ?? '').toLowerCase();
   const filteredAtWorkflows =
     atQuery !== null
@@ -1805,18 +2317,33 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
       {attachments.length > 0 && (
         <div className="rk-composer-chips">
-          {attachments.map((att, idx) => (
-            <span key={`${att.name}-${idx}`} className="rk-ctx-chip font-mono">
-              <span>{att.name}</span>
-              <button
-                type="button"
-                aria-label={`移除 ${att.name}`}
-                onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== idx))}
-              >
-                ×
-              </button>
-            </span>
-          ))}
+          {attachments.map((att, idx) =>
+            att.mimeType.startsWith('image/') && att.dataUrl ? (
+              <div key={`${att.name}-${idx}`} className="rk-attach-thumb" title={att.name}>
+                <img src={att.dataUrl} alt={att.name} />
+                <button
+                  type="button"
+                  className="rk-attach-thumb-x"
+                  aria-label={`移除 ${att.name}`}
+                  onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== idx))}
+                >
+                  <X size={11} strokeWidth={2} />
+                </button>
+              </div>
+            ) : (
+              <span key={`${att.name}-${idx}`} className="rk-ctx-chip font-mono">
+                <FileText size={12} strokeWidth={ICON_STROKE} />
+                <span>{att.name}</span>
+                <button
+                  type="button"
+                  aria-label={`移除 ${att.name}`}
+                  onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== idx))}
+                >
+                  ×
+                </button>
+              </span>
+            ),
+          )}
         </div>
       )}
 
@@ -1829,10 +2356,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
           style={popPos ? { left: `${popPos.left}px`, top: `${popPos.top}px`, maxHeight: `${popPos.maxHeight}px` } : undefined}
         >
           <div className="rk-pop-search-wrap">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
-            </svg>
+            <Search size={14} strokeWidth={ICON_STROKE} />
             <input
               className="rk-pop-search-input"
               autoFocus
@@ -1857,7 +2381,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       setPlusQuery('');
                     }}
                   >
-                    <span>📄 {f}</span>
+                    <FileText size={13} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                    <span className="rk-truncate">{f}</span>
                   </button>
                 ))}
               </div>
@@ -1899,19 +2424,11 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     fileInputRef.current?.click();
                   }}
                 >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                  </svg>
+                  <Paperclip size={15} strokeWidth={ICON_STROKE} />
                   <span>添加文件、图片或文本...</span>
                 </button>
                 <button type="button" className="rk-plus-item" onClick={() => void handleScreenCapture()}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                    <circle cx="6" cy="6" r="3" />
-                    <circle cx="6" cy="18" r="3" />
-                    <line x1="20" y1="4" x2="8.12" y2="15.88" />
-                    <line x1="14.47" y1="14.48" x2="20" y2="20" />
-                    <line x1="8.12" y1="8.12" x2="12" y2="12" />
-                  </svg>
+                  <Scissors size={15} strokeWidth={ICON_STROKE} />
                   <span>截图...</span>
                 </button>
                 <button
@@ -1923,12 +2440,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     setTimeout(() => setMicNotice(''), 3000);
                   }}
                 >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                    <circle cx="9" cy="7" r="4" />
-                    <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                  </svg>
+                  <Users size={15} strokeWidth={ICON_STROKE} />
                   <span>协同模式</span>
                   <span className="rk-plus-hint">Orca · Stage B</span>
                 </button>
@@ -1940,9 +2452,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     bridge.openRightSidebar('files');
                   }}
                 >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  </svg>
+                  <Folder size={15} strokeWidth={ICON_STROKE} />
                   <span>浏览工作区文件</span>
                   <span className="rk-plus-hint">右侧栏</span>
                 </button>
@@ -1966,7 +2476,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       setOpenPop(null);
                     }}
                   >
-                    <span className="rk-plugin-sq">❖</span>
+                    <span className="rk-plugin-sq">
+                      <Blocks size={13} strokeWidth={ICON_STROKE} />
+                    </span>
                     <span className="rk-truncate">{app.name}</span>
                     <span className="rk-plus-hint font-mono">v{app.version}</span>
                   </button>
@@ -1988,9 +2500,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
           <div className="rk-pop-group-label">会话执行权限（宿主硬门禁）</div>
           {(
             [
-              { mode: 'read-only', label: '🔒 只读模式', badge: '禁写' },
-              { mode: 'workspace-write', label: '🔒 工作区写入', badge: '推荐 · 高危审批' },
-              { mode: 'full-access', label: '🔓 完全访问 (Full Access)', badge: '无拦截' },
+              { mode: 'read-only', label: '只读模式', badge: '禁写', open: false },
+              { mode: 'workspace-write', label: '工作区写入', badge: '推荐 · 高危审批', open: false },
+              { mode: 'full-access', label: '完全访问 (Full Access)', badge: '无拦截', open: true },
             ] as const
           ).map((item) => (
             <button
@@ -1999,7 +2511,14 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               className={`rk-pop-item${effectivePermission === item.mode ? ' selected' : ''}`}
               onClick={() => void handlePermissionChange(item.mode)}
             >
-              <span>{item.label}</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                {item.open ? (
+                  <LockOpen size={13} strokeWidth={ICON_STROKE} />
+                ) : (
+                  <Lock size={13} strokeWidth={ICON_STROKE} />
+                )}
+                <span>{item.label}</span>
+              </span>
               <span className="rk-pop-badge">{item.badge}</span>
             </button>
           ))}
@@ -2023,12 +2542,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 title="全部引擎与模型"
                 onClick={() => setModelRailFilter('all')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
-                </svg>
+                <LayoutGrid size={15} strokeWidth={ICON_STROKE} />
               </button>
               {harnessOptions.map((h) => {
                 const disp = HARNESS_DISPLAY[h.kind] ?? { name: h.kind, letter: h.kind[0]?.toUpperCase() ?? 'H' };
@@ -2041,9 +2555,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     onClick={() => setModelRailFilter(h.kind)}
                   >
                     {h.kind === 'pi' ? (
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" />
-                      </svg>
+                      <Sparkles size={14} strokeWidth={ICON_STROKE} />
                     ) : (
                       <span className="rk-mp-rail-letter">{disp.letter}</span>
                     )}
@@ -2054,10 +2566,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
 
             <div className="rk-mp-main">
               <div className="rk-pop-search-wrap" style={{ height: 34 }}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m20 20-3.5-3.5" />
-                </svg>
+                <Search size={14} strokeWidth={ICON_STROKE} />
                 <input
                   className="rk-pop-search-input"
                   autoFocus
@@ -2085,9 +2594,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                           onClick={() => void handleSelectHarnessModel(h.kind, r.group)}
                         >
                           <div className="rk-mp-model-left">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style={{ marginTop: 3 }}>
-                              <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" />
-                            </svg>
+                            <Sparkles size={12} strokeWidth={ICON_STROKE} style={{ marginTop: 3, flexShrink: 0 }} />
                             <div>
                               <div className="rk-mp-model-name">{r.title}</div>
                               {r.sub && <div className="rk-mp-model-sub">{r.sub}</div>}
@@ -2274,9 +2781,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
             aria-label="添加上下文或插件"
             onClick={(e) => toggleAnchoredPop('plus', e.currentTarget)}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-              <path d="M12 5v14M5 12h14" />
-            </svg>
+            <Plus size={17} strokeWidth={ICON_STROKE} />
           </button>
 
           {activeSession ? (
@@ -2288,15 +2793,9 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               onClick={(e) => toggleAnchoredPop('perm', e.currentTarget)}
             >
               {isLockedPerm ? (
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <rect x="4" y="11" width="16" height="10" rx="2" />
-                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                </svg>
+                <Lock size={15} strokeWidth={ICON_STROKE} />
               ) : (
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <rect x="4" y="11" width="16" height="10" rx="2" />
-                  <path d="M8 11V7a4 4 0 0 1 7.8-1.2" />
-                </svg>
+                <LockOpen size={15} strokeWidth={ICON_STROKE} />
               )}
             </button>
           ) : (
@@ -2308,20 +2807,12 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               onClick={(e) => toggleAnchoredPop('perm', e.currentTarget)}
             >
               {isLockedPerm ? (
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                  <rect x="4" y="11" width="16" height="10" rx="2" />
-                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                </svg>
+                <Lock size={14} strokeWidth={ICON_STROKE} />
               ) : (
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                  <rect x="4" y="11" width="16" height="10" rx="2" />
-                  <path d="M8 11V7a4 4 0 0 1 7.8-1.2" />
-                </svg>
+                <LockOpen size={14} strokeWidth={ICON_STROKE} />
               )}
               <span>{PERMISSION_LABELS[effectivePermission]}</span>
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
+              <ChevronDown size={11} strokeWidth={ICON_STROKE} />
             </button>
           )}
 
@@ -2345,10 +2836,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 }
               }}
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <path d="M12 4v16" />
-              </svg>
+              <Columns2 size={13} strokeWidth={ICON_STROKE} />
               <span>
                 {orcaMode.teamActive
                   ? `Orca · ${orcaMode.workerCount}${orcaMode.runningCount > 0 ? ` (${orcaMode.runningCount}运行)` : ''}`
@@ -2373,18 +2861,14 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               }}
             >
               {activeSession ? (
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" />
-                </svg>
+                <Sparkles size={13} strokeWidth={ICON_STROKE} />
               ) : (
                 <span className="rk-new-model-tag-sq">M</span>
               )}
               <span className="rk-truncate" style={{ maxWidth: 180 }}>
                 {compactModelLabel}
               </span>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
+              <ChevronDown size={12} strokeWidth={ICON_STROKE} />
             </button>
             {activeSession && <span className="rk-me-dot">·</span>}
             <button
@@ -2428,11 +2912,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
             aria-label="语音输入"
             onClick={toggleVoiceInput}
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-              <rect x="9" y="2" width="6" height="12" rx="3" />
-              <path d="M5 10a7 7 0 0 0 14 0" />
-              <line x1="12" y1="19" x2="12" y2="22" />
-            </svg>
+            <Mic size={15} strokeWidth={ICON_STROKE} />
           </button>
 
           {isStreaming &&
@@ -2493,6 +2973,147 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
       </div>
     </div>
   );
+
+  const renderTraceTimeline = (
+    scopeKey: string,
+    tools: ReadonlyArray<ToolStepItem>,
+    opts?: { maxVisible?: number; showThoughtLine?: boolean },
+  ) => {
+    const expandedAll = Boolean(expandedAllTraceKeys[scopeKey]);
+    const win = buildTraceDisplayWindow(tools, {
+      maxVisible: opts?.maxVisible ?? 4,
+      expandedAll,
+    });
+    const renderKindIcon = (kind: ToolActionKind) => {
+      if (kind === 'command') return <Terminal size={12} strokeWidth={ICON_STROKE} />;
+      if (kind === 'search') return <Search size={12} strokeWidth={ICON_STROKE} />;
+      if (kind === 'tool') return <Wrench size={12} strokeWidth={ICON_STROKE} />;
+      return <FileText size={12} strokeWidth={ICON_STROKE} />;
+    };
+
+    return (
+      <div className="rk-wt-steps">
+        {win.hiddenCount > 0 && (
+          <div className="rk-wt-step rk-wt-step-collapsed">
+            <button
+              type="button"
+              className="rk-wt-collapsed-btn tabular-nums"
+              onClick={() =>
+                setExpandedAllTraceKeys((prev) => ({ ...prev, [scopeKey]: true }))
+              }
+            >
+              <span>
+                已折叠前 {win.hiddenCount} 步{win.hiddenSummary ? `（${win.hiddenSummary}）` : ''}
+              </span>
+              <span className="rk-wt-collapsed-link">展开全部</span>
+            </button>
+          </div>
+        )}
+        {expandedAll && tools.length > (opts?.maxVisible ?? 4) && (
+          <div className="rk-wt-step rk-wt-step-collapsed">
+            <button
+              type="button"
+              className="rk-wt-collapsed-btn tabular-nums"
+              onClick={() =>
+                setExpandedAllTraceKeys((prev) => ({ ...prev, [scopeKey]: false }))
+              }
+            >
+              <span>正在显示全部 {tools.length} 步</span>
+              <span className="rk-wt-collapsed-link">收起为精简视图</span>
+            </button>
+          </div>
+        )}
+        {win.visible.map((tool, ti) => {
+          const desc = describeToolAction(tool.toolName, tool.input);
+          const stepKey = `${scopeKey}:${tool.toolCallId}:${ti}`;
+          const isDetailOpen = Boolean(expandedStepKeys[stepKey]);
+          const isFileNav = desc.kind === 'file_write' || desc.kind === 'file_read';
+          const isCommandStep = desc.kind === 'command';
+          const rawDetailText =
+            desc.detail || formatCompactJson(tool.input, 500) || tool.toolName;
+          const outputText =
+            tool.output !== undefined ? formatCompactJson(tool.output, 1200) : '';
+          const toggleDetail = () =>
+            setExpandedStepKeys((prev) => ({ ...prev, [stepKey]: !prev[stepKey] }));
+          return (
+            <div key={stepKey} className={`rk-wt-step-wrap${tool.status === 'error' ? ' is-error' : ''}`}>
+              <div className={`rk-wt-step${tool.status === 'running' ? ' is-running' : tool.status === 'error' ? ' is-error' : ''}`}>
+                <span className="rk-wt-verb">{isCommandStep ? '运行命令' : desc.verb}</span>
+                {!isCommandStep && (
+                  <button
+                    type="button"
+                    className="rk-wt-file-chip font-mono"
+                    onClick={() => {
+                      if (isFileNav) {
+                        bridge.openRightSidebar(desc.isFileWrite ? 'diff' : 'files');
+                      } else {
+                        toggleDetail();
+                      }
+                    }}
+                    title={isFileNav ? rawDetailText : `${rawDetailText}（点击查看详情）`}
+                  >
+                    {renderKindIcon(desc.kind)}
+                    <span className="rk-truncate" style={{ maxWidth: 260 }}>
+                      {desc.target}
+                    </span>
+                  </button>
+                )}
+                {desc.addedLines !== undefined && (
+                  <span className="rk-wt-diff-stat tabular-nums">
+                    <span className="rk-wt-diff-add">+{desc.addedLines}</span>
+                    <span className="rk-wt-diff-del">-{desc.removedLines ?? 0}</span>
+                  </span>
+                )}
+                {tool.status === 'error' && (
+                  <span className="rk-step-icon-err" title="执行失败">
+                    <X size={12} strokeWidth={2} />
+                  </span>
+                )}
+              </div>
+              {isCommandStep && (
+                <button
+                  type="button"
+                  className="rk-wt-cmd-line font-mono"
+                  onClick={toggleDetail}
+                  title={`${rawDetailText}（点击展开完整命令与输出）`}
+                >
+                  {rawDetailText.replace(/\s+/g, ' ').trim()}
+                </button>
+              )}
+              {!isCommandStep && outputText && (
+                <button
+                  type="button"
+                  className="rk-wt-expand-res"
+                  onClick={toggleDetail}
+                >
+                  {isDetailOpen ? '收起结果' : '展开结果'}
+                </button>
+              )}
+              {isDetailOpen && (
+                <div className="rk-wt-step-detail">
+                  {isCommandStep && (
+                    <pre className="rk-wt-detail-pre font-mono">{rawDetailText}</pre>
+                  )}
+                  {outputText && (
+                    <pre className={`rk-wt-detail-pre${isCommandStep ? ' rk-wt-detail-out' : ''} font-mono`}>
+                      {outputText}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {opts?.showThoughtLine && (
+          <div className="rk-wt-step thinking">
+            <span className="rk-wt-thought-text">
+              {liveThoughtLine || 'Analyzing workspace context and reasoning through next steps...'}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   // ================= VIEW A: CINDY-EXACT CENTERED NEW-TASK CANVAS =================
   if (!activeSession) {
@@ -2599,11 +3220,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 className="rk-new-quick-row"
                 onClick={() => setDraft('看看当前项目的核心源码结构，帮我梳理模块边界并检查最近改动')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="16 18 22 12 16 6" />
-                  <polyline points="8 6 2 12 8 18" />
-                  <line x1="14" y1="4" x2="10" y2="20" />
-                </svg>
+                <Code2 size={15} strokeWidth={ICON_STROKE} />
                 <span>看看 {activeProjectName || 'rakko-mates'} 自己的源码</span>
               </button>
               <button
@@ -2611,11 +3228,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 className="rk-new-quick-row"
                 onClick={() => setDraft('帮我用 rakko_app_forge 创建一个零构建微应用草稿并完成清单自检')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="3" />
-                  <circle cx="9" cy="9" r="1.5" />
-                  <path d="m21 15-5-5L5 21" />
-                </svg>
+                <ImageIcon size={15} strokeWidth={ICON_STROKE} />
                 <span>把这批想法做成可托管的微应用</span>
               </button>
               <button
@@ -2623,12 +3236,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 className="rk-new-quick-row"
                 onClick={() => setDraft('审查当前工作区的 Git Diff、运行单元测试并总结风险点')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2" />
-                  <path d="M18 14h-8" />
-                  <path d="M15 18h-5" />
-                  <path d="M10 6h8v4h-8V6Z" />
-                </svg>
+                <Newspaper size={15} strokeWidth={ICON_STROKE} />
                 <span>审查当前仓库改动并跑回归测试</span>
               </button>
               <button
@@ -2636,9 +3244,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 className="rk-new-quick-row"
                 onClick={() => setDraft('找出当前仓库还没处理的待办项和潜在架构违规')}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z" />
-                </svg>
+                <Puzzle size={15} strokeWidth={ICON_STROKE} />
                 <span>找出当前仓库还没处理的待办与架构边界问题</span>
               </button>
             </div>
@@ -2662,9 +3268,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
               <div className="rk-approval-card">
                 <div className="rk-approval-head">
                   <span className="rk-approval-title">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    </svg>
+                    <Shield size={15} strokeWidth={ICON_STROKE} />
                     权限门禁确认（执行已暂停等待裁决）
                   </span>
                   <span className="rk-pill-warn tabular-nums">{pendingApprovals.length} 项待处理</span>
@@ -2775,16 +3379,69 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       className={`rk-msg-user-wrap${flashedTurnId === turn.id ? ' rk-flash-target' : ''}`}
                     >
                       <article className="rk-msg-user">
+                        {(() => {
+                          const atts = turn.attachments ?? [];
+                          const imgAtts = atts.filter((a) => a.mimeType.startsWith('image/') && a.dataUrl);
+                          const fileAtts = atts.filter((a) => !(a.mimeType.startsWith('image/') && a.dataUrl));
+                          const metaOpen = Boolean(expandedUserMetaIds[turn.id]);
+                          return (
+                            <>
+                              {fileAtts.length > 0 && (
+                                <div className="rk-msg-user-meta">
+                                  <button
+                                    type="button"
+                                    className="rk-msg-user-meta-btn"
+                                    aria-expanded={metaOpen}
+                                    onClick={() =>
+                                      setExpandedUserMetaIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                                    }
+                                  >
+                                    <Paperclip size={12} strokeWidth={ICON_STROKE} style={{ flexShrink: 0 }} />
+                                    <span className="rk-truncate">
+                                      {fileAtts.map((a) => a.name).join('、')}
+                                    </span>
+                                    <span className="rk-msg-user-meta-tag">
+                                      {fileAtts.length > 1 ? `已附加 ${fileAtts.length} 项` : '已附加'}
+                                    </span>
+                                    <ChevronDown
+                                      size={12}
+                                      strokeWidth={ICON_STROKE}
+                                      style={{
+                                        flexShrink: 0,
+                                        transform: metaOpen ? 'rotate(180deg)' : 'none',
+                                        transition: 'transform 140ms ease',
+                                      }}
+                                    />
+                                  </button>
+                                  {metaOpen && (
+                                    <div className="rk-msg-user-meta-list">
+                                      {fileAtts.map((a, idx) => (
+                                        <span key={`${a.name}-${idx}`} className="rk-msg-user-meta-chip font-mono">
+                                          <FileText size={11} strokeWidth={ICON_STROKE} />
+                                          <span>{a.name}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {imgAtts.length > 0 && (
+                                <div className="rk-msg-user-thumbs">
+                                  {imgAtts.map((a, idx) => (
+                                    <img
+                                      key={`${a.name}-${idx}`}
+                                      src={a.dataUrl}
+                                      alt={a.name}
+                                      title={a.name}
+                                      className="rk-msg-user-thumb"
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                         <div className="rk-msg-body">{turn.text}</div>
-                        {turn.attachments && turn.attachments.length > 0 && (
-                          <div className="rk-capsules" style={{ marginTop: 6 }}>
-                            {turn.attachments.map((att, idx) => (
-                              <span key={idx} className="rk-pill font-mono">
-                                {att.name}
-                              </span>
-                            ))}
-                          </div>
-                        )}
                       </article>
                       {!isStreaming && cp && onRewindToCheckpoint && (
                         <div className="rk-turn-rewind-bar">
@@ -2894,12 +3551,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                           <div className="rk-timeline-divider">
                             <span className="rk-timeline-line" aria-hidden="true" />
                             <span className="rk-timeline-pill">
-                              <svg className="rk-timeline-pill-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M17 4l4 4-4 4" />
-                                <path d="M21 8H7" />
-                                <path d="M7 20l-4-4 4-4" />
-                                <path d="M3 16h14" />
-                              </svg>
+                              <ArrowLeftRight size={13} strokeWidth={ICON_STROKE} className="rk-timeline-pill-ic" />
                               <span>
                                 {fromLabel} → {toLabel}
                               </span>
@@ -2939,12 +3591,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                                 setExpandedTimelineIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
                               }
                             >
-                              <svg className="rk-timeline-pill-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M17 4l4 4-4 4" />
-                                <path d="M21 8H7" />
-                                <path d="M7 20l-4-4 4-4" />
-                                <path d="M3 16h14" />
-                              </svg>
+                              <ArrowLeftRight size={13} strokeWidth={ICON_STROKE} className="rk-timeline-pill-ic" />
                               <span>
                                 已从 {fromName} 切换到 {toName}
                                 {modelShort ? (
@@ -2955,9 +3602,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                                 ) : null}
                                 {' · '}已续接原任务，期间记录已压缩
                               </span>
-                              <svg className="rk-timeline-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="m6 9 6 6 6-6" />
-                              </svg>
+                              <ChevronDown size={12} strokeWidth={ICON_STROKE} className="rk-timeline-pill-chev" />
                             </button>
                             <span className="rk-timeline-line" aria-hidden="true" />
                           </div>
@@ -2988,7 +3633,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                                 }
                               >
                                 <span className="rk-timeline-disclosure-tri" aria-hidden="true">
-                                  ▸
+                                  <ChevronRight size={12} strokeWidth={ICON_STROKE} />
                                 </span>
                                 <span>用于接续对话的交接内容</span>
                               </button>
@@ -3082,11 +3727,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                               setExpandedTimelineIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
                             }
                           >
-                            <svg className="rk-timeline-pill-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <polygon points="12 2 2 7 12 12 22 7 12 2" />
-                              <polyline points="2 12 12 17 22 12" />
-                              <polyline points="2 17 12 22 22 17" />
-                            </svg>
+                            <Layers size={13} strokeWidth={ICON_STROKE} className="rk-timeline-pill-ic" />
                             <span className="tabular-nums">
                               {modeTitle}
                               {hasTokenDelta
@@ -3095,9 +3736,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                                   ? ` · 第 ${tl.compactedCount} 次`
                                   : ' · 上下文已压缩'}
                             </span>
-                            <svg className="rk-timeline-pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="m6 9 6 6 6-6" />
-                            </svg>
+                            <ChevronDown size={12} strokeWidth={ICON_STROKE} className="rk-timeline-pill-chev" />
                           </button>
                           <span className="rk-timeline-line" aria-hidden="true" />
                         </div>
@@ -3130,7 +3769,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                               }
                             >
                               <span className="rk-timeline-disclosure-tri" aria-hidden="true">
-                                ▸
+                                <ChevronRight size={12} strokeWidth={ICON_STROKE} />
                               </span>
                               <span>用于接续对话的压缩内容</span>
                             </button>
@@ -3204,7 +3843,12 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   );
                 }
 
-                const completedCount = turn.tools.filter((t) => t.status === 'ok').length;
+                const checklistSteps = extractChecklistSteps(turn.tools);
+                const generatedFiles = extractGeneratedFiles(turn.tools);
+                const workExpanded = Boolean(expandedWorkIds[turn.id]);
+                const completedChecklist = checklistSteps.filter((st) => st.status === 'done').length;
+                const activeChecklistStep =
+                  checklistSteps.find((st) => st.status === 'in_progress') ?? checklistSteps[checklistSteps.length - 1];
                 const forgeCards = turn.tools
                   .filter((t) => t.toolName === 'app_pack_draft' && t.status === 'ok')
                   .map((t) => extractForgePreviewCard(t.output))
@@ -3223,19 +3867,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                         >
                           <span className="rk-work-dot" />
                           <span>思考过程</span>
-                          <svg
-                            className="rk-wt-chev"
-                            width="12"
-                            height="12"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          >
-                            <path d="m9 18 6-6-6-6" />
-                          </svg>
+                          <ChevronRight size={12} strokeWidth={ICON_STROKE} className="rk-wt-chev" />
                         </button>
                         {expandedThinkingIds[turn.id] && (
                           <div className="rk-thinking-text">{turn.thinking}</div>
@@ -3243,51 +3875,81 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                       </div>
                     )}
 
-                    {turn.tools.length > 0 && (
-                      <details className="rk-step-card">
-                        <summary className="rk-step-card-head tabular-nums">
+                    {checklistSteps.length > 0 && (
+                      <details
+                        className="rk-checklist-card"
+                        open={checklistSteps.some((st) => st.status === 'in_progress')}
+                      >
+                        <summary className="rk-checklist-head tabular-nums">
+                          <ChevronRight size={14} strokeWidth={ICON_STROKE} className="rk-checklist-chev" />
+                          <ListChecks size={15} strokeWidth={ICON_STROKE} className="rk-checklist-ic" />
                           <span className="rk-step-count">
-                            {completedCount}/{turn.tools.length}
+                            {completedChecklist}/{checklistSteps.length}
                           </span>
-                          <span>
-                            ·{' '}
-                            {turn.tools
-                              .map((t) => t.toolName)
-                              .slice(0, 3)
-                              .join(' · ')}
-                            {turn.tools.length > 3 ? ` 等 ${turn.tools.length} 步` : ''}
-                          </span>
+                          {activeChecklistStep && (
+                            <>
+                              <span className="rk-step-sep">·</span>
+                              <span className="rk-truncate">{activeChecklistStep.title}</span>
+                            </>
+                          )}
                         </summary>
-                        <div className="rk-step-card-body">
-                          {turn.tools.map((tool, ti) => (
-                            <div key={`${tool.toolCallId}-${ti}`} className="rk-tool-step">
-                              <div className="rk-approval-meta">
-                                <span
-                                  className={
-                                    tool.status === 'error'
-                                      ? 'rk-step-icon-err'
-                                      : tool.status === 'running'
-                                        ? 'rk-step-icon-run'
-                                        : 'rk-step-icon-ok'
-                                  }
-                                >
-                                  {tool.status === 'error' ? '✕' : tool.status === 'running' ? '●' : '✓'}
-                                </span>
-                                <span className="font-mono">{tool.toolName}</span>
-                                {tool.input !== undefined && (
-                                  <span className="font-mono rk-truncate">{formatCompactJson(tool.input, 100)}</span>
-                                )}
-                              </div>
-                              {tool.output !== undefined && (
-                                <details className="rk-details">
-                                  <summary>输出详情</summary>
-                                  <pre className="rk-pre font-mono">{formatCompactJson(tool.output, 1500)}</pre>
-                                </details>
+                        <div className="rk-checklist-body">
+                          {checklistSteps.map((st, si) => (
+                            <div key={`${st.title}-${si}`} className={`rk-checklist-item is-${st.status}`}>
+                              {st.status === 'done' ? (
+                                <CheckCircle2 size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic done" />
+                              ) : st.status === 'in_progress' ? (
+                                <CircleDot size={16} strokeWidth={2} className="rk-cl-ic active" />
+                              ) : (
+                                <Circle size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic pending" />
                               )}
+                              <span>{st.title}</span>
                             </div>
                           ))}
                         </div>
                       </details>
+                    )}
+
+                    {turn.tools.length > 0 && (
+                      <div className="rk-work-history">
+                        <button
+                          type="button"
+                          className={`rk-work-summary-btn tabular-nums${workExpanded ? ' open' : ''}`}
+                          aria-expanded={workExpanded}
+                          onClick={() =>
+                            setExpandedWorkIds((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))
+                          }
+                        >
+                          <span className="rk-work-dot" />
+                          <span>{summarizeWorkHeadline(turn.tools)}</span>
+                          <ChevronRight size={12} strokeWidth={ICON_STROKE} className="rk-wt-chev" />
+                        </button>
+                        {workExpanded && (
+                          <div style={{ marginTop: 6 }}>
+                            {renderTraceTimeline(`turn_${turn.id}`, turn.tools, { maxVisible: 5 })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {generatedFiles.length > 0 && (
+                      <div className="rk-gen-files" aria-label="本条消息生成的文件">
+                        <div className="rk-gen-files-label">本条消息生成的文件</div>
+                        <div className="rk-gen-files-row">
+                          {generatedFiles.map((fname) => (
+                            <button
+                              key={fname}
+                              type="button"
+                              className="rk-gen-file-chip font-mono"
+                              onClick={() => bridge.openRightSidebar('diff')}
+                              title={`在右侧栏查看 ${fname} 变更`}
+                            >
+                              <FileText size={12} strokeWidth={ICON_STROKE} />
+                              <span>{fname}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     )}
 
                     {forgeCards.length > 0 && (
@@ -3524,7 +4186,8 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                             className="rk-act-pill primary"
                             onClick={() => onOnboardingAction?.('generate_flow')}
                           >
-                            ✦ 对话生成 SOP 流程
+                            <Sparkles size={13} strokeWidth={ICON_STROKE} />
+                            <span>对话生成 SOP 流程</span>
                           </button>
                           <button
                             type="button"
@@ -3579,70 +4242,91 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                 );
               })}
 
-              {isStreaming && (
-                <article className="rk-msg-assistant rk-msg-live">
-                  {/* Cindy Live Working Trace Timeline (Exact Image 1) */}
-                  <div className={`rk-working-trace${traceCollapsed ? ' collapsed' : ''}`}>
-                    <button
-                      type="button"
-                      className="rk-wt-head tabular-nums"
-                      onClick={() => setTraceCollapsed((c) => !c)}
-                      title="展开 / 收起实时工作步骤与思考摘要"
-                    >
-                      <span className="rk-wt-spinner" />
-                      <span className="rk-wt-head-label">正在工作...</span>
-                      <span className="rk-wt-head-time">{formatDurationMinSec(telemetry?.elapsedSec ?? 0)}</span>
-                      <svg
-                        className="rk-wt-chev"
-                        width="13"
-                        height="13"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.9"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="m9 18 6-6-6-6" />
-                      </svg>
-                    </button>
-
-                    {!traceCollapsed && (
-                      <div className="rk-wt-steps">
-                        {liveTraceTools.map((tool, ti) => {
-                          const desc = describeToolAction(tool.toolName, tool.input);
-                          return (
-                            <div key={`${tool.toolCallId}-${ti}`} className="rk-wt-step">
-                              <span>{desc.verb}</span>
-                              <button
-                                type="button"
-                                className="rk-wt-file-chip font-mono"
-                                onClick={() => bridge.openRightSidebar('files')}
-                                title={formatCompactJson(tool.input, 200) || tool.toolName}
-                              >
-                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                                  <path d="M14 2v6h6" />
-                                </svg>
-                                <span className="rk-truncate" style={{ maxWidth: 220 }}>
-                                  {desc.target}
-                                </span>
-                              </button>
-                            </div>
-                          );
-                        })}
-                        <div className="rk-wt-step thinking">
-                          <span className="rk-wt-thought-text">
-                            {liveThoughtLine || 'Analyzing workspace context and reasoning through next steps...'}
+              {isStreaming && (() => {
+                const liveGenFiles = extractGeneratedFiles(liveTraceTools);
+                const liveChecklist = extractChecklistSteps(liveTraceTools);
+                const liveDoneCount = liveChecklist.filter((s) => s.status === 'done').length;
+                const liveActiveStep =
+                  liveChecklist.find((s) => s.status === 'in_progress') ?? liveChecklist[liveChecklist.length - 1];
+                return (
+                  <article className="rk-msg-assistant rk-msg-live">
+                    {liveChecklist.length > 0 && (
+                      <details className="rk-checklist-card" open>
+                        <summary className="rk-checklist-head tabular-nums">
+                          <ChevronRight size={14} strokeWidth={ICON_STROKE} className="rk-checklist-chev" />
+                          <ListChecks size={15} strokeWidth={ICON_STROKE} className="rk-checklist-ic" />
+                          <span className="rk-step-count">
+                            {liveDoneCount}/{liveChecklist.length}
                           </span>
+                          {liveActiveStep && (
+                            <>
+                              <span className="rk-step-sep">·</span>
+                              <span className="rk-truncate">{liveActiveStep.title}</span>
+                            </>
+                          )}
+                        </summary>
+                        <div className="rk-checklist-body">
+                          {liveChecklist.map((st, si) => (
+                            <div key={`${st.title}-${si}`} className={`rk-checklist-item is-${st.status}`}>
+                              {st.status === 'done' ? (
+                                <CheckCircle2 size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic done" />
+                              ) : st.status === 'in_progress' ? (
+                                <CircleDot size={16} strokeWidth={2} className="rk-cl-ic active" />
+                              ) : (
+                                <Circle size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic pending" />
+                              )}
+                              <span>{st.title}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+
+                    {/* Cindy Compact Live Working Trace Timeline */}
+                    <div className={`rk-working-trace${traceCollapsed ? ' collapsed' : ''}`}>
+                      <button
+                        type="button"
+                        className={`rk-wt-head tabular-nums${!traceCollapsed ? ' open' : ''}`}
+                        onClick={() => setTraceCollapsed((c) => !c)}
+                        title="展开 / 收起实时工作步骤与思考摘要"
+                      >
+                        <span className="rk-wt-spinner" />
+                        <span className="rk-wt-head-label">正在工作...</span>
+                        <span className="rk-wt-head-time">{formatDurationMinSec(telemetry?.elapsedSec ?? 0)}</span>
+                        <ChevronRight size={13} strokeWidth={ICON_STROKE} className="rk-wt-chev" />
+                      </button>
+
+                      {!traceCollapsed &&
+                        renderTraceTimeline('live_trace', liveTraceTools, {
+                          maxVisible: 4,
+                          showThoughtLine: true,
+                        })}
+                    </div>
+
+                    {liveGenFiles.length > 0 && (
+                      <div className="rk-gen-files" aria-label="本条消息生成的文件">
+                        <div className="rk-gen-files-label">本条消息生成的文件</div>
+                        <div className="rk-gen-files-row">
+                          {liveGenFiles.map((fname) => (
+                            <button
+                              key={fname}
+                              type="button"
+                              className="rk-gen-file-chip font-mono"
+                              onClick={() => bridge.openRightSidebar('diff')}
+                              title={`在右侧栏查看 ${fname} 变更`}
+                            >
+                              <FileText size={12} strokeWidth={ICON_STROKE} />
+                              <span>{fname}</span>
+                            </button>
+                          ))}
                         </div>
                       </div>
                     )}
-                  </div>
 
-                  {streamingText && <MarkdownView content={streamingText} />}
-                </article>
-              )}
+                    {streamingText && <MarkdownView content={streamingText} />}
+                  </article>
+                );
+              })()}
             </div>
           </div>
         </section>
@@ -3653,30 +4337,90 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
         <div ref={composerWrapRef} className="rk-composer-wrap">
           {micNotice && <div className="rk-inline-toast">{micNotice}</div>}
 
-          {/* Running Status + Elapsed & Throughput Telemetry Bar (Exact Images 1 & 2) */}
-          {(isStreaming || telemetry) && (
+          {/* Cindy 3-Zone Command Bar: Left Live Phase · Center Step Pill / Jump-Bottom · Right Telemetry */}
+          {(livePhase || stepSummary.shouldShowPill || isAwayFromBottom || (telemetry && (isStreaming || telemetryPinned))) && (
             <div className="rk-composer-running-bar">
-              <div className={`rk-cr-left${isStreaming ? '' : ' idle'}`}>
-                {isStreaming && (
-                  <svg
-                    className="rk-cr-spark"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
-                    <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
-                  </svg>
+              <div className={`rk-cr-left${livePhase ? (livePhase.tone === 'waiting' ? ' waiting' : '') : ' idle'}`}>
+                {livePhase && (
+                  <>
+                    <Sparkles size={14} strokeWidth={ICON_STROKE} className="rk-cr-spark" />
+                    <span>{livePhase.label}</span>
+                  </>
                 )}
-                <span>{isStreaming ? '运行中...' : '上一轮已完成'}</span>
               </div>
 
-              {telemetry && (
+              {(stepSummary.shouldShowPill || isAwayFromBottom) && (
+                <div className="rk-cr-center">
+                  {stepPopoverOpen && stepSummary.shouldShowPill && (
+                    <div className="rk-step-popover" role="dialog" aria-label="当前执行步骤清单">
+                      <button
+                        type="button"
+                        className="rk-step-popover-close"
+                        aria-label="关闭步骤浮层"
+                        onClick={() => setStepPopoverOpen(false)}
+                      >
+                        <X size={14} strokeWidth={ICON_STROKE} />
+                      </button>
+                      <div className="rk-step-popover-list">
+                        {stepSummary.steps.map((st, si) => (
+                          <div key={`${st.title}-${si}`} className={`rk-checklist-item is-${st.status}`}>
+                            {st.status === 'done' || st.status === 'skipped' ? (
+                              <CheckCircle2 size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic done" />
+                            ) : st.status === 'in_progress' ? (
+                              <CircleDot size={16} strokeWidth={2} className="rk-cl-ic active" />
+                            ) : st.status === 'failed' ? (
+                              <AlertCircle size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic failed" />
+                            ) : (
+                              <Circle size={16} strokeWidth={ICON_STROKE} className="rk-cl-ic pending" />
+                            )}
+                            <span className="rk-truncate">{st.title}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {isAwayFromBottom && (
+                    <button
+                      type="button"
+                      className="rk-jump-bottom-pill tabular-nums"
+                      onClick={scrollToBottomSmooth}
+                    >
+                      <ArrowDown size={13} strokeWidth={ICON_STROKE} />
+                      <span>{unreadScrollCount > 0 ? `${unreadScrollCount} 条新消息` : '回到底部'}</span>
+                    </button>
+                  )}
+
+                  {stepSummary.shouldShowPill && (
+                    <button
+                      type="button"
+                      className={`rk-step-pill tabular-nums${stepPopoverOpen ? ' open' : ''}`}
+                      aria-expanded={stepPopoverOpen}
+                      onClick={() => setStepPopoverOpen((v) => !v)}
+                    >
+                      <svg className="rk-step-ring" width="16" height="16" viewBox="0 0 18 18" aria-hidden="true">
+                        <circle className="rk-step-ring-bg" cx="9" cy="9" r="6.5" strokeWidth="2.1" fill="none" />
+                        <circle
+                          className="rk-step-ring-fg"
+                          cx="9"
+                          cy="9"
+                          r="6.5"
+                          strokeWidth="2.1"
+                          fill="none"
+                          strokeLinecap="round"
+                          strokeDasharray={40.84}
+                          strokeDashoffset={40.84 * (1 - Math.max(0.12, stepSummary.progressRatio))}
+                        />
+                      </svg>
+                      <span>
+                        第 {stepSummary.currentStepNumber} / {stepSummary.total} 步
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {telemetry && (isStreaming || telemetryPinned) && (
                 <div className={`rk-cr-telemetry-wrap${telemetryPinned ? ' open' : ''}`}>
                   <button
                     type="button"
@@ -3693,9 +4437,7 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                     <div className="rk-tp-top">
                       <div>
                         <div className="rk-tp-main-label">
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                            <polyline points="2 12 6 12 9 4 14 20 17 12 22 12" />
-                          </svg>
+                          <Activity size={14} strokeWidth={ICON_STROKE} />
                           <span>上次请求均速</span>
                         </div>
                         <div className="rk-tp-big-row tabular-nums">
@@ -3880,18 +4622,10 @@ export function SessionWorkbench(props: SessionWorkbenchProps) {
                   title="查看当前会话绑定的工作目录与 Worktree 状态"
                   onClick={() => setOpenPop((p) => (p === 'ws' ? null : 'ws'))}
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                    <rect x="2" y="3" width="20" height="14" rx="2" />
-                    <line x1="8" y1="21" x2="16" y2="21" />
-                    <line x1="12" y1="17" x2="12" y2="21" />
-                  </svg>
-                  <span className="font-mono rk-truncate" style={{ maxWidth: 200 }}>
+                  <Monitor size={13} strokeWidth={ICON_STROKE} />
+                  <span className="font-mono rk-truncate" style={{ maxWidth: 220 }}>
                     {workspaceShortName}
                   </span>
-                </button>
-                <span className="rk-status-sep">|</span>
-                <button type="button" className="rk-status-chip" onClick={() => bridge.openRightSidebar('files')}>
-                  浏览文件
                 </button>
               </div>
 

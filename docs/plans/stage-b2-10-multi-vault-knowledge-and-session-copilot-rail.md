@@ -1,6 +1,7 @@
 # Stage B2.10 — 多空间知识总书房（个人/项目/团队 × 本机/云端）与项目会话右侧参考架
 
-> **文档版本**：`v1.0` · **日期**：`2026-12-31` · **基线**：Stage B2.9（`packages/ui-knowledge` 自治包 + 轻量图谱与分级摘要引擎）  
+> **文档版本**：`v1.1` · **日期**：`2026-12-31` · **基线**：Stage B2.9（`packages/ui-knowledge` 自治包 + 轻量图谱与分级摘要引擎）  
+> **视觉与编辑器定型（v1.1）**：全面对齐 Cindy 设置页同源无界双栏 + 纸感分组白卡列表；关系图谱与文档编辑器均为**全宽全高充满主内容区（Full-Bleed）**；文档编辑器采用 **CodeMirror 6（MIT）** + Atom One 语义 Token 主题 + `[[wikilink]]` 实时补全 + 分栏预览；`raw/` 原典支持 PDF/CSV/图片差异化预览。
 > **架构定位**：统一「左侧一级菜单·知识库（全局资产总书房）」与「项目会话右侧栏 `📌 知识库`（360px 战斗态副驾驶参考架）」的分工，在不破坏主流 3 层 LLM Wiki（`SCHEMA.md + raw/ + wiki/`）前提下，原生支持个人私有库、多项目库与云端团队公共库共存。
 
 ---
@@ -47,7 +48,7 @@
 
 ## 2. 分步执行清单（B2.10-1 ~ B2.10-4）
 
-- [ ] **B2.10-1 · `KnowledgeVault` 多空间契约与后端表（`personal / project / team`）**：扩展 `@rakko/contracts`、`services/knowledge-memory` 新增 `km_wiki_vaults` 与 `vaultList / vaultCreate / vaultPin / vaultInboxSummary`（聚合全库未编译 `raw/` 与 Lint 计数），`personal` 空间强制 Worker 只读/跨用户隔离。
-- [ ] **B2.10-2 · `packages/ui-knowledge` 总书房升级**：落地顶部 `全部/本机/云端` 筛选、`待编译收集箱` 视图、个人空间（含 `User Memory` 收口与新建个人专题库）、项目置顶与折叠、团队空间与空间自适应视角（非项目库隐藏「按流程节点」）。
-- [ ] **B2.10-3 · 项目会话右侧栏 `📌 知识库` 副驾驶参考架升级**：重构 `ProjectWikiQuickPanel`（迁入 `@rakko/ui-knowledge` 导出），落地 Live Context 顶条、`摘要列表 ↔ 详情钻取`、一键 `@引用` 插入聊天输入框、`本轮命中` 追踪与竖排 `1 跳因果链`。
-- [ ] **B2.10-4 · 单测、真浏览器核验与全量门禁验收**：覆盖多空间隔离、收集箱聚合、右侧钻取与 `@引用` 联动单测，全量门禁通过。
+- [x] **B2.10-1 · `KnowledgeVault` 多空间契约与后端表（`personal / project / team`）**：扩展 `@rakko/contracts`、`services/knowledge-memory` 新增 `km_wiki_vaults` 与 `vaultList / vaultCreate / vaultUpdate / vaultDelete / vaultInboxSummary`（聚合全库未编译 `raw/` 与 Lint 计数），`personal` 空间强制 Worker 隔离与跨用户拒绝。
+- [x] **B2.10-2 · `packages/ui-knowledge` Cindy 风格总书房、全屏图谱与 CodeMirror 6 详情编辑器**：落地无界双栏总书房（跨库实时搜索结果态、`全部/本机/云端` 筛选、`待编译收集箱`、个人长期记忆 CRUD、项目置顶/折叠、团队空间与 Solo 空态）、`+ 新建` / `···` 收口菜单、全屏 `@xyflow/react` 知识图谱（悬浮筛选/图例/右侧检视卡）以及全屏 CodeMirror 6 Markdown 编辑器（`[[` 双链补全 + 分栏预览 + `raw/` PDF/CSV/图片差异化预览）。
+- [x] **B2.10-3 · 项目会话右侧栏 `📌 知识库` 副驾驶参考架升级**：将 `ProjectKnowledgeRail` 迁入 `@rakko/ui-knowledge` 导出，落地顶部 `+` 快速入库、Live Context 顶条（含外部库只读挂载）、`摘要列表 ↔ 详情钻取`、一键 `@引用` 插入聊天输入框、就地 `设必读/已必读`、`本轮命中` 追踪与竖排 `1 跳因果链`。
+- [x] **B2.10-4 · 单测、ponytail review 与全量门禁实证验收**：覆盖多空间隔离、收集箱聚合、CodeMirror 6 许可证审计、右侧钻取与 `@引用` 联动单测，全量门禁通过。

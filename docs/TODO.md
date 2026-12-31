@@ -1,7 +1,7 @@
 # `rakko-mates` 工程执行待办清单（Master TODO）
 
-> **文档版本**：`v3.1` · **更新日期**：`2026-12-31` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
-> **v3.1 修订说明**：完成 **B2.9** 全部交付，并增设 **B2.10（多空间知识总书房：个人/项目/团队 × 本机/云端 + 待编译收集箱，以及项目会话右侧栏 360px 副驾驶参考架）**，作为知识库体系的最终 UX 收口。
+> **文档版本**：`v3.2` · **更新日期**：`2026-12-31` · **对齐基线**：[architecture.md](./architecture.md)（`v4.2`）+ [ADR-0002](./adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) + [ADR-0003](./adr/0003-stage-b-project-hub-orca-pi-first-and-loopforge.md) + [ADR-0004](./adr/0004-electron-thin-desktop-shell-and-bridge.md) + `specs/01..12`  
+> **v3.2 修订说明**：完成 **B2.10（多空间 `KnowledgeVault` + Cindy 风格无界双栏知识总书房 + 全屏 `@xyflow/react` 知识图谱 + 全屏 CodeMirror 6 编辑器 + 项目会话右侧 360px 副驾驶参考架）** 全部交付与全量门禁验收。
 
 ---
 
@@ -119,12 +119,12 @@
 - [x] **B2.9-3 · 抽出 `packages/ui-knowledge` 自治 UI 包与三视角重构**：以 Cindy 双主题语义 Token 与 `@xyflow/react` 落地「按流程/节点」「按摘要层级」「关系图谱（1-hop 高亮 + 反链影响分析 + Lint 异常标示）」三视角，移除 `apps/web` 中旧 `KnowledgeHubView` / `ProjectWikiPanel`
 - [x] **B2.9-4 · 契约单测、门禁与构建验收**：覆盖双向图谱查询、分级预算降级、只读白名单与 `ui-knowledge` 边界守卫（`SVC-01 / SVC-08`），全量门禁与 31/31 测试套件（158 用例）过绿
 
-### B2.10 · 多空间知识总书房（个人/项目/团队 × 本机/云端）与项目会话右侧参考架 *(下一步)*
+### B2.10 · 多空间知识总书房（个人/项目/团队 × 本机/云端）与项目会话右侧参考架 *(已完成)*
 > 详见 [docs/plans/stage-b2-10-multi-vault-knowledge-and-session-copilot-rail.md](./plans/stage-b2-10-multi-vault-knowledge-and-session-copilot-rail.md)。
-- [ ] **B2.10-1 · `KnowledgeVault` 多空间契约与后端表**：新增 `km_wiki_vaults`（`personal / project / team` × `local / cloud / synced`）与 `vaultList / vaultCreate / vaultPin / vaultInboxSummary`，复用全部既有 3 层 Wiki 与图谱引擎并守住个人私有/Worker 只读红线
-- [ ] **B2.10-2 · 左侧「知识库」多空间总书房 UI 升级**：在 `packages/ui-knowledge` 落地 `全部/本机/云端` 轻筛选、`待编译收集箱`、个人空间（收口 `User Memory` + 个人专题 Wiki）、项目置顶/折叠、团队空间与空间自适应视角
-- [ ] **B2.10-3 · 项目会话右侧栏 `📌 知识库` 360px 副驾驶参考架**：重构并迁入 `@rakko/ui-knowledge`，落地本轮生效上下文顶条、`摘要列表 ↔ 详情钻取`、一键 `@引用` 插入输入框、`本轮命中` 追踪与竖排 `1 跳因果链`
-- [ ] **B2.10-4 · 多空间与右侧参考架单测及全量门禁验收**
+- [x] **B2.10-1 · `KnowledgeVault` 多空间契约与后端表**：新增 `km_wiki_vaults`（`personal / project / team` × `local / cloud / synced`）与 `vaultList / vaultCreate / vaultUpdate / vaultDelete / vaultInboxSummary`，复用全部既有 3 层 Wiki 与图谱引擎并守住个人私有/Worker/跨用户硬隔离红线
+- [x] **B2.10-2 · 左侧「知识库」Cindy 风格总书房、全屏图谱与 CodeMirror 6 详情编辑器**：在 `packages/ui-knowledge` 落地无界双栏总书房（跨库实时检索、`全部/本机/云端` 筛选、`待编译收集箱`、个人长期记忆 CRUD、项目置顶/折叠、团队挂载与 Solo 空态）、`+ 新建` / `···` 收口菜单、全屏 `@xyflow/react` 知识图谱（悬浮筛选/图例/右侧检视卡）以及全屏 CodeMirror 6 Markdown 编辑器（Atom One 双主题 Token、`[[` 双链自动补全、分栏实时预览、`Mod-s` 保存与 `raw/` PDF/CSV/图片差异化预览）
+- [x] **B2.10-3 · 项目会话右侧栏 `📌 知识库` 360px 副驾驶参考架**：重构并迁入 `@rakko/ui-knowledge`（`ProjectKnowledgeRail`），落地顶部 `+` 快速入库、Live Context 顶条（含外部库只读挂载）、`摘要列表 ↔ 详情钻取`、一键 `@引用` 插入输入框、就地 `设必读/已必读`、`本轮命中` 追踪与竖排 `1 跳因果链`
+- [x] **B2.10-4 · 多空间与右侧参考架单测、安全加固（Wave 1）与全量门禁验收**（31/31 测试套件 · 166/166 用例全绿，CodeMirror 6 MIT 许可证审计与 Pi 8 项协议门禁全部通过）
 
 ### B3 · 轻量 `browser_cdp` 视觉验收与单品真拆验真
 > 详见 [docs/plans/stage-b3-browser-cdp-and-standalone-shell.md](./plans/stage-b3-browser-cdp-and-standalone-shell.md)。
@@ -172,6 +172,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v3.2` | `2026-12-31` | 完成 **B2.10** 全部任务（`KnowledgeVault` 多空间后端 + Cindy 总书房 + 全屏图谱 + CodeMirror 6 编辑器 + 会话右侧 360px 参考架） |
 | `v3.1` | `2026-12-31` | 完成 **B2.9** 全部任务，增设 **B2.10（多空间知识总书房：个人/项目/团队 × 本机/云端 + 收集箱，与项目会话右侧 360px 副驾驶参考架）** |
 | `v3.0` | `2026-12-31` | 合并立项 **B2.9（项目默认引导会话 + 轻量原生知识图谱 + 节点分级摘要注入 + `packages/ui-knowledge` 三视角工作台拆包）**，与 B3 / D6 路线对齐 |
 | `v2.9` | `2026-12-30` | 完成 **C2-06（存储位置前三项默认目录对齐 Cindy：`owners/<id>/dialogues`、`owners/<id>/bots`、桌面）** |

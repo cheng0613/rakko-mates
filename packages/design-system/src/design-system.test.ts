@@ -16,8 +16,8 @@ import {
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('@rakko/design-system', () => {
-  it('defines matching Light/Dark values for all 51 color tokens, 49 size tokens, and 7 motion tokens', () => {
-    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(51);
+  it('defines matching Light/Dark values for all 52 color tokens, 49 size tokens, and 7 motion tokens', () => {
+    expect(DESIGN_SYSTEM_TOKENS).toHaveLength(52);
     expect(DESIGN_SYSTEM_SIZE_TOKENS).toHaveLength(49);
     expect(DESIGN_SYSTEM_MOTION_TOKENS).toHaveLength(7);
     for (const token of DESIGN_SYSTEM_TOKENS) {
@@ -41,7 +41,8 @@ describe('@rakko/design-system', () => {
     expect(css).toContain('--size-topbar-h: 44px;');
     expect(css).toContain('--size-rp-w: 360px;');
     expect(css).toContain('--motion-transition-switch: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);');
-    expect(css).toContain('--tooltip-bg: #383A42;');
+    expect(css).toContain('--tooltip-bg: #24272E;');
+    expect(css).toContain('--surface-running-soft:');
     expect(css).toContain('--radius-tooltip: 12px;');
     expect(css).toContain('--motion-transition-tooltip:');
     expect(css).toContain('--motion-transition-scrubber:');
@@ -65,13 +66,19 @@ describe('@rakko/design-system', () => {
     // Mechanical guard: form controls must inherit typography & color so Windows Chrome never falls back to SimSun/Arial
     expect(tokensCss).toMatch(/button,\s*input,\s*select,\s*textarea\s*\{[^}]*font:\s*inherit;[^}]*color:\s*inherit;/s);
 
-    // Mechanical guard: every CSS var(--*) referenced by apps/web/src/styles.css must exist in tokens.css
-    const webCssPath = path.resolve(pkgRoot, '../../apps/web/src/styles.css');
-    if (fs.existsSync(webCssPath)) {
-      const webCss = fs.readFileSync(webCssPath, 'utf8');
-      const usedVars = new Set(Array.from(webCss.matchAll(/var\((--[a-z0-9-]+)/g), (m) => m[1]!));
+    // Mechanical guard: every CSS var(--*) referenced by apps/web & packages/ui-*/styles.css must exist in tokens.css
+    const cssTargets = [
+      path.resolve(pkgRoot, '../../apps/web/src/styles.css'),
+      ...fs
+        .readdirSync(path.resolve(pkgRoot, '..'))
+        .filter((d) => d.startsWith('ui-'))
+        .map((d) => path.resolve(pkgRoot, '..', d, 'styles.css')),
+    ].filter((p) => fs.existsSync(p));
+    for (const cssPath of cssTargets) {
+      const cssText = fs.readFileSync(cssPath, 'utf8');
+      const usedVars = new Set(Array.from(cssText.matchAll(/var\((--[a-z0-9-]+)/g), (m) => m[1]!));
       const missing = Array.from(usedVars).filter((v) => !tokensCss.includes(`${v}:`));
-      expect(missing).toEqual([]);
+      expect(missing, `Missing tokens in ${path.basename(path.dirname(cssPath))}`).toEqual([]);
     }
   });
 });

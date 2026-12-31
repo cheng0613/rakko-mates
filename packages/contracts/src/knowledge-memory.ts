@@ -660,3 +660,55 @@ export const WikiNeighborsResultSchema = z.object({
   rawSources: z.array(WikiNeighborEntrySchema),
 });
 export type WikiNeighborsResult = z.infer<typeof WikiNeighborsResultSchema>;
+
+/** B2.10: Multi-Vault Knowledge Spaces (personal / project / team × local / cloud / synced) & Unified Inbox. */
+export const KnowledgeVaultScopeSchema = z.enum(['personal', 'project', 'team']);
+export type KnowledgeVaultScope = z.infer<typeof KnowledgeVaultScopeSchema>;
+
+export const KnowledgeVaultOriginSchema = z.enum(['local', 'cloud', 'synced']);
+export type KnowledgeVaultOrigin = z.infer<typeof KnowledgeVaultOriginSchema>;
+
+export const KnowledgeVaultRecordSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  scope: KnowledgeVaultScopeSchema,
+  title: z.string().min(1).max(120),
+  description: z.string().max(400).default(''),
+  storageOrigin: KnowledgeVaultOriginSchema.default('local'),
+  ownerUserId: z.string().optional(),
+  projectId: z.string().optional(),
+  pinned: z.boolean().default(false),
+  readonly: z.boolean().default(false),
+  mountedProjectIds: z.array(z.string()).default([]),
+  pageCount: z.number().int().nonnegative().optional(),
+  pendingRawCount: z.number().int().nonnegative().optional(),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type KnowledgeVaultRecord = z.infer<typeof KnowledgeVaultRecordSchema>;
+
+export const KnowledgeInboxItemKindSchema = z.enum(['uncompiled_raw', 'orphan_page', 'broken_link']);
+export type KnowledgeInboxItemKind = z.infer<typeof KnowledgeInboxItemKindSchema>;
+
+export const KnowledgeInboxItemSchema = z.object({
+  id: z.string().min(1),
+  vaultId: z.string().min(1),
+  vaultTitle: z.string().min(1),
+  vaultScope: KnowledgeVaultScopeSchema,
+  storageOrigin: KnowledgeVaultOriginSchema,
+  kind: KnowledgeInboxItemKindSchema,
+  path: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().default(''),
+  assetUri: z.string().optional(),
+  updatedAtMs: z.number().int(),
+});
+export type KnowledgeInboxItem = z.infer<typeof KnowledgeInboxItemSchema>;
+
+export const KnowledgeInboxSummarySchema = z.object({
+  totalCount: z.number().int().nonnegative(),
+  uncompiledRawCount: z.number().int().nonnegative(),
+  lintIssueCount: z.number().int().nonnegative(),
+  items: z.array(KnowledgeInboxItemSchema),
+});
+export type KnowledgeInboxSummary = z.infer<typeof KnowledgeInboxSummarySchema>;

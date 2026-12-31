@@ -84,6 +84,10 @@ const sandboxPort = optionalIntEnv('RAKKO_SANDBOX_PORT');
 const envAccessToken = process.env.RAKKO_LOCAL_ACCESS_TOKEN?.trim() || undefined;
 const webDistDir = process.env.RAKKO_WEB_DIST_DIR?.trim() || undefined;
 const silentTokenLog = process.env.RAKKO_SILENT_TOKEN_LOG === '1';
+const allowedOrigins = (process.env.RAKKO_ALLOWED_ORIGINS ?? '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 let modelRoutes: Record<SemanticModelGroup, ProviderRouteSpec[]> | undefined;
 if (process.env.RAKKO_LLM_BASE_URL && process.env.RAKKO_LLM_MODEL) {
@@ -119,6 +123,7 @@ const daemon = await createSoloDaemon({
   dataDir,
   ...(sandboxPort !== undefined ? { sandboxPort } : {}),
   ...(envAccessToken ? { localAccessToken: envAccessToken } : {}),
+  ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
   ...(webDistDir ? { webDistDir } : {}),
   ...(modelRoutes ? { modelRoutes } : {}),
 });

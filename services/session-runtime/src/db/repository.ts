@@ -55,6 +55,7 @@ export interface SessionRecord {
   permissionMode: PermissionMode;
   status: SessionStatus;
   lastSeq: number;
+  lastMessagePreview?: string;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -100,6 +101,24 @@ export interface HandoverRecord {
   snapshotJson: string;
   layer2Degraded: boolean;
   createdAtMs: number;
+}
+
+function extractLastMessagePreview(rawPayloadJson: unknown): string | undefined {
+  if (typeof rawPayloadJson !== 'string' || !rawPayloadJson.trim()) return undefined;
+  try {
+    const data = JSON.parse(rawPayloadJson) as Record<string, unknown>;
+    const raw = typeof data.text === 'string' && data.text.trim() ? data.text : typeof data.error === 'string' ? data.error : '';
+    if (!raw.trim()) return undefined;
+    const cleaned = raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#>*`_~\[\]]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return undefined;
+    return cleaned.length > 90 ? `${cleaned.slice(0, 90)}…` : cleaned;
+  } catch {
+    return undefined;
+  }
 }
 
 function extractSearchableEvent(topic: string, data: unknown): { role: string; text: string } | null {
@@ -423,7 +442,17 @@ export class SessionRuntimeRepository {
 
   listSessions(workspaceId: string, limit = 50): SessionRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM sr_sessions WHERE workspace_id = ? ORDER BY updated_at_ms DESC LIMIT ?')
+      .prepare(
+        `SELECT s.*, (
+          SELECT e.payload_json FROM sr_session_events e
+          WHERE e.session_id = s.id AND e.topic = 'session.event.appended'
+          ORDER BY e.seq DESC LIMIT 1
+        ) AS last_event_payload_json
+        FROM sr_sessions s
+        WHERE s.workspace_id = ?
+        ORDER BY s.updated_at_ms DESC
+        LIMIT ?`,
+      )
       .all(workspaceId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSession(r));
   }
@@ -1133,6 +1162,7 @@ export class SessionRuntimeRepository {
   }
 
   private mapSession(row: Record<string, unknown>): SessionRecord {
+    const lastMessagePreview = extractLastMessagePreview(row.last_event_payload_json);
     return {
       id: String(row.id),
       orgId: String(row.org_id),
@@ -1168,6 +1198,7 @@ export class SessionRuntimeRepository {
       permissionMode: row.permission_mode as PermissionMode,
       status: row.status as SessionStatus,
       lastSeq: Number(row.last_seq),
+      ...(lastMessagePreview ? { lastMessagePreview } : {}),
       createdAtMs: Number(row.created_at_ms),
       updatedAtMs: Number(row.updated_at_ms),
     };
