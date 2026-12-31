@@ -78,18 +78,34 @@ export function isIsolatedSandboxDriver(driver?: WorkspaceDriverKind, hasWorktre
   return Boolean(hasWorktree) || driver === 'docker_sandbox' || driver === 'cloud_runner';
 }
 
-/** Validates a remote Git repository URL (blocks raw credentials embedded in URL). */
+/** Validates a remote Git repository URL (HTTPS/HTTP/SSH/SCP, blocking embedded HTTP credentials & flag injection). */
 export function normalizeGitRepoUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) throw new RakkoError('INVALID_PARAMS', 'Git repository URL is required');
+  if (trimmed.startsWith('-')) {
+    throw new RakkoError('INVALID_PARAMS', `Invalid Git repository URL: "${trimmed}"`);
+  }
   if (/^file:\/\//i.test(trimmed) || path.isAbsolute(trimmed)) {
     return trimmed;
+  }
+  // SCP-style SSH URL: e.g. git@github.com:owner/repo.git
+  if (/^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@-]+$/.test(trimmed)) {
+    return trimmed.replace(/\/+$/, '');
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
     throw new RakkoError('INVALID_PARAMS', `Invalid Git repository URL: "${trimmed}"`);
+  }
+  if (parsed.protocol === 'ssh:') {
+    if (parsed.password) {
+      throw new RakkoError(
+        'INVALID_PARAMS',
+        'Do not embed passwords inside SSH repoUrl; use SSH keys instead',
+      );
+    }
+    return parsed.toString().replace(/\/+$/, '');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new RakkoError('INVALID_PARAMS', `Unsupported Git repository protocol "${parsed.protocol}"`);
@@ -122,6 +138,7 @@ export function ensureGitRepoCloned(opts: {
   repoUrl: string;
   cacheDir: string;
   branch?: string;
+  shallow?: boolean;
   allowedHttpsHosts?: readonly string[];
 }): { cacheDir: string; defaultBranch: string } {
   const normalizedUrl = normalizeGitRepoUrl(opts.repoUrl);
@@ -136,15 +153,27 @@ export function ensureGitRepoCloned(opts: {
   if (!fs.existsSync(path.join(absCache, '.git'))) {
     fs.mkdirSync(path.dirname(absCache), { recursive: true });
     const cloneArgs = ['clone', '--quiet'];
+    if (opts.shallow) cloneArgs.push('--depth', '1');
     if (opts.branch) cloneArgs.push('--branch', opts.branch);
-    cloneArgs.push(normalizedUrl, absCache);
-    execFileSync('git', cloneArgs, {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: gitEnv,
-      timeout: 120_000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    cloneArgs.push('--', normalizedUrl, absCache);
+    try {
+      execFileSync('git', cloneArgs, {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: gitEnv,
+        timeout: 120_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      const stderr =
+        err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
+          ? err.stderr.trim()
+          : '';
+      throw new RakkoError(
+        'INTERNAL_ERROR',
+        stderr ? `Git clone 失败：${stderr}` : `Git clone 失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   } else {
     try {
       execFileSync('git', ['fetch', '--quiet', '--prune', 'origin'], {

@@ -434,24 +434,28 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle('desktop:windowMinimize', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+  const resolveSenderWindow = (ev: Electron.IpcMainInvokeEvent): BrowserWindow | null => {
+    const senderWin = BrowserWindow.fromWebContents(ev.sender);
+    if (senderWin && !senderWin.isDestroyed()) return senderWin;
+    return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  };
+  ipcMain.handle('desktop:windowMinimize', (ev) => {
+    resolveSenderWindow(ev)?.minimize();
   });
-  ipcMain.handle('desktop:windowToggleMaximize', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    if (mainWindow.isMaximized()) {
-      mainWindow.unmaximize();
+  ipcMain.handle('desktop:windowToggleMaximize', (ev) => {
+    const win = resolveSenderWindow(ev);
+    if (!win) return false;
+    if (win.isMaximized()) {
+      win.unmaximize();
       return false;
     }
-    mainWindow.maximize();
+    win.maximize();
     return true;
   });
-  ipcMain.handle('desktop:windowClose', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  ipcMain.handle('desktop:windowClose', (ev) => {
+    resolveSenderWindow(ev)?.close();
   });
-  ipcMain.handle('desktop:windowIsMaximized', () =>
-    Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()),
-  );
+  ipcMain.handle('desktop:windowIsMaximized', (ev) => Boolean(resolveSenderWindow(ev)?.isMaximized()));
 }
 
 async function createMainWindow(startUrl: string): Promise<BrowserWindow> {
@@ -619,6 +623,28 @@ if (gotSingleInstanceLock) {
             const prefRes = await bridge.updatePreferences({ notificationsEnabled: true, minimizeToTrayOnClose: true });
             const probe = await bridge.probeControlPlane('http://127.0.0.1:' + boot.runtime.daemonPort);
 
+            // Verify Windows/Linux frameless window controls hit-test & live maximize IPC
+            const winCtrls = document.querySelector('.rk-win-ctrls');
+            const winBtns = Array.from(document.querySelectorAll('.rk-win-btn'));
+            const topbarEl = document.querySelector('.rk-topbar');
+            const winCtrlsAfterTopbar =
+              !winCtrls ||
+              !topbarEl ||
+              Boolean(topbarEl.compareDocumentPosition(winCtrls) & Node.DOCUMENT_POSITION_FOLLOWING);
+            const firstWinBtn = winBtns[0];
+            let winBtnHitOk = true;
+            if (firstWinBtn) {
+              const r = firstWinBtn.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              const style = getComputedStyle(firstWinBtn);
+              const region = style.getPropertyValue('-webkit-app-region') || style.getPropertyValue('app-region');
+              winBtnHitOk = hit === firstWinBtn && region.trim() === 'no-drag';
+            }
+            const beforeMax = await bridge.windowIsMaximized();
+            const afterToggle = await bridge.windowToggleMaximize();
+            const restoredMax = await bridge.windowToggleMaximize();
+            const winControlIpcOk = typeof beforeMax === 'boolean' && afterToggle === !beforeMax && restoredMax === beforeMax;
+
             // Click user capsule -> open Settings -> open 存储空间 (Stage C2) to verify end-to-end UI wiring
             const userBtn = document.querySelector('[data-avatar-trigger="true"]');
             userBtn?.click();
@@ -649,6 +675,9 @@ if (gotSingleInstanceLock) {
               nodeReg.nodeRegistration?.requireGuestSandbox === true &&
               probe.ok === true &&
               prefRes.preferences.notificationsEnabled === true &&
+              winCtrlsAfterTopbar &&
+              winBtnHitOk &&
+              winControlIpcOk &&
               popoverText.includes('设置') &&
               storagePanelReady;
 
@@ -664,6 +693,9 @@ if (gotSingleInstanceLock) {
               dualModeRoundTripOk: switchedCloud.activeProfile.kind === 'cloud_team' && switchedBack.activeProfile.kind === 'local_solo',
               memberSharedGuestSandboxLocked: nodeReg.nodeRegistration?.requireGuestSandbox === true,
               probeOk: probe.ok,
+              winCtrlsAfterTopbar,
+              winBtnHitOk,
+              winControlIpcOk,
               popoverHasSettings: popoverText.includes('设置'),
               storagePanelReady,
             };
