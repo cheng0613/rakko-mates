@@ -161,6 +161,70 @@ for (const file of walk(path.join(REPO_ROOT, 'apps', 'web', 'src'))) {
   }
 }
 
+// 3c. UX-08: Enforce standalone-shell zero apps/web coupling, single-module isolation & UI token hygiene
+for (const file of walk(path.join(REPO_ROOT, 'apps', 'standalone-shell'))) {
+  const r = rel(file);
+  const content = fs.readFileSync(file, 'utf8');
+  if (file.endsWith('package.json')) {
+    const pkg = JSON.parse(content);
+    const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies };
+    for (const depName of Object.keys(deps)) {
+      if (depName === '@rakko/web') {
+        violations.push(`[UX-08] ${r}: apps/standalone-shell must never depend on @rakko/web.`);
+      }
+    }
+    continue;
+  }
+
+  const isTest = file.endsWith('.test.ts') || file.endsWith('.test.tsx');
+  const isModuleEntry = r.startsWith('apps/standalone-shell/src/modules/');
+  const isSrcFile = r.startsWith('apps/standalone-shell/src/');
+
+  const uiImports = new Set();
+  const serviceImports = new Set();
+  for (const spec of extractImports(content)) {
+    if (spec === '@rakko/web' || spec.includes('apps/web') || spec.startsWith('../web') || spec.startsWith('../../web')) {
+      violations.push(`[UX-08] ${r}: Forbidden import "${spec}" referencing apps/web inside standalone-shell.`);
+    }
+    if (spec.startsWith('@rakko/ui-') && spec !== '@rakko/ui-host-sdk') {
+      uiImports.add(spec.split('/').slice(0, 2).join('/'));
+    }
+    if (spec.startsWith('@rakko/service-') && spec !== '@rakko/service-kit') {
+      serviceImports.add(spec.split('/').slice(0, 2).join('/'));
+    }
+  }
+
+  if (isSrcFile && !isTest) {
+    if (isModuleEntry) {
+      if (uiImports.size > 1) {
+        violations.push(`[UX-08] ${r}: Standalone module entry may import at most 1 @rakko/ui-* package (found: ${[...uiImports].join(', ')}).`);
+      }
+      if (serviceImports.size > 1) {
+        violations.push(`[UX-08] ${r}: Standalone module entry may import at most 1 @rakko/service-* package (found: ${[...serviceImports].join(', ')}).`);
+      }
+    } else {
+      if (uiImports.size > 0) {
+        violations.push(`[UX-08] ${r}: Standalone shell core must stay module-agnostic (found: ${[...uiImports].join(', ')}).`);
+      }
+      if (serviceImports.size > 0) {
+        violations.push(`[UX-08] ${r}: Standalone shell core must stay service-agnostic (found: ${[...serviceImports].join(', ')}).`);
+      }
+    }
+  }
+
+  if (isSrcFile && (file.endsWith('.ts') || file.endsWith('.tsx') || file.endsWith('.css'))) {
+    if (/#[0-9a-fA-F]{3,8}\b/.test(content) || /\brgba?\s*\(/.test(content)) {
+      violations.push(`[UI-TOKEN] ${r}: Hardcoded hex/rgb color detected in standalone-shell; use @rakko/design-system semantic CSS tokens.`);
+    }
+    if (/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone|red|blue|green|amber|yellow)-\d{2,3}\b/.test(content)) {
+      violations.push(`[UI-TOKEN] ${r}: Raw Tailwind color scale detected in standalone-shell; use semantic design-system tokens.`);
+    }
+    if ((file.endsWith('.ts') || file.endsWith('.tsx')) && !isTest && UI_EMOJI_ICON_RE.test(content)) {
+      violations.push(`[UI-ICON-EMOJI] ${r}: Emoji icon detected in standalone-shell; use @rakko/design-system/icons (lucide-react).`);
+    }
+  }
+}
+
 // 4. Root package.json check: never directly depend on @earendil-works/pi-coding-agent or cua-perception
 const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
 for (const dep of Object.keys({ ...rootPkg.dependencies, ...rootPkg.devDependencies })) {

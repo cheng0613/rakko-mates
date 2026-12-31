@@ -1,0 +1,31 @@
+{
+  "name": "@rakko/standalone-shell",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@rakko/contracts": "workspace:*",
+    "@rakko/design-system": "workspace:*",
+    "@rakko/ui-app-hosting": "workspace:*",
+    "@rakko/ui-host-sdk": "workspace:*",
+    "@rakko/ui-knowledge": "workspace:*",
+    "@rakko/ui-orca": "workspace:*",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@rakko/service-app-hosting": "workspace:*",
+    "@rakko/service-kit": "workspace:*",
+    "@rakko/service-knowledge-memory": "workspace:*",
+    "@rakko/service-orca-coordinator": "workspace:*",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "vite": "^6.3.5"
+  }
+}
