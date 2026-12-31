@@ -1,0 +1,17 @@
+{
+  "name": "@rakko/service-cua-sandbox",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "start": "node ./dist/server.js"
+  },
+  "dependencies": {
+    "@rakko/contracts": "workspace:*",
+    "@rakko/service-kit": "workspace:*",
+    "@rakko/state-machines": "workspace:*",
+    "zod": "^3.25.0"
+  }
+}
