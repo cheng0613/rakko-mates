@@ -1358,7 +1358,9 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
                 run: failedRun,
                 steps: repository.listStepRuns(failedRun.id),
               })
-              .catch(() => {});
+              .catch((err) => {
+                console.warn('[workflow-orchestrator] Failed to distill failed run summary:', err);
+              });
           }
         } else {
           const finishedAt = Date.now();
@@ -1377,7 +1379,9 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
                 run: doneRun,
                 steps: repository.listStepRuns(doneRun.id),
               })
-              .catch(() => {});
+              .catch((err) => {
+                console.warn('[workflow-orchestrator] Failed to distill completed run summary:', err);
+              });
           }
           if (
             doneRun.projectId &&
@@ -1393,7 +1397,9 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
                 workingDir: doneRun.workingDir,
                 notes: `Auto context milestone after SOP run ${doneRun.id} succeeded`,
               })
-              .catch(() => {});
+              .catch((err) => {
+                console.warn('[workflow-orchestrator] Failed to auto-create context snapshot:', err);
+              });
           }
           emitRunUpdated(ctx, doneRun, []);
         }
@@ -2246,7 +2252,9 @@ export function createWorkflowOrchestratorService(opts: WorkflowOrchestratorServ
             targetNodeId: input.targetNodeId,
             reason: input.reason ?? 'Rework requested at human gate',
           })
-          .catch(() => {});
+          .catch((err) => {
+            console.warn('[workflow-orchestrator] Failed to record rework lesson:', err);
+          });
       }
 
       const detail = await driveRun(ctx, run.id);

@@ -4,6 +4,7 @@ import '@fontsource-variable/inter';
 import '@rakko/design-system/tokens.css';
 import '@rakko/ui-knowledge/styles.css';
 import './styles.css';
+import '@rakko/ui-settings-team/styles.css';
 import { App } from './App';
 import { TooltipLayer } from './components/TooltipLayer';
 

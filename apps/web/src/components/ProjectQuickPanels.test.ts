@@ -8,6 +8,7 @@ import {
   ProjectKnowledgeRail,
   ProjectKnowledgeWorkbench,
 } from '@rakko/ui-knowledge';
+import { SettingsView } from '@rakko/ui-settings-team';
 import {
   buildProjectOnboardingEventData,
   buildSubtaskContextEventData,
@@ -225,5 +226,26 @@ describe('ProjectQuickPanels onboarding event builders', () => {
       }),
     );
     expect(railHtml).toContain('本轮生效上下文');
+  });
+
+  it('renders @rakko/ui-settings-team SettingsView across general, providers, and storage sections without throwing', () => {
+    const noopRpc = async <T,>(): Promise<T> => [] as unknown as T;
+    const baseProps = {
+      connected: false,
+      providers: [],
+      routes: [],
+      onBack: () => {},
+      onRefreshProviders: async () => {},
+      invokeRpc: noopRpc,
+      showToast: () => {},
+    };
+    const generalHtml = renderToStaticMarkup(createElement(SettingsView, { ...baseProps, initialSection: 'general' }));
+    expect(generalHtml).toContain('通用');
+    const providersHtml = renderToStaticMarkup(
+      createElement(SettingsView, { ...baseProps, initialSection: 'providers' }),
+    );
+    expect(providersHtml).toContain('模型供应商');
+    const storageHtml = renderToStaticMarkup(createElement(SettingsView, { ...baseProps, initialSection: 'storage' }));
+    expect(storageHtml).toContain('存储空间');
   });
 });

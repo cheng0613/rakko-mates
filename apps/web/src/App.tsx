@@ -6,7 +6,6 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -64,10 +63,7 @@ import {
   type OrcaTeamRecord,
   type OrcaWorkerRecord,
   type PermissionMode,
-  type ProjectAssetRecord,
   type ProjectDeploymentTarget,
-  type ProjectPreferredMode,
-  type ProjectSourceKind,
   type QueuedTurnRecord,
   type ReasoningEffort,
   type RuntimeKind,
@@ -139,187 +135,49 @@ import {
 } from './nav-state.js';
 import {
   filterStandaloneSessions,
-  normalizePathKey,
   sessionMatchesProject,
 } from './sidebar-grouping.js';
 import {
   SettingsView,
-  type SettingsProviderItem,
   type SettingsRouteSummary,
-} from './SettingsView.js';
-
-interface RouteSummary {
-  group: string;
-  targets: Array<{ providerId: string; protocol: string; modelId: string }>;
-}
-
-type ProviderSummary = SettingsProviderItem;
-
-interface LedgerSummary {
-  id: string;
-  providerId: string;
-  modelId: string;
-  costMicros: number;
-  inputTokens: number;
-  outputTokens: number;
-}
-
-interface BudgetRecord {
-  limitMicros: number;
-  spentMicros: number;
-}
-
-interface AuditLogEntry {
-  id: string;
-  action: string;
-  resourceType: string;
-  resourceId: string;
-  createdAtMs: number;
-}
-
-interface ProjectSummary {
-  id: string;
-  name: string;
-  sourceKind?: ProjectSourceKind;
-  nodeId?: string;
-  rootPath: string;
-  repoUrl?: string;
-  defaultDriver?: WorkspaceDriverKind;
-  preferredMode?: ProjectPreferredMode;
-  defaultWorkflowSlug?: string;
-  deploymentTarget?: ProjectDeploymentTarget;
-  isGit: boolean;
-  defaultBranch?: string;
-  worktreePolicyOverride?: WorktreeCreationPolicy;
-  defaultBaseRef?: string;
-  isPinned?: boolean;
-  archivedAtMs?: number;
-  isUnread?: boolean;
-  isMuted?: boolean;
-  tagColor?: SidebarTagColor;
-}
-
-const SIDEBAR_TAG_SWATCHES: ReadonlyArray<{ key: SidebarTagColor; label: string; cssVar: string }> = [
-  { key: 'red', label: '红', cssVar: 'var(--tag-red)' },
-  { key: 'orange', label: '橙', cssVar: 'var(--tag-orange)' },
-  { key: 'yellow', label: '黄', cssVar: 'var(--tag-yellow)' },
-  { key: 'green', label: '绿', cssVar: 'var(--tag-green)' },
-  { key: 'blue', label: '蓝', cssVar: 'var(--tag-blue)' },
-  { key: 'purple', label: '紫', cssVar: 'var(--tag-purple)' },
-  { key: 'terracotta', label: '陶土', cssVar: 'var(--tag-terracotta)' },
-];
-
-function getTagCssVar(color?: SidebarTagColor): string | undefined {
-  return color ? `var(--tag-${color})` : undefined;
-}
-
-interface WorktreeSummary {
-  id: string;
-  repoRoot: string;
-  branch: string;
-  path: string;
-  status: string;
-}
-
-interface DirectoryEntry {
-  name: string;
-  relPath: string;
-  kind: 'dir' | 'file';
-  sizeBytes?: number;
-}
-
-interface DiffSummary {
-  worktreePath: string;
-  totalFiles: number;
-  truncatedFiles: number;
-  files: Array<{ path: string; status: string; bytes: number; binary?: boolean; statOnly: boolean; patch?: string }>;
-}
-
-interface LiveRunState {
-  running: boolean;
-  turnId?: string;
-  streamingText: string;
-  streamingThinking: string;
-  activeTools: Array<{ toolCallId: string; toolName: string; startedAtMs: number }>;
-}
-
-type InspectorTabId =
-  | 'launcher'
-  | 'project_wiki'
-  | 'project_flows'
-  | 'inbox'
-  | 'gateway'
-  | 'ecosystem'
-  | 'files'
-  | 'diff'
-  | 'terminal';
-type RightPanelTabId = InspectorTabId | `app:${string}`;
-type PinnedProjectTabId = 'project_wiki' | 'project_flows';
-const isPinnedProjectTab = (id: RightPanelTabId): id is PinnedProjectTabId =>
-  id === 'project_wiki' || id === 'project_flows';
-
-interface OpenRightTab {
-  id: Exclude<RightPanelTabId, 'launcher'>;
-  label: string;
-  isApp: boolean;
-}
-
-const SB_MIN_EXPANDED = 230;
-const SB_MAX_WIDTH = 420;
-const SB_SNAP_MINI_THRESHOLD = 150;
-
-const RP_MIN_WIDTH = 300;
-const RP_MAX_WIDTH = 780;
-const RP_SNAP_CLOSE_THRESHOLD = 160;
-
-const DEFAULT_WS_URL = (() => {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  if (window.location.port === '5173') {
-    const isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
-    return isLoopback ? 'ws://127.0.0.1:3741/ws' : `${proto}//${window.location.host}/ws`;
-  }
-  if (window.location.port) {
-    return `${proto}//${window.location.host}/ws`;
-  }
-  return 'ws://127.0.0.1:3741/ws';
-})();
-
-const INITIAL_URL_TOKEN = (() => {
-  const params = new URLSearchParams(window.location.search);
-  const token = params.get('token') ?? '';
-  if (token) {
-    params.delete('token');
-    const nextSearch = params.toString();
-    window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
-    try {
-      sessionStorage.setItem('rakko_solo_token', token);
-    } catch {
-      // Ignore storage errors
-    }
-    return token;
-  }
-  try {
-    return sessionStorage.getItem('rakko_solo_token') ?? '';
-  } catch {
-    return '';
-  }
-})();
-
-const INITIAL_URL_SESSION_ID = (() => {
-  const params = new URLSearchParams(window.location.search);
-  return params.get('session') ?? '';
-})();
-
-function formatRelativeTime(ms?: number): string {
-  if (!ms) return '';
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return '刚刚';
-  const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min} 分钟`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} 小时`;
-  return `${Math.floor(hr / 24)} 天`;
-}
+  type SettingsSectionId,
+} from '@rakko/ui-settings-team';
+import {
+  DEFAULT_WS_URL,
+  INITIAL_URL_SESSION_ID,
+  INITIAL_URL_TOKEN,
+  formatRelativeTime,
+  getTagCssVar,
+  isPinnedProjectTab,
+  type AuditLogEntry,
+  type BudgetRecord,
+  type DiffSummary,
+  type DirectoryEntry,
+  type InspectorTabId,
+  type LedgerSummary,
+  type LiveRunState,
+  type OpenRightTab,
+  type PinnedProjectTabId,
+  type ProjectSummary,
+  type ProviderSummary,
+  type QuickProjectSettingsState,
+  type RenameModalState,
+  type RightPanelTabId,
+  type RouteSummary,
+  type SidebarCtxMenuState,
+  type WorktreeSummary,
+} from './app-types.js';
+import { useResizablePanels } from './hooks/useResizablePanels.js';
+import { exportProjectBundle, exportSessionMarkdown } from './utils/export-helpers.js';
+import { CommandPaletteModal } from './components/CommandPaletteModal.js';
+import { SidebarContextMenu } from './components/SidebarContextMenu.js';
+import {
+  LateProjectSettingsModal,
+  ProjectArchivalModal,
+  ProjectQuickSettingsModal,
+  RenameModal,
+  SaveTeammateModal,
+} from './components/ProjectModals.js';
 
 export function App() {
   const initialNavState = useMemo(() => loadPersistedNavState(), []);
@@ -354,37 +212,30 @@ export function App() {
   const [cmdQuery, setCmdQuery] = useState('');
   const [cmdSearchHits, setCmdSearchHits] = useState<SessionSearchHit[]>([]);
 
-  // Left Sidebar Resizable + Mini Rail (230..420px, snap <150px -> 64px)
-  const [sbWidth, setSbWidth] = useState(308);
-  const [sbMini, setSbMini] = useState(false);
-  const [sbResizing, setSbResizing] = useState(false);
+  // Left Sidebar & Right Side Panel Resizable State (extracted hook)
+  const {
+    sbWidth,
+    sbMini,
+    setSbMini,
+    sbResizing,
+    rpOpen,
+    setRpOpen,
+    rpWidth,
+    setRpWidth,
+    rpResizing,
+    getRightPanelMaxAllowed,
+    handleLeftResizerDown,
+    handleRightResizerDown,
+  } = useResizablePanels();
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>(
     () => initialNavState.expandedProjectIds,
   );
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({ archived: true });
 
   // Sidebar Item Context Menu, Rename/Settings Modals & Toast Feedback
-  const [ctxMenu, setCtxMenu] = useState<{
-    kind: 'session' | 'project';
-    id: string;
-    left: number;
-    top: number;
-    moveOpen?: boolean;
-  } | null>(null);
-  const [renameModal, setRenameModal] = useState<{
-    kind: 'session' | 'project';
-    id: string;
-    value: string;
-  } | null>(null);
-  const [settingsProject, setSettingsProject] = useState<{
-    id: string;
-    name: string;
-    rootPath: string;
-    repoUrl?: string;
-    sourceKind?: ProjectSourceKind;
-    defaultDriver: WorkspaceDriverKind;
-    defaultBranch: string;
-  } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<SidebarCtxMenuState | null>(null);
+  const [renameModal, setRenameModal] = useState<RenameModalState | null>(null);
+  const [settingsProject, setSettingsProject] = useState<QuickProjectSettingsState | null>(null);
   const [toastMsg, setToastMsg] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
@@ -401,10 +252,7 @@ export function App() {
   } | null>(null);
   const miniFlyoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Right Side Panel: Multi-tab (Hosted Apps + Inspector Tools) + Resizable (300..780px)
-  const [rpOpen, setRpOpen] = useState(false);
-  const [rpWidth, setRpWidth] = useState(360);
-  const [rpResizing, setRpResizing] = useState(false);
+  // Right Side Panel tabs
   const [rpActiveTab, setRpActiveTab] = useState<RightPanelTabId>('launcher');
   const [rpOpenTabs, setRpOpenTabs] = useState<OpenRightTab[]>([]);
 
@@ -413,9 +261,7 @@ export function App() {
   const [desktopBoot, setDesktopBoot] = useState<DesktopBootstrap | null>(null);
   const [storageOverview, setStorageOverview] = useState<WorkspaceStorageOverview | null>(null);
   const [worktreeActionBusy, setWorktreeActionBusy] = useState(false);
-  const [settingsInitialSection, setSettingsInitialSection] = useState<
-    'general' | 'providers' | 'shortcuts' | 'storage' | 'about'
-  >('general');
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSectionId>('general');
   const seenDesktopNotifIdsRef = useRef<Set<string>>(new Set());
   const [wsUrl, setWsUrl] = useState(DEFAULT_WS_URL);
   const [wsToken, setWsToken] = useState(INITIAL_URL_TOKEN);
@@ -637,22 +483,6 @@ export function App() {
     ? worktrees.find((w) => w.id === activeSession.worktreeId) ?? null
     : null;
 
-  const getRightPanelMaxAllowed = useCallback(() => {
-    const leftW = sbMini ? 64 : sbWidth;
-    return Math.min(RP_MAX_WIDTH, Math.max(RP_MIN_WIDTH, window.innerWidth - leftW - 340));
-  }, [sbMini, sbWidth]);
-
-  // Clamp right panel width when window resizes
-  useEffect(() => {
-    const onResize = () => {
-      if (rpOpen) {
-        setRpWidth((prev) => Math.max(RP_MIN_WIDTH, Math.min(getRightPanelMaxAllowed(), prev)));
-      }
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [rpOpen, getRightPanelMaxAllowed]);
-
   const loadDirectory = useCallback(
     async (rootDir: string, subdir = '') => {
       if (!clientRef.current || wsState !== 'connected') return;
@@ -779,63 +609,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [openRightTab]);
 
-  // Left Sidebar Drag-to-Resize
-  const handleLeftResizerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const target = e.currentTarget;
-    target.setPointerCapture(e.pointerId);
-    setSbResizing(true);
-    document.body.style.cursor = 'col-resize';
-
-    const onMove = (ev: PointerEvent) => {
-      if (ev.clientX < SB_SNAP_MINI_THRESHOLD) {
-        setSbMini(true);
-      } else {
-        setSbMini(false);
-        setSbWidth(Math.max(SB_MIN_EXPANDED, Math.min(SB_MAX_WIDTH, Math.round(ev.clientX))));
-      }
-    };
-    const onUp = () => {
-      setSbResizing(false);
-      document.body.style.cursor = '';
-      target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onUp);
-      target.removeEventListener('pointercancel', onUp);
-    };
-    target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onUp);
-    target.addEventListener('pointercancel', onUp);
-  };
-
-  // Right Side Panel Drag-to-Resize
-  const handleRightResizerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const target = e.currentTarget;
-    target.setPointerCapture(e.pointerId);
-    setRpResizing(true);
-    document.body.style.cursor = 'col-resize';
-
-    const onMove = (ev: PointerEvent) => {
-      const desired = window.innerWidth - ev.clientX;
-      if (desired < RP_SNAP_CLOSE_THRESHOLD) {
-        setRpOpen(false);
-      } else {
-        setRpOpen(true);
-        setRpWidth(Math.max(RP_MIN_WIDTH, Math.min(getRightPanelMaxAllowed(), Math.round(desired))));
-      }
-    };
-    const onUp = () => {
-      setRpResizing(false);
-      document.body.style.cursor = '';
-      target.removeEventListener('pointermove', onMove);
-      target.removeEventListener('pointerup', onUp);
-      target.removeEventListener('pointercancel', onUp);
-    };
-    target.addEventListener('pointermove', onMove);
-    target.addEventListener('pointerup', onUp);
-    target.addEventListener('pointercancel', onUp);
-  };
-
   const patchSessionOrg = useCallback(
     async (
       sessionId: string,
@@ -911,65 +684,12 @@ export function App() {
   const handleExportSessionMarkdown = useCallback(
     async (s: SessionSummary) => {
       if (!clientRef.current) return;
-      try {
-        const evs = await clientRef.current.rpc<StreamEventMessage[]>('session-runtime.listEvents', {
-          sessionId: s.id,
-          afterSeq: 0,
-          limit: 2000,
-        });
-        const lines: string[] = [
-          `# ${s.title}`,
-          '',
-          `- Session ID: \`${s.id}\``,
-          `- Harness: \`${s.harness}\` · Model Group: \`${s.modelGroup}\``,
-          `- Working Dir: \`${s.workingDir}\``,
-          `- Exported At: ${new Date().toISOString()}`,
-          '',
-          '---',
-          '',
-        ];
-        for (const ev of evs) {
-          const d = (ev.data ?? {}) as Record<string, unknown>;
-          if (ev.topic === 'session.event.appended') {
-            if (d.role === 'user' && typeof d.prompt === 'string') {
-              lines.push(`## 用户`, '', d.prompt, '');
-            } else if (d.role === 'assistant' && typeof d.text === 'string') {
-              lines.push(`## 助手 (${String(d.harness ?? s.harness)})`, '', d.text, '');
-            } else if (d.role === 'system' && typeof d.error === 'string') {
-              lines.push(`> 系统错误：${d.error}`, '');
-            }
-          } else if (ev.topic === 'tool.call.started') {
-            lines.push(`- Tool \`${String(d.toolName ?? 'tool')}\``);
-          }
-        }
-        const safeName = s.title.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 48) || s.id;
-        const markdownBody = lines.join('\n');
-        // C2.1: When a fixed Task Export Directory is configured in Settings -> 存储空间, write directly without overwriting
-        if (storageOverview?.taskExportDir) {
-          const savedRes = await clientRef.current
-            .rpc<{ saved: boolean; filePath?: string }>('workspace-node.exportTaskMarkdown', {
-              filename: `${safeName}.md`,
-              content: markdownBody,
-            })
-            .catch(() => null);
-          if (savedRes?.saved && savedRes.filePath) {
-            showToast(`已导出 Markdown 至 ${savedRes.filePath}`);
-            return;
-          }
-        }
-        const blob = new Blob([markdownBody], { type: 'text/markdown;charset=utf-8' });
-        const href = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = href;
-        a.download = `${safeName}.md`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(href);
-        showToast(`已导出 Markdown：${safeName}.md`);
-      } catch (err) {
-        showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
-      }
+      await exportSessionMarkdown({
+        client: clientRef.current,
+        session: s,
+        ...(storageOverview?.taskExportDir ? { taskExportDir: storageOverview.taskExportDir } : {}),
+        showToast,
+      });
     },
     [showToast, storageOverview?.taskExportDir],
   );
@@ -1943,82 +1663,11 @@ export function App() {
 
   const handleExportProjectBundle = async () => {
     if (!clientRef.current || !activeProject) return;
-    try {
-      const [wfs, projTms, wikiPages, assets] = await Promise.all([
-        clientRef.current
-          .rpc<WorkflowRecord[]>('workflow-orchestrator.listWorkflows', { projectId: activeProject.id })
-          .catch(() => []),
-        clientRef.current
-          .rpc<Array<{ teammate: TeammateRecord }>>('identity-team.listProjectTeammates', { projectId: activeProject.id })
-          .catch(() => []),
-        clientRef.current.rpc<WikiPageRecord[]>('knowledge-memory.wikiList', { projectId: activeProject.id }).catch(() => []),
-        clientRef.current
-          .rpc<ProjectAssetRecord[]>('knowledge-memory.assetList', { projectId: activeProject.id, limit: 200 })
-          .catch(() => []),
-      ]);
-      const bundle = {
-        format: 'rakko.project-bundle/v1',
-        exportedAt: new Date().toISOString(),
-        project: {
-          name: activeProject.name,
-          sourceKind: activeProject.sourceKind,
-          repoUrl: activeProject.repoUrl,
-          defaultBranch: activeProject.defaultBranch,
-          defaultDriver: activeProject.defaultDriver,
-          preferredMode: activeProject.preferredMode,
-          deploymentTarget: activeProject.deploymentTarget ?? 'local',
-        },
-        teammates: projTms.map(({ teammate }) => ({
-          slug: teammate.slug,
-          displayName: teammate.displayName,
-          kind: teammate.kind,
-          roleCategory: teammate.roleCategory,
-          personaPrompt: teammate.personaPrompt,
-          defaultHarness: teammate.defaultHarness,
-          modelPolicy: teammate.modelPolicy,
-          permissionMode: teammate.permissionMode,
-          worktreeMode: teammate.worktreeMode,
-          boundSkills: teammate.boundSkills,
-          wikiWritePaths: teammate.wikiWritePaths,
-          humanProfile: teammate.humanProfile,
-        })),
-        workflows: wfs.map((w) => ({
-          slug: w.slug,
-          name: w.name,
-          version: w.version,
-          status: w.status,
-          verified: Boolean(w.lastVerifiedRunId),
-          definition: w.definition,
-        })),
-        wiki: wikiPages.map((p) => ({
-          path: p.path,
-          title: p.title,
-          summary: p.summary,
-          content: p.content,
-          links: p.links,
-          sourceAssetUris: p.sourceAssetUris,
-        })),
-        rawAssets: assets.map((a) => ({
-          id: a.id,
-          uri: a.uri,
-          name: a.name,
-          kind: a.kind,
-          mimeType: a.mimeType,
-          sizeBytes: a.sizeBytes,
-          sha256: a.sha256,
-        })),
-      };
-      const blob = new Blob([`${JSON.stringify(bundle, null, 2)}\n`], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${activeProject.name.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5-]+/g, '-')}-rakko-bundle.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast(`已导出「${activeProject.name}」可移植项目包（含伙伴/流程/Wiki，支持后续一键上云）`);
-    } catch (err) {
-      showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`);
-    }
+    await exportProjectBundle({
+      client: clientRef.current,
+      project: activeProject,
+      showToast,
+    });
   };
 
   const handleRemoveProject = async (projectId: string) => {
@@ -5468,464 +5117,59 @@ export function App() {
         </aside>
       )}
 
-      {/* ================= SIDEBAR 6-GROUP CONTEXT MENU (Exact Cindy Image 2) ================= */}
-      {ctxMenu &&
-        (() => {
-          const isProj = ctxMenu.kind === 'project';
-          const sessionItem = !isProj ? sessions.find((s) => s.id === ctxMenu.id) : undefined;
-          const projectItem = isProj ? projects.find((p) => p.id === ctxMenu.id) : undefined;
-          const item = sessionItem ?? projectItem;
-          if (!item) return null;
-          const boundProj =
-            projectItem ??
-            (sessionItem?.projectId ? projects.find((p) => p.id === sessionItem.projectId) : undefined) ??
-            (sessionItem
-              ? projects.find((p) => normalizePathKey(sessionItem.workingDir).startsWith(normalizePathKey(p.rootPath)))
-              : undefined) ??
-            activeProject;
-          return (
-            <div
-              ref={ctxMenuRef}
-              className="rk-ctx-menu open"
-              role="menu"
-              style={{ left: `${ctxMenu.left}px`, top: `${ctxMenu.top}px` }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Group 1: Pin / Unread / Rename / Mute */}
-              <div className="rk-ctx-group">
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    const nextPinned = !item.isPinned;
-                    setCtxMenu(null);
-                    if (isProj) {
-                      void patchProjectOrg(item.id, { isPinned: nextPinned }, nextPinned ? '已置顶项目' : '已取消置顶');
-                    } else {
-                      void patchSessionOrg(item.id, { isPinned: nextPinned }, nextPinned ? '已置顶会话' : '已取消置顶');
-                    }
-                  }}
-                >
-                  <span>{item.isPinned ? '取消置顶' : '置顶'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    const nextUnread = !item.isUnread;
-                    setCtxMenu(null);
-                    if (isProj) {
-                      void patchProjectOrg(item.id, { isUnread: nextUnread }, nextUnread ? '已标记为未读' : '已标记为已读');
-                    } else {
-                      void patchSessionOrg(item.id, { isUnread: nextUnread }, nextUnread ? '已标记为未读' : '已标记为已读');
-                    }
-                  }}
-                >
-                  <span>{item.isUnread ? '标记为已读' : '标记为未读'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    setRenameModal({
-                      kind: ctxMenu.kind,
-                      id: item.id,
-                      value: isProj ? projectItem!.name : sessionItem!.title,
-                    });
-                  }}
-                >
-                  <span>重命名</span>
-                </button>
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    const nextMuted = !item.isMuted;
-                    setCtxMenu(null);
-                    if (isProj) {
-                      void patchProjectOrg(item.id, { isMuted: nextMuted }, nextMuted ? '已开启免打扰' : '已恢复提醒');
-                    } else {
-                      void patchSessionOrg(item.id, { isMuted: nextMuted }, nextMuted ? '已开启消息免打扰' : '已恢复消息提醒');
-                    }
-                  }}
-                >
-                  <span>{item.isMuted ? '取消免打扰' : '消息免打扰'}</span>
-                </button>
-              </div>
+      {/* ================= SIDEBAR 6-GROUP CONTEXT MENU ================= */}
+      <SidebarContextMenu
+        ctxMenu={ctxMenu}
+        ctxMenuRef={ctxMenuRef}
+        sessions={sessions}
+        projects={projects}
+        activeProjects={activeProjects}
+        {...(activeProject ? { activeProject } : {})}
+        wsToken={wsToken}
+        sessionsForProject={sessionsForProject}
+        onClose={() => setCtxMenu(null)}
+        onToggleMoveOpen={() => setCtxMenu((prev) => (prev ? { ...prev, moveOpen: !prev.moveOpen } : null))}
+        onPatchSessionOrg={patchSessionOrg}
+        onPatchProjectOrg={patchProjectOrg}
+        onOpenRenameModal={setRenameModal}
+        onExpandProject={(pid) => setExpandedProjectIds((prev) => ({ ...prev, [pid]: true }))}
+        onSelectProject={setActiveProjectId}
+        onSelectSession={handleSelectSession}
+        onOpenRightTab={openRightTab}
+        onLoadDirectory={loadDirectory}
+        onExportSessionMarkdown={handleExportSessionMarkdown}
+        onOpenSessionInNewWindow={openSessionInNewWindow}
+        onOpenProjectSettings={openProjectSettingsFor}
+        onRemoveProject={handleRemoveProject}
+        onDeleteSession={handleDeleteSession}
+        showToast={showToast}
+      />
 
-              <div className="rk-ctx-divider" />
-
-              {/* Group 2: 7-Color Tags + Clear */}
-              <div className="rk-ctx-group">
-                <div className="rk-ctx-tags-head">标签</div>
-                <div className="rk-ctx-tags-row">
-                  {SIDEBAR_TAG_SWATCHES.map((sw) => (
-                    <button
-                      key={sw.key}
-                      type="button"
-                      className={`rk-tag-swatch${item.tagColor === sw.key ? ' active' : ''}`}
-                      style={{ background: sw.cssVar }}
-                      title={`设为${sw.label}色标签`}
-                      aria-label={`${sw.label}色标签`}
-                      onClick={() => {
-                        const nextColor: SidebarTagColor | null = item.tagColor === sw.key ? null : sw.key;
-                        setCtxMenu(null);
-                        if (isProj) {
-                          void patchProjectOrg(item.id, { tagColor: nextColor }, nextColor ? '已更新颜色标签' : '已清除颜色标签');
-                        } else {
-                          void patchSessionOrg(item.id, { tagColor: nextColor }, nextColor ? '已更新颜色标签' : '已清除颜色标签');
-                        }
-                      }}
-                    />
-                  ))}
-                  <button
-                    type="button"
-                    className="rk-tag-more"
-                    title="清除标签"
-                    aria-label="清除标签"
-                    onClick={() => {
-                      setCtxMenu(null);
-                      if (isProj) {
-                        void patchProjectOrg(item.id, { tagColor: null }, '已清除颜色标签');
-                      } else {
-                        void patchSessionOrg(item.id, { tagColor: null }, '已清除颜色标签');
-                      }
-                    }}
-                  >
-                    ···
-                  </button>
-                </div>
-              </div>
-
-              <div className="rk-ctx-divider" />
-
-              {/* Group 3: Copy Link/Path, Share, Move to Project, Export */}
-              <div className="rk-ctx-group">
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    const copyVal = isProj
-                      ? projectItem!.repoUrl || projectItem!.rootPath
-                      : `${window.location.origin}${window.location.pathname}?session=${encodeURIComponent(item.id)}`;
-                    setCtxMenu(null);
-                    void navigator.clipboard?.writeText(copyVal).then(
-                      () => showToast(isProj ? '已复制项目路径' : '已复制任务链接'),
-                      () => showToast(copyVal),
-                    );
-                  }}
-                >
-                  <span>{isProj ? '复制项目路径' : '复制任务链接'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    const shareUrl = `${window.location.origin}${window.location.pathname}${isProj ? '' : `?session=${encodeURIComponent(item.id)}`}`;
-                    setCtxMenu(null);
-                    void navigator.clipboard?.writeText(shareUrl).catch(() => {});
-                    showToast('已复制本机链接（Stage D 云端团队版支持成员直连共享）');
-                  }}
-                >
-                  <span>{isProj ? '共享项目' : '共享任务'}</span>
-                </button>
-
-                {!isProj ? (
-                  <div className={`rk-ctx-subwrap${ctxMenu.moveOpen ? ' open' : ''}`}>
-                    <button
-                      type="button"
-                      className="rk-ctx-item"
-                      onClick={() => setCtxMenu((prev) => (prev ? { ...prev, moveOpen: !prev.moveOpen } : null))}
-                    >
-                      <span>移动任务</span>
-                      <span className="rk-ctx-hint" style={{ display: 'inline-flex', alignItems: 'center' }}>
-                        {rightChevronSvg}
-                      </span>
-                    </button>
-                    <div className="rk-ctx-submenu">
-                      {activeProjects.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          className={`rk-ctx-item${sessionItem?.projectId === p.id ? ' active' : ''}`}
-                          onClick={() => {
-                            setCtxMenu(null);
-                            setExpandedProjectIds((prev) => ({ ...prev, [p.id]: true }));
-                            void patchSessionOrg(item.id, { projectId: p.id }, `已移动至项目「${p.name}」`);
-                          }}
-                        >
-                          <span className="rk-truncate">{p.name}</span>
-                        </button>
-                      ))}
-                      {sessionItem?.projectId && (
-                        <button
-                          type="button"
-                          className="rk-ctx-item"
-                          onClick={() => {
-                            setCtxMenu(null);
-                            void patchSessionOrg(item.id, { projectId: null }, '已移出项目归属');
-                          }}
-                        >
-                          <span>移出项目（独立会话）</span>
-                        </button>
-                      )}
-                      {activeProjects.length === 0 && <div className="rk-sb-empty-hint">暂无目标项目</div>}
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="rk-ctx-item"
-                    onClick={() => {
-                      setCtxMenu(null);
-                      setActiveProjectId(projectItem!.id);
-                      openRightTab('files');
-                      void loadDirectory(projectItem!.rootPath, '');
-                    }}
-                  >
-                    <span>浏览项目文件</span>
-                    <span className="rk-ctx-hint" style={{ display: 'inline-flex', alignItems: 'center' }}>
-                      {rightChevronSvg}
-                    </span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    if (!isProj && sessionItem) {
-                      void handleExportSessionMarkdown(sessionItem);
-                    } else if (projectItem) {
-                      const summary = JSON.stringify(
-                        {
-                          project: projectItem,
-                          sessions: sessionsForProject(projectItem).map((s) => ({ id: s.id, title: s.title, status: s.status })),
-                        },
-                        null,
-                        2,
-                      );
-                      const blob = new Blob([summary], { type: 'application/json;charset=utf-8' });
-                      const href = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = href;
-                      a.download = `${projectItem.name.replace(/[\\/:*?"<>|]+/g, '-')}.project.json`;
-                      document.body.appendChild(a);
-                      a.click();
-                      a.remove();
-                      URL.revokeObjectURL(href);
-                      showToast(`已导出项目清单：${projectItem.name}`);
-                    }
-                  }}
-                >
-                  <span>{isProj ? '导出项目...' : '导出任务...'}</span>
-                </button>
-              </div>
-
-              <div className="rk-ctx-divider" />
-
-              {/* Group 4: Side Follow-up & Open in New Window */}
-              <div className="rk-ctx-group">
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    if (!isProj && sessionItem) handleSelectSession(sessionItem.id);
-                    else if (projectItem) setActiveProjectId(projectItem.id);
-                    openRightTab('files');
-                  }}
-                >
-                  <span>侧边追问</span>
-                </button>
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    if (!isProj) {
-                      openSessionInNewWindow(item.id);
-                    } else {
-                      const url = new URL(window.location.href);
-                      if (wsToken) url.searchParams.set('token', wsToken);
-                      window.open(url.toString(), '_blank', 'noopener,noreferrer');
-                      showToast('已在新窗口打开工作台');
-                    }
-                  }}
-                >
-                  <span>在新窗口打开</span>
-                  <span className="rk-ctx-hint">Ctrl+点击</span>
-                </button>
-              </div>
-
-              <div className="rk-ctx-divider" />
-
-              {/* Group 5: Project Settings */}
-              <div className="rk-ctx-group">
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    if (boundProj) {
-                      openProjectSettingsFor(boundProj);
-                    } else {
-                      openRightTab('gateway');
-                      showToast('当前会话未绑定注册项目，已打开工作台设置');
-                    }
-                  }}
-                >
-                  <span>项目设置</span>
-                </button>
-              </div>
-
-              <div className="rk-ctx-divider" />
-
-              {/* Group 6: Archive & Delete */}
-              <div className="rk-ctx-group">
-                <button
-                  type="button"
-                  className="rk-ctx-item"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    if (isProj) {
-                      void patchProjectOrg(item.id, { archivedAtMs: Date.now() }, `已归档项目「${projectItem!.name}」`);
-                    } else {
-                      void patchSessionOrg(item.id, { archivedAtMs: Date.now() }, `已归档「${sessionItem!.title}」`);
-                    }
-                  }}
-                >
-                  <span>归档</span>
-                </button>
-                <button
-                  type="button"
-                  className="rk-ctx-item danger"
-                  onClick={() => {
-                    setCtxMenu(null);
-                    if (isProj) {
-                      void handleRemoveProject(item.id);
-                      showToast(`已移除项目「${projectItem!.name}」`);
-                    } else if (sessionItem) {
-                      void handleDeleteSession(sessionItem);
-                    }
-                  }}
-                >
-                  <span>删除</span>
-                </button>
-              </div>
-            </div>
+      {/* ================= RENAME & QUICK PROJECT SETTINGS MODALS ================= */}
+      <RenameModal
+        modal={renameModal}
+        onChange={setRenameModal}
+        onClose={() => setRenameModal(null)}
+        onSubmit={handleRenameSubmit}
+      />
+      <ProjectQuickSettingsModal
+        settingsProject={settingsProject}
+        driverCapabilities={driverCapabilities}
+        onChange={setSettingsProject}
+        onClose={() => setSettingsProject(null)}
+        onSave={async (proj) => {
+          await patchProjectOrg(
+            proj.id,
+            {
+              name: proj.name.trim(),
+              defaultDriver: proj.defaultDriver,
+              defaultBranch: proj.defaultBranch.trim() || 'main',
+            },
+            '已保存项目设置',
           );
-        })()}
-
-      {/* ================= RENAME MODAL ================= */}
-      {renameModal && (
-        <div className="rk-modal-backdrop" onClick={() => setRenameModal(null)}>
-          <div className="rk-modal-card" style={{ width: 400 }} onClick={(e) => e.stopPropagation()}>
-            <div className="rk-approval-head">
-              <strong className="rk-card-title">{renameModal.kind === 'session' ? '重命名任务会话' : '重命名项目'}</strong>
-            </div>
-            <input
-              autoFocus
-              className="rk-field"
-              value={renameModal.value}
-              onChange={(e) => setRenameModal({ ...renameModal, value: e.target.value })}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleRenameSubmit();
-              }}
-            />
-            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="rk-btn-outline" onClick={() => setRenameModal(null)}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="rk-btn-solid"
-                disabled={!renameModal.value.trim()}
-                onClick={() => void handleRenameSubmit()}
-              >
-                保存
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ================= PROJECT SETTINGS MODAL ================= */}
-      {settingsProject && (
-        <div className="rk-modal-backdrop" onClick={() => setSettingsProject(null)}>
-          <div className="rk-modal-card" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
-            <div className="rk-approval-head">
-              <strong className="rk-card-title">项目设置</strong>
-              <span className="rk-pill">
-                {settingsProject.sourceKind === 'git_repo' ? '云端 Git 仓库' : '本地目录'}
-              </span>
-            </div>
-            <div className="rk-ws-path-box font-mono">{settingsProject.repoUrl || settingsProject.rootPath}</div>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
-              <span>项目名称</span>
-              <input
-                className="rk-field"
-                value={settingsProject.name}
-                onChange={(e) => setSettingsProject({ ...settingsProject, name: e.target.value })}
-              />
-            </label>
-            <div className="rk-form-row">
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
-                <span>默认执行驱动</span>
-                <select
-                  className="rk-field"
-                  value={settingsProject.defaultDriver}
-                  onChange={(e) =>
-                    setSettingsProject({ ...settingsProject, defaultDriver: e.target.value as WorkspaceDriverKind })
-                  }
-                >
-                  <option value="local_worktree">本地 Worktree</option>
-                  <option
-                    value="docker_sandbox"
-                    disabled={!driverCapabilities.find((c) => c.kind === 'docker_sandbox')?.available}
-                  >
-                    Docker 沙箱
-                  </option>
-                </select>
-              </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
-                <span>默认分支</span>
-                <input
-                  className="rk-field font-mono"
-                  value={settingsProject.defaultBranch}
-                  onChange={(e) => setSettingsProject({ ...settingsProject, defaultBranch: e.target.value })}
-                />
-              </label>
-            </div>
-            <div className="rk-capsules" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="rk-btn-outline" onClick={() => setSettingsProject(null)}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="rk-btn-solid"
-                disabled={!settingsProject.name.trim()}
-                onClick={async () => {
-                  await patchProjectOrg(
-                    settingsProject.id,
-                    {
-                      name: settingsProject.name.trim(),
-                      defaultDriver: settingsProject.defaultDriver,
-                      defaultBranch: settingsProject.defaultBranch.trim() || 'main',
-                    },
-                    '已保存项目设置',
-                  );
-                  setSettingsProject(null);
-                }}
-              >
-                保存设置
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          setSettingsProject(null);
+        }}
+      />
 
       {/* ================= AVATAR SETTINGS POPOVER (Cindy Image 1) ================= */}
       {avatarMenuPos && (
@@ -5953,182 +5197,27 @@ export function App() {
       </div>
 
       {/* ================= COMMAND PALETTE (⌘K) ================= */}
-      {cmdOpen && (
-        <div className="rk-modal-backdrop" onClick={() => setCmdOpen(false)}>
-          <div className="rk-cmd-palette" onClick={(e) => e.stopPropagation()}>
-            <input
-              autoFocus
-              className="rk-cmd-input"
-              placeholder="搜索任务会话、托管应用或快捷操作…"
-              value={cmdQuery}
-              onChange={(e) => setCmdQuery(e.target.value)}
-            />
-            <div className="rk-cmd-list">
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  handleCreateTask();
-                  setCmdOpen(false);
-                }}
-              >
-                <span>+ 新建任务会话</span>
-                <span className="font-mono">Session</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setMainView('mates');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开伙伴（AI 伙伴 · 真人成员 · 协作班底）</span>
-                <span className="font-mono">Mates</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setMainView('flows');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开流程（列表管理 · 画布编排 · 运行记录）</span>
-                <span className="font-mono">Flows</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setMainView('project_wiki');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开知识库（全局 LLM Wiki · 原典 Ingest · 跨项目检索）</span>
-                <span className="font-mono">Wiki</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setMainView('schedules');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开定时任务（Cron · 间隔 · Webhook）</span>
-                <span className="font-mono">Schedules</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setMainView('apps');
-                  setAppWorkbenchTab('market');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开应用托管与分发市场</span>
-                <span className="font-mono">Apps</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setMainView('session');
-                  setOrcaSplitOpen(true);
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开 Orca 多 Agent 协同分屏</span>
-                <span className="font-mono">Orca</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  openRightTab('diff');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>查看代码审查 (Diff)</span>
-                <span className="font-mono">Ctrl+D</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  openRightTab('terminal');
-                  setCmdOpen(false);
-                }}
-              >
-                <span>打开交互式终端 (PTY)</span>
-                <span className="font-mono">Ctrl+`</span>
-              </button>
-              <button
-                type="button"
-                className="rk-cmd-item"
-                onClick={() => {
-                  setTheme((t) => (t === 'light' ? 'dark' : 'light'));
-                  setCmdOpen(false);
-                }}
-              >
-                <span>切换 Atom One 浅色 / 深色主题</span>
-                <span className="font-mono">Theme</span>
-              </button>
-              {cmdSearchHits.length > 0 && (
-                <>
-                  <div className="rk-pop-group-label" style={{ marginTop: 4 }}>
-                    对话内容全文检索 (FTS5)
-                  </div>
-                  {cmdSearchHits.map((hit) => (
-                    <button
-                      key={`${hit.sessionId}-${hit.seq}`}
-                      type="button"
-                      className="rk-cmd-item rk-cmd-hit"
-                      onClick={() => {
-                        handleSelectSession(hit.sessionId);
-                        setCmdOpen(false);
-                      }}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="rk-truncate" style={{ fontWeight: 500 }}>
-                          {hit.sessionTitle}
-                        </div>
-                        <div className="rk-cmd-hit-snippet rk-truncate">{hit.snippet}</div>
-                      </div>
-                      <span className="font-mono">
-                        {hit.role} #{hit.seq}
-                      </span>
-                    </button>
-                  ))}
-                </>
-              )}
-              {filteredCmdSessions.length > 0 && (
-                <>
-                  <div className="rk-pop-group-label" style={{ marginTop: 4 }}>
-                    切换历史会话
-                  </div>
-                  {filteredCmdSessions.map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      className="rk-cmd-item"
-                      onClick={() => {
-                        handleSelectSession(s.id);
-                        setCmdOpen(false);
-                      }}
-                    >
-                      <span className="rk-truncate">{s.title}</span>
-                      <span className="font-mono">{s.harness}</span>
-                    </button>
-                  ))}
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <CommandPaletteModal
+        open={cmdOpen}
+        query={cmdQuery}
+        searchHits={cmdSearchHits}
+        filteredSessions={filteredCmdSessions}
+        onClose={() => setCmdOpen(false)}
+        onQueryChange={setCmdQuery}
+        onCreateTask={handleCreateTask}
+        onNavigateView={setMainView}
+        onOpenAppsMarket={() => {
+          setMainView('apps');
+          setAppWorkbenchTab('market');
+        }}
+        onOpenOrcaSplit={() => {
+          setMainView('session');
+          setOrcaSplitOpen(true);
+        }}
+        onOpenRightTab={openRightTab}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        onSelectSession={handleSelectSession}
+      />
 
       {/* ================= CINDY-ALIGNED NEW PROJECT MODAL ================= */}
       <NewProjectModal
@@ -6146,273 +5235,66 @@ export function App() {
         onSubmit={handleCreateProjectFromModal}
       />
 
-      {/* ================= SAVE CHAT AGENT AS REUSABLE TEAMMATE MODAL ================= */}
-      {saveTmOpen && (
-        <div
-          className="rk-cmd-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="沉淀为 AI 伙伴"
-          onClick={() => !saveTmBusy && setSaveTmOpen(false)}
-        >
-          <div className="rk-wizard-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
-            <div className="rk-approval-head">
-              <strong style={{ fontSize: 14.5 }}>沉淀为可复用 AI 伙伴（Workspace 伙伴池）</strong>
-              <button type="button" className="rk-btn-ghost-sm" onClick={() => setSaveTmOpen(false)}>
-                ×
-              </button>
-            </div>
-            <div className="rk-rp-stack" style={{ marginTop: 10 }}>
-              <div className="rk-form-row">
-                <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                  <span>Slug 标识</span>
-                  <input
-                    className="rk-field font-mono"
-                    value={saveTmSlug}
-                    onChange={(e) => setSaveTmSlug(e.target.value)}
-                    placeholder="coding-expert"
-                  />
-                </label>
-                <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                  <span>伙伴名称</span>
-                  <input
-                    className="rk-field"
-                    value={saveTmName}
-                    onChange={(e) => setSaveTmName(e.target.value)}
-                    placeholder="全栈编码专家"
-                  />
-                </label>
-              </div>
-              <label className="rk-wf-field-label">
-                <span>角色分类</span>
-                <select
-                  className="rk-field"
-                  value={saveTmRole}
-                  onChange={(e) => setSaveTmRole(e.target.value as TeammateRoleCategory)}
-                >
-                  <option value="developer">developer（研发编码）</option>
-                  <option value="lead">lead（架构统筹）</option>
-                  <option value="reviewer">reviewer（代码审查）</option>
-                  <option value="tester">tester（测试验收）</option>
-                  <option value="analyst">analyst（需求分析）</option>
-                  <option value="custom">custom（自定义专家）</option>
-                </select>
-              </label>
-              <label className="rk-wf-field-label">
-                <span>职责与 Prompt</span>
-                <textarea
-                  className="rk-field"
-                  rows={3}
-                  value={saveTmPrompt}
-                  onChange={(e) => setSaveTmPrompt(e.target.value)}
-                />
-              </label>
-              <div className="rk-approval-head">
-                <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-                  保存后在任意项目 SOP 编排时将被优先检索复用
-                </span>
-                <button
-                  type="button"
-                  className="rk-btn-solid"
-                  disabled={saveTmBusy || !saveTmSlug.trim() || !saveTmName.trim()}
-                  onClick={() => void handleSaveSessionAsTeammate()}
-                >
-                  {saveTmBusy ? '保存中…' : '保存为伙伴'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ================= LATE-BINDING PROJECT SETTINGS MODAL (B2.7-2) ================= */}
-      {projectSettingsOpen && activeProject && (
-        <div
-          className="rk-cmd-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !projSettingsBusy) setProjectSettingsOpen(false);
-          }}
-        >
-          <div className="rk-cmd-dialog" style={{ maxWidth: 560, padding: 18 }}>
-            <div className="rk-approval-head" style={{ marginBottom: 12 }}>
-              <strong style={{ fontSize: 15 }}>项目设置 · {activeProject.name}</strong>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => setProjectSettingsOpen(false)}
-              >
-                ×
-              </button>
-            </div>
-            <div className="rk-rp-stack" style={{ gap: 10 }}>
-              <label className="rk-wf-field-label">
-                <span>项目名称</span>
-                <input
-                  className="rk-field"
-                  value={projEditName}
-                  onChange={(e) => setProjEditName(e.target.value)}
-                />
-              </label>
-              <div className="rk-form-row" style={{ gap: 8 }}>
-                <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                  <span>运行形态（本机 ↔ 多租户云端）</span>
-                  <select
-                    className="rk-field"
-                    value={projEditDeployment}
-                    onChange={(e) => setProjEditDeployment(e.target.value as ProjectDeploymentTarget)}
-                  >
-                    <option value="local">本机 Solo 运行 (local)</option>
-                    <option value="cloud_ready">远端 / 云端多租户就绪 (cloud_ready)</option>
-                  </select>
-                </label>
-                <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                  <span>默认执行驱动</span>
-                  <select
-                    className="rk-field"
-                    value={projEditDriver}
-                    onChange={(e) => setProjEditDriver(e.target.value as WorkspaceDriverKind)}
-                  >
-                    <option value="local_worktree">本机 Worktree</option>
-                    <option value="docker_sandbox">Docker 容器沙箱</option>
-                    <option value="cloud_runner">云端执行池 (Stage D)</option>
-                    <option value="ssh">远端 SSH 节点 (Stage D)</option>
-                  </select>
-                </label>
-              </div>
-              <div className="rk-form-row" style={{ gap: 8 }}>
-                <label className="rk-wf-field-label" style={{ flex: 2 }}>
-                  <span>关联 GitLab / GitHub 仓库（支持后期随时补配）</span>
-                  <input
-                    className="rk-field font-mono"
-                    placeholder="https://gitlab.company.com/team/project.git"
-                    value={projEditRepoUrl}
-                    onChange={(e) => setProjEditRepoUrl(e.target.value)}
-                  />
-                </label>
-                <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                  <span>默认分支</span>
-                  <input
-                    className="rk-field font-mono"
-                    value={projEditBranch}
-                    onChange={(e) => setProjEditBranch(e.target.value)}
-                  />
-                </label>
-              </div>
-              <div className="rk-wf-field-label">
-                <span>关联绑定 SOP 流程（独立 wf_* ID 绑定，可复用多条）</span>
-                <div className="rk-chip-picker">
-                  {mentionWorkflows.length === 0 ? (
-                    <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>暂无可用 SOP 流程</span>
-                  ) : (
-                    mentionWorkflows.map((wf) => {
-                      const isOwned = wf.projectId === activeProject.id;
-                      const isBound = isOwned || projBoundWorkflowIds.includes(wf.id);
-                      return (
-                        <button
-                          key={wf.id}
-                          type="button"
-                          className={`rk-chip-toggle font-mono${isBound ? ' selected' : ''}`}
-                          disabled={isOwned || projSettingsBusy}
-                          title={isOwned ? '项目自有流程' : isBound ? '点击解绑' : '点击按独立 ID 绑定到本项目'}
-                          onClick={async () => {
-                            if (!clientRef.current) return;
-                            if (isBound) {
-                              await clientRef.current.rpc('workflow-orchestrator.unbindWorkflowFromProject', {
-                                projectId: activeProject.id,
-                                workflowIdOrSlug: wf.id,
-                              });
-                              setProjBoundWorkflowIds((prev) => prev.filter((id) => id !== wf.id));
-                            } else {
-                              await clientRef.current.rpc('workflow-orchestrator.bindWorkflowToProject', {
-                                projectId: activeProject.id,
-                                workflowIdOrSlug: wf.id,
-                              });
-                              setProjBoundWorkflowIds((prev) => [...prev, wf.id]);
-                            }
-                          }}
-                        >
-                          @{wf.slug} ({wf.id.slice(-6)})
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-              <div className="rk-approval-head" style={{ marginTop: 6 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-                  项目 ID：<code className="font-mono">{activeProject.id}</code>
-                </span>
-                <button
-                  type="button"
-                  className="rk-btn-solid"
-                  disabled={projSettingsBusy}
-                  onClick={() => void handleSaveProjectSettings()}
-                >
-                  {projSettingsBusy ? '保存中…' : '保存项目设置'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ================= PROJECT ARCHIVAL WITH L5 SNAPSHOT MODAL (B2.7-5) ================= */}
-      {archiveProjectTarget && (
-        <div
-          className="rk-cmd-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !archiveBusy) setArchiveProjectTarget(null);
-          }}
-        >
-          <div className="rk-cmd-dialog" style={{ maxWidth: 460, padding: 18 }}>
-            <div className="rk-approval-head" style={{ marginBottom: 10 }}>
-              <strong style={{ fontSize: 15 }}>归档项目 · {archiveProjectTarget.name}</strong>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => setArchiveProjectTarget(null)}
-              >
-                ×
-              </button>
-            </div>
-            <div className="rk-rp-stack" style={{ gap: 10 }}>
-              <label className="rk-capsules" style={{ fontSize: 12.5, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={archiveCreateL5Snapshot}
-                  onChange={(e) => setArchiveCreateL5Snapshot(e.target.checked)}
-                />
-                <span>自动生成结项归档总结（wiki/outputs/）并固化不可变快照</span>
-              </label>
-              <textarea
-                className="rk-field"
-                rows={3}
-                placeholder="结项归档说明（可选，将写入结项总结页供其他项目跨库查阅）…"
-                value={archiveSummaryNote}
-                onChange={(e) => setArchiveSummaryNote(e.target.value)}
-              />
-              <div className="rk-approval-head">
-                <button
-                  type="button"
-                  className="rk-btn-outline"
-                  disabled={archiveBusy}
-                  onClick={() => setArchiveProjectTarget(null)}
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="rk-btn-solid"
-                  disabled={archiveBusy}
-                  onClick={() => void handleConfirmArchiveProject()}
-                >
-                  {archiveBusy ? '归档固化中…' : '确认归档'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* ================= TEAMMATE / LATE PROJECT SETTINGS / ARCHIVAL MODALS ================= */}
+      <SaveTeammateModal
+        open={saveTmOpen}
+        busy={saveTmBusy}
+        slug={saveTmSlug}
+        name={saveTmName}
+        role={saveTmRole}
+        prompt={saveTmPrompt}
+        onSlugChange={setSaveTmSlug}
+        onNameChange={setSaveTmName}
+        onRoleChange={setSaveTmRole}
+        onPromptChange={setSaveTmPrompt}
+        onClose={() => setSaveTmOpen(false)}
+        onSubmit={handleSaveSessionAsTeammate}
+      />
+      <LateProjectSettingsModal
+        open={projectSettingsOpen}
+        {...(activeProject ? { project: activeProject } : {})}
+        busy={projSettingsBusy}
+        name={projEditName}
+        deployment={projEditDeployment}
+        driver={projEditDriver}
+        repoUrl={projEditRepoUrl}
+        branch={projEditBranch}
+        workflows={mentionWorkflows}
+        boundWorkflowIds={projBoundWorkflowIds}
+        onNameChange={setProjEditName}
+        onDeploymentChange={setProjEditDeployment}
+        onDriverChange={setProjEditDriver}
+        onRepoUrlChange={setProjEditRepoUrl}
+        onBranchChange={setProjEditBranch}
+        onToggleWorkflowBinding={async (wfId, currentlyBound) => {
+          if (!clientRef.current || !activeProject) return;
+          if (currentlyBound) {
+            await clientRef.current.rpc('workflow-orchestrator.unbindWorkflowFromProject', {
+              projectId: activeProject.id,
+              workflowIdOrSlug: wfId,
+            });
+            setProjBoundWorkflowIds((prev) => prev.filter((id) => id !== wfId));
+          } else {
+            await clientRef.current.rpc('workflow-orchestrator.bindWorkflowToProject', {
+              projectId: activeProject.id,
+              workflowIdOrSlug: wfId,
+            });
+            setProjBoundWorkflowIds((prev) => [...prev, wfId]);
+          }
+        }}
+        onClose={() => setProjectSettingsOpen(false)}
+        onSave={handleSaveProjectSettings}
+      />
+      <ProjectArchivalModal
+        target={archiveProjectTarget}
+        busy={archiveBusy}
+        createSnapshot={archiveCreateL5Snapshot}
+        summaryNote={archiveSummaryNote}
+        onCreateSnapshotChange={setArchiveCreateL5Snapshot}
+        onSummaryNoteChange={setArchiveSummaryNote}
+        onClose={() => setArchiveProjectTarget(null)}
+        onConfirm={handleConfirmArchiveProject}
+      />
 
       {/* Mounted last in DOM so Blink DraggableRegion no-drag always wins over topbar drag regions on Windows */}
       <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />

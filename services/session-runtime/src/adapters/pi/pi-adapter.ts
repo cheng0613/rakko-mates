@@ -9,7 +9,6 @@ import {
   type AdapterCapabilities,
   type AdapterSessionHandle,
   type AgentAdapter,
-  type CanonicalAgentEvent,
   type StartAdapterSessionInput,
 } from '../types.js';
 

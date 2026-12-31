@@ -25,8 +25,8 @@ import {
   Sparkles,
 } from '@rakko/design-system/icons';
 import type { DesktopBootstrap, WorkspaceStorageOverview } from '@rakko/contracts';
-import { DesktopSettingsPanel } from './components/DesktopSettingsPanel.js';
-import { StorageSettingsPanel } from './components/StorageSettingsPanel.js';
+import { DesktopSettingsPanel } from './DesktopSettingsPanel.js';
+import { StorageSettingsPanel } from './StorageSettingsPanel.js';
 
 export interface ProviderModelEntry {
   id: string;
@@ -83,7 +83,7 @@ export interface SettingsViewProps {
   showToast: (text: string) => void;
 }
 
-type SettingsSectionId =
+export type SettingsSectionId =
   | 'general'
   | 'appearance'
   | 'personalize'

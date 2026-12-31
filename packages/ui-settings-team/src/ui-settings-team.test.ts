@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  UI_SETTINGS_TEAM_MANIFEST,
   computeDbThresholdDisplay,
   formatBytes,
   formatCompactBreadcrumb,
-} from './StorageSettingsPanel.js';
+} from './index.js';
 
-describe('StorageSettingsPanel helpers', () => {
+describe('@rakko/ui-settings-team manifest & helpers', () => {
+  it('exports a valid standalone ModuleUiManifest (SVC-08)', () => {
+    expect(UI_SETTINGS_TEAM_MANIFEST.moduleId).toBe('ui-settings-team');
+    expect(UI_SETTINGS_TEAM_MANIFEST.navEntries?.[0]?.path).toBe('/settings');
+    expect(UI_SETTINGS_TEAM_MANIFEST.routes.length).toBeGreaterThan(0);
+  });
+
   it('formats byte counts cleanly across B, KB, MB, GB, and invalid inputs', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(-50)).toBe('0 B');

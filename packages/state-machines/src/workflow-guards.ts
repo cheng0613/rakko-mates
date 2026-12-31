@@ -94,7 +94,7 @@ export function resolveSafeTemplatePath(
       throw new RakkoError('FORBIDDEN', `Forbidden template path segment "${seg}"`);
     }
     if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
-    if (!Object.prototype.hasOwnProperty.call(cur, seg)) return undefined;
+    if (!Object.hasOwn(cur, seg)) return undefined;
     cur = (cur as Record<string, unknown>)[seg];
   }
   return cur;

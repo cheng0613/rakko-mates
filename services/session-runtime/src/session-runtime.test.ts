@@ -887,8 +887,8 @@ describe('@rakko/service-session-runtime (M1-05 & M3-03 · RT-01/06/07/08/09 / S
         toHarness: 'claude-code',
         modelGroup: 'fast',
       });
-      expect(typeof (handoverEv?.data as Record<string, unknown>).handoverPreview).toBe('string');
-      expect(Number((handoverEv?.data as Record<string, unknown>).ledgerItemCount)).toBeGreaterThan(0);
+      expect(typeof (handoverEv?.data as Record<string, unknown> | undefined)?.handoverPreview).toBe('string');
+      expect(Number((handoverEv?.data as Record<string, unknown> | undefined)?.ledgerItemCount)).toBeGreaterThan(0);
     } finally {
       await svc.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -23,7 +23,6 @@ import {
   ArrowDown,
   ArrowLeftRight,
   Blocks,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,

@@ -17,6 +17,7 @@
     "desktop": "pnpm --filter @rakko/desktop run start",
     "desktop:stage": "pnpm --filter @rakko/desktop run stage",
     "typecheck": "tsc -b && pnpm --filter @rakko/web exec tsc --noEmit",
+    "lint": "biome lint",
     "test": "vitest run",
     "check:arch": "node scripts/check-arch.mjs",
     "check:licenses": "node scripts/check-licenses.mjs",
@@ -28,9 +29,10 @@
     "rakko:backup": "node apps/solo-daemon/dist/cli.js backup",
     "rakko:restore": "node apps/solo-daemon/dist/cli.js restore",
     "rakko:doctor": "node apps/solo-daemon/dist/cli.js doctor",
-    "verify:m0": "pnpm check:arch && pnpm check:licenses && pnpm typecheck && pnpm test && pnpm runtimes:gate:pi"
+    "verify:m0": "pnpm check:arch && pnpm check:licenses && pnpm lint && pnpm typecheck && pnpm test && pnpm runtimes:gate:pi"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3",
     "vitest": "^3.1.2"
