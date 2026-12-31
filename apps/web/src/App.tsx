@@ -71,7 +71,14 @@ import {
 import { XtermPane } from './components/XtermPane.js';
 import { EcosystemPanel } from './components/EcosystemPanel.js';
 import { KnowledgeHubView } from './components/KnowledgeHubView.js';
+import { NewProjectModal, type NewProjectSubmitPayload } from './components/NewProjectModal.js';
 import { WindowControls } from './components/WindowControls.js';
+import {
+  loadPersistedNavState,
+  reconcileRestoredNavState,
+  savePersistedNavState,
+  type MainViewKind,
+} from './nav-state.js';
 import {
   filterStandaloneSessions,
   normalizePathKey,
@@ -241,8 +248,11 @@ function formatRelativeTime(ms?: number): string {
 }
 
 export function App() {
+  const initialNavState = useMemo(() => loadPersistedNavState(), []);
   const [theme, setTheme] = useState<ThemeMode>('light');
-  const [mainView, setMainView] = useState<'session' | 'mates' | 'flows' | 'schedules' | 'project_wiki' | 'apps' | 'settings'>('session');
+  const [mainView, setMainView] = useState<MainViewKind>(
+    INITIAL_URL_SESSION_ID ? 'session' : initialNavState.mainView,
+  );
   const [settingsReturnView, setSettingsReturnView] = useState<'session' | 'mates' | 'flows' | 'schedules' | 'project_wiki' | 'apps'>('session');
   const [avatarMenuPos, setAvatarMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const avatarMenuRef = useRef<HTMLDivElement | null>(null);
@@ -274,7 +284,9 @@ export function App() {
   const [sbWidth, setSbWidth] = useState(280);
   const [sbMini, setSbMini] = useState(false);
   const [sbResizing, setSbResizing] = useState(false);
-  const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>(
+    () => initialNavState.expandedProjectIds,
+  );
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({ archived: true });
 
   // Sidebar Item Context Menu, Rename/Settings Modals & Toast Feedback
@@ -302,8 +314,10 @@ export function App() {
   const [toastMsg, setToastMsg] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
-  const activeSessionIdRef = useRef('');
+  const activeSessionIdRef = useRef(INITIAL_URL_SESSION_ID || initialNavState.activeSessionId);
+  const activeProjectIdRef = useRef(INITIAL_URL_SESSION_ID ? '' : initialNavState.activeProjectId);
   const initialDeepLinkDoneRef = useRef(false);
+  const initialNavHydratedRef = useRef(false);
 
   // Mini Rail Hover Flyout (Projects & Sessions)
   const [miniFlyout, setMiniFlyout] = useState<{
@@ -336,13 +350,10 @@ export function App() {
   // Workspace projects & worktrees
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [driverCapabilities, setDriverCapabilities] = useState<WorkspaceDriverCapability[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string>('');
-  const [newProjectTab, setNewProjectTab] = useState<ProjectSourceKind>('local_dir');
+  const [activeProjectId, setActiveProjectId] = useState<string>(
+    INITIAL_URL_SESSION_ID ? '' : initialNavState.activeProjectId,
+  );
   const [newProjectName, setNewProjectName] = useState('');
-  const [newProjectPath, setNewProjectPath] = useState('');
-  const [newProjectRepoUrl, setNewProjectRepoUrl] = useState('');
-  const [newProjectBranch, setNewProjectBranch] = useState('main');
-  const [newProjectDriver, setNewProjectDriver] = useState<WorkspaceDriverKind>('local_worktree');
   const [newProjectDeployment, setNewProjectDeployment] = useState<ProjectDeploymentTarget>('local');
   const [newProjectDraftMode, setNewProjectDraftMode] = useState(false);
   const [gitInspection, setGitInspection] = useState<GitWorkspaceInspection | null>(null);
@@ -357,8 +368,8 @@ export function App() {
   const [selectedBaseRef, setSelectedBaseRef] = useState('');
   const [draftProjectDir, setDraftProjectDir] = useState('');
   const [addingProject, setAddingProject] = useState(false);
-  const [wizardStep, setWizardStep] = useState<1 | 2>(1);
-  const [wizardBusy, setWizardBusy] = useState(false);
+  const [newProjectBusy, setNewProjectBusy] = useState(false);
+  const [newProjectError, setNewProjectError] = useState<string | null>(null);
   // B2.7-2 / B2.7-5: Late-binding Project Settings (GitLab / local-cloud / workflow bindings) & L5 Archival Modal
   const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
   const [projEditName, setProjEditName] = useState('');
@@ -404,7 +415,9 @@ export function App() {
 
   // Sessions & live execution state
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [activeSessionId, setActiveSessionId] = useState<string>(
+    INITIAL_URL_SESSION_ID || initialNavState.activeSessionId,
+  );
   const [availableHarnesses, setAvailableHarnesses] = useState<HarnessOption[]>([]);
   const [events, setEvents] = useState<StreamEventMessage[]>([]);
   const [streamingText, setStreamingText] = useState('');
@@ -466,6 +479,19 @@ export function App() {
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    savePersistedNavState({
+      mainView,
+      activeSessionId,
+      activeProjectId,
+      expandedProjectIds,
+    });
+  }, [mainView, activeSessionId, activeProjectId, expandedProjectIds]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -1126,10 +1152,12 @@ export function App() {
     });
     if (!initialDeepLinkDoneRef.current && INITIAL_URL_SESSION_ID) {
       initialDeepLinkDoneRef.current = true;
+      initialNavHydratedRef.current = true;
       const target = s.find((x) => x.id === INITIAL_URL_SESSION_ID);
       if (target) {
         setMainView('session');
         setActiveSessionId(target.id);
+        if (target.projectId) setActiveProjectId(target.projectId);
         subscribeToSession(client, target.id);
         if (target.isUnread) {
           void client
@@ -1137,6 +1165,30 @@ export function App() {
             .then((u) => setSessions((prev) => prev.map((x) => (x.id === u.id ? u : x))))
             .catch(() => {});
         }
+      }
+    } else if (!initialNavHydratedRef.current) {
+      initialNavHydratedRef.current = true;
+      const reconciled = reconcileRestoredNavState(
+        {
+          activeSessionId: activeSessionIdRef.current,
+          activeProjectId: activeProjectIdRef.current,
+        },
+        s,
+        projs,
+      );
+      if (reconciled.activeProjectId !== activeProjectIdRef.current) {
+        setActiveProjectId(reconciled.activeProjectId);
+      }
+      if (reconciled.activeSessionId !== activeSessionIdRef.current) {
+        setActiveSessionId(reconciled.activeSessionId);
+      }
+      if (reconciled.activeSessionId) {
+        if (reconciled.activeProjectId) {
+          setExpandedProjectIds((prev) =>
+            prev[reconciled.activeProjectId] ? prev : { ...prev, [reconciled.activeProjectId]: true },
+          );
+        }
+        subscribeToSession(client, reconciled.activeSessionId);
       }
     }
     if (appCfg.sandboxOrigin) setSandboxOrigin(appCfg.sandboxOrigin);
@@ -1177,12 +1229,14 @@ export function App() {
       onStateChange: setWsState,
     });
     clientRef.current = client;
-    if (activeSessionId) {
-      subscribeToSession(client, activeSessionId);
-    }
     client
       .connect()
-      .then(() => refreshMetadata(client))
+      .then(() => {
+        if (initialNavHydratedRef.current && activeSessionIdRef.current) {
+          subscribeToSession(client, activeSessionIdRef.current);
+        }
+        return refreshMetadata(client);
+      })
       .catch(() => {});
   };
 
@@ -1541,88 +1595,64 @@ export function App() {
     showToast(`已删除会话「${s.title}」`);
   };
 
-  const handleCreateProjectFromWizard = async (preferredMode: 'workflow' | 'orca') => {
-    if (!clientRef.current || wsState !== 'connected') return;
-    setWizardBusy(true);
+  const handleCreateProjectFromModal = async (payload: NewProjectSubmitPayload) => {
+    if (!clientRef.current || wsState !== 'connected') {
+      setNewProjectError('尚未连接到本机服务，请稍后重试。');
+      return;
+    }
+    setNewProjectBusy(true);
+    setNewProjectError(null);
     try {
-      const trimmedName = newProjectName.trim();
       let proj: ProjectSummary;
-      if (newProjectTab === 'git_repo') {
-        const repoUrl = newProjectRepoUrl.trim();
-        if (!repoUrl) {
-          showToast('请先填写 Git 仓库地址');
-          setWizardStep(1);
-          return;
-        }
+      if (payload.sourceKind === 'git_repo') {
         proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
-          ...(trimmedName ? { name: trimmedName } : {}),
           sourceKind: 'git_repo',
-          repoUrl,
-          defaultBranch: newProjectBranch.trim() || 'main',
-          defaultDriver: newProjectDriver,
-          preferredMode,
-          deploymentTarget: newProjectDeployment,
+          name: payload.name,
+          repoUrl: payload.repoUrl,
+          ...(payload.parentDir ? { parentDir: payload.parentDir } : {}),
+          cloneNow: true,
+          ...(payload.shallow ? { shallow: true } : {}),
+          isMuted: payload.isMuted,
         });
       } else {
-        const p = newProjectPath.trim();
-        const isExplicitDir = Boolean(p && p !== '.');
+        const isExplicitDir = Boolean(payload.rootPath && payload.rootPath !== '.');
         proj = await clientRef.current.rpc<ProjectSummary>('workspace-node.registerProject', {
-          ...(trimmedName ? { name: trimmedName } : {}),
           sourceKind: 'local_dir',
-          ...(isExplicitDir ? { rootPath: p } : { createUnderDefaultRoot: true }),
-          ...(newProjectRepoUrl.trim() ? { repoUrl: newProjectRepoUrl.trim() } : {}),
-          ...(newProjectBranch.trim() ? { defaultBranch: newProjectBranch.trim() } : {}),
-          defaultDriver: newProjectDriver,
-          preferredMode,
-          deploymentTarget: newProjectDeployment,
+          name: payload.name,
+          ...(isExplicitDir ? { rootPath: payload.rootPath } : { createUnderDefaultRoot: true }),
+          isMuted: payload.isMuted,
         });
       }
+
       // Automatically initialize the shared Project LLM Wiki index so all agents share one living KB
       await clientRef.current
         .rpc('knowledge-memory.wikiEnsureIndex', { projectId: proj.id, projectName: proj.name })
         .catch(() => {});
 
-      // Auto-create the single Project Control Session that manages all SOP runs & node telemetry for this project
-      const controlSes = await clientRef.current
-        .rpc<SessionSummary>('session-runtime.createSession', {
-          title: `${proj.name} · 项目主控`,
-          harness: 'pi',
-          modelGroup: routes[0]?.group ?? 'standard',
-          workingDir: proj.rootPath || '.',
-          permissionMode: 'workspace-write',
-          projectId: proj.id,
-          sessionKind: 'project_control',
-        })
-        .catch(() => null);
-      if (controlSes) {
-        setSessions((prev) => [controlSes, ...prev.filter((x) => x.id !== controlSes.id)]);
-        setActiveSessionId(controlSes.id);
-      }
-
       setProjects((prev) => [proj, ...prev.filter((x) => x.id !== proj.id)]);
       setActiveProjectId(proj.id);
       setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: true }));
+      setNewProjectDraftMode(false);
       setNewProjectName('');
-      setNewProjectPath('');
-      setNewProjectRepoUrl('');
-      setNewProjectBranch('main');
-      setNewProjectDeployment('local');
-      setWizardStep(1);
+      setDraftProjectDir('');
       setAddingProject(false);
+      setMainView('session');
+      setActiveSessionId('');
+      unsubRef.current?.();
+      setEvents([]);
+      setStreamingText('');
+      setStreamingThinking('');
+      setActiveTools([]);
 
-      if (preferredMode === 'workflow') {
-        setWorkflowWorkbenchTab('designer');
-        setMainView('flows');
-        showToast(`已创建项目「${proj.name}」，已就绪项目主控会话与 LLM Wiki`);
-      } else {
-        setMainView('session');
-        setPendingOrcaMode(true);
-        showToast(`已创建项目「${proj.name}」并开启 Orca 协同模式，直接输入目标即可启动`);
-      }
+      showToast(
+        payload.sourceKind === 'git_repo'
+          ? `已克隆并创建项目「${proj.name}」`
+          : `已创建项目「${proj.name}」`,
+      );
     } catch (err) {
-      window.alert(`创建项目失败：${err instanceof Error ? err.message : String(err)}`);
+      setNewProjectError(err instanceof Error ? err.message : String(err));
     } finally {
-      setWizardBusy(false);
+      setNewProjectBusy(false);
     }
   };
 
@@ -2185,7 +2215,10 @@ export function App() {
       await refreshMetadata(clientRef.current);
       if (activeSessionIdRef.current !== targetSessionId) {
         const finished = sessions.find((x) => x.id === targetSessionId);
-        if (!finished?.isMuted) {
+        const parentProject = finished?.projectId
+          ? projects.find((p) => p.id === finished.projectId)
+          : undefined;
+        if (!finished?.isMuted && !parentProject?.isMuted) {
           void patchSessionOrg(targetSessionId, { isUnread: true });
         }
       }
@@ -3089,7 +3122,6 @@ export function App() {
         data-desktop={desktopBridge ? 'true' : undefined}
         data-desktop-platform={desktopBoot?.runtime.platform}
       >
-        <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
         <SettingsView
           connected={wsState === 'connected'}
           initialSection={settingsInitialSection}
@@ -3125,6 +3157,7 @@ export function App() {
         <div className={`rk-toast${toastMsg ? ' show' : ''}`} role="status" aria-live="polite">
           {toastMsg}
         </div>
+        <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
       </div>
     );
   }
@@ -3136,7 +3169,6 @@ export function App() {
       data-desktop-platform={desktopBoot?.runtime.platform}
       data-rp-open={rpOpen && !isNoRightPanelView ? 'true' : undefined}
     >
-      <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
       {/* ================= LEFT SIDEBAR (Resizable 210..380px + 64px Mini Rail) ================= */}
       <aside
         className={`rk-sidebar${sbMini ? ' mini' : ''}${sbResizing ? ' resizing' : ''}`}
@@ -3418,15 +3450,8 @@ export function App() {
                   type="button"
                   className="rk-sb-sec-action"
                   onClick={() => {
-                    setNewProjectDraftMode(true);
-                    setNewProjectName('');
-                    setMainView('session');
-                    setActiveSessionId('');
-                    unsubRef.current?.();
-                    setEvents([]);
-                    setStreamingText('');
-                    setStreamingThinking('');
-                    setActiveTools([]);
+                    setNewProjectError(null);
+                    setAddingProject(true);
                   }}
                 >
                   + 新建项目
@@ -4337,12 +4362,8 @@ export function App() {
                   }
                 }}
                 onOpenNewProject={() => {
-                  setActiveProjectId('');
-                  setNewProjectDraftMode(true);
-                  setNewProjectName('');
-                  setDraftProjectDir('');
-                  setGitInspection(null);
-                  setSelectedBaseRef('');
+                  setNewProjectError(null);
+                  setAddingProject(true);
                 }}
                 gitInspection={gitInspection}
                 gitInspectLoading={gitInspectLoading}
@@ -5876,239 +5897,21 @@ export function App() {
         </div>
       )}
 
-      {/* ================= TWO-STEP NEW PROJECT WIZARD MODAL (B2.5) ================= */}
-      {addingProject && (
-        <div
-          className="rk-cmd-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="新建项目向导"
-          onClick={() => {
-            if (!wizardBusy) {
-              setAddingProject(false);
-              setWizardStep(1);
-            }
-          }}
-        >
-          <div className="rk-wizard-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="rk-approval-head">
-              <div>
-                <strong style={{ fontSize: 15 }}>
-                  新建项目 · 步骤 {wizardStep} / 2
-                </strong>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {wizardStep === 1
-                    ? '为项目命名、关联 Git 仓库并选择本地 / 云端就绪研发形态'
-                    : '选择该项目的协作方式：结构化 SOP 编排画布，或自由拆解的 Orca 协同'}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="rk-btn-ghost-sm"
-                onClick={() => {
-                  setAddingProject(false);
-                  setWizardStep(1);
-                }}
-              >
-                ×
-              </button>
-            </div>
-
-            {wizardStep === 1 ? (
-              <div className="rk-rp-stack" style={{ marginTop: 12 }}>
-                <label className="rk-wf-field-label">
-                  <span>项目名称</span>
-                  <input
-                    className="rk-field"
-                    placeholder="例如：电商结算中心 / 内部审批应用"
-                    value={newProjectName}
-                    onChange={(e) => setNewProjectName(e.target.value)}
-                    autoFocus
-                  />
-                </label>
-
-                <div className="rk-wf-field-label">
-                  <span>代码与目录来源</span>
-                  <div className="rk-new-ws-seg" role="tablist" aria-label="项目来源">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={newProjectTab === 'local_dir'}
-                      className={`rk-new-ws-opt${newProjectTab === 'local_dir' ? ' active' : ''}`}
-                      onClick={() => setNewProjectTab('local_dir')}
-                    >
-                      本地目录（可关联 Git）
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={newProjectTab === 'git_repo'}
-                      className={`rk-new-ws-opt${newProjectTab === 'git_repo' ? ' active' : ''}`}
-                      onClick={() => setNewProjectTab('git_repo')}
-                    >
-                      远端 Git 仓库
-                    </button>
-                  </div>
-                </div>
-
-                {newProjectTab === 'local_dir' && (
-                  <label className="rk-wf-field-label">
-                    <span>本地项目目录路径（留空自动在默认项目根目录创建独立文件夹并初始化 Git）</span>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <input
-                        className="rk-field font-mono"
-                        style={{ flex: 1 }}
-                        placeholder={
-                          defaultWorkspaceRoot
-                            ? `留空自动创建于 ${defaultWorkspaceRoot}/<项目名>`
-                            : '留空将在默认项目根目录自动创建'
-                        }
-                        value={newProjectPath}
-                        onChange={(e) => setNewProjectPath(e.target.value)}
-                      />
-                      {desktopBridge && (
-                        <button
-                          type="button"
-                          className="rk-btn-outline"
-                          onClick={() => {
-                            const fallbackDir =
-                              newProjectPath.trim() && newProjectPath.trim() !== '.'
-                                ? newProjectPath.trim()
-                                : defaultWorkspaceRoot || undefined;
-                            void desktopBridge
-                              .pickDirectory({
-                                title: '选择本地项目目录',
-                                ...(fallbackDir ? { defaultPath: fallbackDir } : {}),
-                              })
-                              .then((picked) => {
-                                if (picked) setNewProjectPath(picked);
-                              });
-                          }}
-                        >
-                          浏览目录…
-                        </button>
-                      )}
-                    </div>
-                  </label>
-                )}
-
-                <div className="rk-form-row">
-                  <label className="rk-wf-field-label" style={{ flex: 2 }}>
-                    <span>
-                      关联 Git 仓库地址{newProjectTab === 'local_dir' ? '（可选）' : '（必填）'}
-                    </span>
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="https://github.com/org/repo.git"
-                      value={newProjectRepoUrl}
-                      onChange={(e) => setNewProjectRepoUrl(e.target.value)}
-                    />
-                  </label>
-                  <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                    <span>默认分支</span>
-                    <input
-                      className="rk-field font-mono"
-                      placeholder="main"
-                      value={newProjectBranch}
-                      onChange={(e) => setNewProjectBranch(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                <div className="rk-form-row">
-                  <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                    <span>部署规划</span>
-                    <select
-                      className="rk-field"
-                      value={newProjectDeployment}
-                      onChange={(e) => setNewProjectDeployment(e.target.value as ProjectDeploymentTarget)}
-                    >
-                      <option value="local">本地单机研发（Solo）</option>
-                      <option value="cloud_ready">本地先研发 · 后期一键上云（含真人审批节点）</option>
-                    </select>
-                  </label>
-                  <label className="rk-wf-field-label" style={{ flex: 1 }}>
-                    <span>默认执行驱动</span>
-                    <select
-                      className="rk-field"
-                      value={newProjectDriver}
-                      onChange={(e) => setNewProjectDriver(e.target.value as WorkspaceDriverKind)}
-                    >
-                      <option value="local_worktree">本地 Worktree（推荐）</option>
-                      <option
-                        value="docker_sandbox"
-                        disabled={!driverCapabilities.find((c) => c.kind === 'docker_sandbox')?.available}
-                      >
-                        本机 Docker 容器沙箱
-                      </option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="rk-approval-head" style={{ marginTop: 8 }}>
-                  <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-                    创建后自动初始化本项目专属 LLM Wiki 与共享资产库
-                  </span>
-                  <button
-                    type="button"
-                    className="rk-btn-solid"
-                    disabled={newProjectTab === 'git_repo' && !newProjectRepoUrl.trim()}
-                    onClick={() => setWizardStep(2)}
-                  >
-                    下一步：选择协作模式 →
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="rk-rp-stack" style={{ marginTop: 12 }}>
-                <div className="rk-wizard-mode-grid">
-                  <button
-                    type="button"
-                    className="rk-wizard-mode-card recommended"
-                    disabled={wizardBusy}
-                    onClick={() => void handleCreateProjectFromWizard('workflow')}
-                  >
-                    <div className="rk-approval-head">
-                      <strong style={{ fontSize: 14 }}>SOP 编排流程（推荐）</strong>
-                      <span className="rk-pill-ok">画布 + 编排助手</span>
-                    </div>
-                    <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '6px 0 0', textAlign: 'left' }}>
-                      直接进入项目 Canvas 画布，右侧由系统编排助手对话生成节点与连线。每个节点绑定独立上下文的 AI 伙伴或真人审批伙伴，优先复用已有伙伴，跑通后保存发布。
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="rk-wizard-mode-card"
-                    disabled={wizardBusy}
-                    onClick={() => void handleCreateProjectFromWizard('orca')}
-                  >
-                    <div className="rk-approval-head">
-                      <strong style={{ fontSize: 14 }}>Orca 动态协同模式</strong>
-                      <span className="rk-pill">Lead + 并行 Worker</span>
-                    </div>
-                    <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '6px 0 0', textAlign: 'left' }}>
-                      适合探索性任务：直接描述你的目标，由主控 Agent 自动拆解子任务并调度多个并行 Worker 在隔离 Worktree 内协同实现，随时可再沉淀为 SOP。
-                    </p>
-                  </button>
-                </div>
-
-                <div className="rk-approval-head" style={{ marginTop: 8 }}>
-                  <button
-                    type="button"
-                    className="rk-btn-ghost-sm"
-                    disabled={wizardBusy}
-                    onClick={() => setWizardStep(1)}
-                  >
-                    ← 返回上一步
-                  </button>
-                  {wizardBusy && <span className="rk-pill">正在创建项目并初始化 LLM Wiki…</span>}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* ================= CINDY-ALIGNED NEW PROJECT MODAL ================= */}
+      <NewProjectModal
+        open={addingProject}
+        defaultProjectsDir={defaultWorkspaceRoot}
+        desktopBridge={desktopBridge}
+        busy={newProjectBusy}
+        error={newProjectError}
+        onClose={() => {
+          if (!newProjectBusy) {
+            setAddingProject(false);
+            setNewProjectError(null);
+          }
+        }}
+        onSubmit={handleCreateProjectFromModal}
+      />
 
       {/* ================= SAVE CHAT AGENT AS REUSABLE TEAMMATE MODAL ================= */}
       {saveTmOpen && (
@@ -6377,6 +6180,9 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* Mounted last in DOM so Blink DraggableRegion no-drag always wins over topbar drag regions on Windows */}
+      <WindowControls bridge={desktopBridge} {...(desktopBoot?.runtime.platform ? { platform: desktopBoot.runtime.platform } : {})} />
     </div>
   );
 }

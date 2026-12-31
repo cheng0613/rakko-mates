@@ -18,6 +18,7 @@ import {
   validateGitAskpassUrl,
 } from './index.js';
 import { startWorkspaceNodeServer } from './server.js';
+import { normalizeGitRepoUrl } from './workspace-driver.js';
 
 function makeCtx(): RequestContext {
   return {
@@ -686,6 +687,81 @@ describe('@rakko/service-workspace-node (M1-04 · WN-03..07 / SVC-05)', () => {
       ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
     } finally {
       await svc.close().catch(() => {});
+      fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('New Project Modal parity: supports parentDir shallow git clone, SSH URL validation, unique -2 suffixes, and initial isMuted', async () => {
+    // URL normalization allows HTTPS/SSH/SCP and blocks credentials or leading-dash option injection
+    expect(normalizeGitRepoUrl('git@github.com:owner/repo.git')).toBe('git@github.com:owner/repo.git');
+    expect(normalizeGitRepoUrl('ssh://git@gitlab.com/team/repo.git')).toBe('ssh://git@gitlab.com/team/repo.git');
+    expect(() => normalizeGitRepoUrl('ssh://git:pass@gitlab.com/team/repo.git')).toThrow();
+    expect(() => normalizeGitRepoUrl('--upload-pack=evil')).toThrow();
+
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'rakko-np-parity-'));
+    const dataDir = path.join(sandbox, 'appdata');
+    const projectsParent = path.join(sandbox, 'projects');
+    const originRepo = initTempGitRepo();
+    // Add a second commit so --depth 1 shallow clone can be verified cleanly via file:// URL
+    fs.writeFileSync(path.join(originRepo, 'CHANGELOG.md'), 'v2\n', 'utf8');
+    execFileSync('git', ['add', 'CHANGELOG.md'], { cwd: originRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'second commit'], { cwd: originRepo, stdio: 'ignore' });
+
+    const repo = new WorkspaceNodeRepository(':memory:');
+    const svc = createWorkspaceNodeService({
+      repository: repo,
+      worktreesRoot: path.join(dataDir, 'worktrees'),
+      dataDir,
+      defaultProjectsDir: projectsParent,
+    });
+    const ctx = makeCtx();
+
+    try {
+      // 1. Local auto-created project persists isMuted=true on initial registerProject
+      const mutedLocal = await svc.registerProject(ctx, {
+        sourceKind: 'local_dir',
+        name: 'Silent Project',
+        createUnderDefaultRoot: true,
+        isMuted: true,
+      });
+      expect(mutedLocal.isMuted).toBe(true);
+      expect(mutedLocal.rootPath.startsWith(projectsParent.replaceAll('\\', '/') + '/')).toBe(true);
+
+      // 2. Git repo import into explicit parentDir with shallow=true (--depth 1) & collision suffix (-2)
+      const fileRepoUrl = `file:///${originRepo.replaceAll('\\', '/').replace(/^\/+/, '')}`;
+      const cloned1 = await svc.registerProject(ctx, {
+        sourceKind: 'git_repo',
+        name: 'Imported App',
+        repoUrl: fileRepoUrl,
+        parentDir: projectsParent,
+        cloneNow: true,
+        shallow: true,
+        isMuted: true,
+      });
+      expect(cloned1.isMuted).toBe(true);
+      expect(cloned1.isGit).toBe(true);
+      expect(cloned1.rootPath).toBe(path.join(projectsParent, 'imported-app').replaceAll('\\', '/'));
+      const commitCount = Number(
+        execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: cloned1.rootPath, encoding: 'utf8' }).trim(),
+      );
+      expect(commitCount).toBe(1);
+
+      const cloned2 = await svc.registerProject(ctx, {
+        sourceKind: 'git_repo',
+        name: 'Imported App',
+        repoUrl: fileRepoUrl,
+        parentDir: projectsParent,
+        cloneNow: true,
+        shallow: false,
+      });
+      expect(cloned2.rootPath).toBe(path.join(projectsParent, 'imported-app-2').replaceAll('\\', '/'));
+      const fullCommitCount = Number(
+        execFileSync('git', ['rev-list', '--count', 'HEAD'], { cwd: cloned2.rootPath, encoding: 'utf8' }).trim(),
+      );
+      expect(fullCommitCount).toBe(2);
+    } finally {
+      await svc.close().catch(() => {});
+      fs.rmSync(originRepo, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
       fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });

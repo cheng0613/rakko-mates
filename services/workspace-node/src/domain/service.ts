@@ -78,6 +78,7 @@ export interface WorkspaceNodeServiceDeps {
 export interface RegisterProjectInput {
   sourceKind?: ProjectSourceKind;
   rootPath?: string;
+  parentDir?: string;
   repoUrl?: string;
   gitProviderId?: string;
   defaultBranch?: string;
@@ -88,8 +89,10 @@ export interface RegisterProjectInput {
   nodeId?: string;
   name?: string;
   cloneNow?: boolean;
+  shallow?: boolean;
   createUnderDefaultRoot?: boolean;
   autoGitInit?: boolean;
+  isMuted?: boolean;
 }
 
 export interface UpdateProjectInput {
@@ -254,7 +257,7 @@ function slugifyFolderName(raw: string | undefined, fallbackPrefix = 'project'):
   return cleaned || `${fallbackPrefix}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
-function allocateUniqueSubdir(parentDir: string, baseSlug: string): string {
+function allocateUniqueSubdirPath(parentDir: string, baseSlug: string): string {
   fs.mkdirSync(parentDir, { recursive: true });
   let candidate = path.join(parentDir, baseSlug);
   let idx = 2;
@@ -262,6 +265,11 @@ function allocateUniqueSubdir(parentDir: string, baseSlug: string): string {
     candidate = path.join(parentDir, `${baseSlug}-${idx}`);
     idx += 1;
   }
+  return candidate;
+}
+
+function allocateUniqueSubdir(parentDir: string, baseSlug: string): string {
+  const candidate = allocateUniqueSubdirPath(parentDir, baseSlug);
   fs.mkdirSync(candidate, { recursive: true });
   return candidate;
 }
@@ -610,24 +618,35 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
 
       if (sourceKind === 'git_repo') {
         const repoUrl = normalizeGitRepoUrl(input.repoUrl ?? '');
-        const cacheDir = input.rootPath?.trim()
-          ? path.resolve(input.rootPath.trim()).replaceAll('\\', '/')
-          : resolveGitRepoCachePath(worktreesRoot, repoUrl);
+        const inferredName =
+          repoUrl
+            .replace(/\.git$/i, '')
+            .split(/[\\/:]/)
+            .filter(Boolean)
+            .pop() || 'git-project';
+        let cacheDir: string;
+        if (input.rootPath?.trim()) {
+          const absRoot = path.resolve(input.rootPath.trim());
+          assertNotProtectedHostDir(absRoot, deps.dataDir, ctx.traceId);
+          cacheDir = absRoot.replaceAll('\\', '/');
+        } else if (input.parentDir?.trim()) {
+          const absParent = path.resolve(input.parentDir.trim());
+          assertNotProtectedHostDir(absParent, deps.dataDir, ctx.traceId);
+          const folderSlug = slugifyFolderName(input.name?.trim() || inferredName, 'repo');
+          cacheDir = allocateUniqueSubdirPath(absParent, folderSlug).replaceAll('\\', '/');
+        } else {
+          cacheDir = resolveGitRepoCachePath(worktreesRoot, repoUrl);
+        }
         let defaultBranch = input.defaultBranch?.trim() || 'main';
         if (input.cloneNow) {
           const cloned = ensureGitRepoCloned({
             repoUrl,
             cacheDir,
             ...(input.defaultBranch?.trim() ? { branch: input.defaultBranch.trim() } : {}),
+            ...(input.shallow ? { shallow: true } : {}),
           });
           defaultBranch = cloned.defaultBranch;
         }
-        const inferredName =
-          repoUrl
-            .replace(/\.git$/i, '')
-            .split(/[\\/]/)
-            .filter(Boolean)
-            .pop() || 'git-project';
         return repository.upsertProject({
           workspaceId: ctx.workspaceId,
           name: input.name?.trim() || inferredName,
@@ -642,6 +661,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
           deploymentTarget,
           isGit: true,
           defaultBranch,
+          ...(input.isMuted !== undefined ? { isMuted: input.isMuted } : {}),
         });
       }
 
@@ -683,6 +703,7 @@ export function createWorkspaceNodeService(deps: WorkspaceNodeServiceDeps): Work
         deploymentTarget,
         isGit: probe.isGit || Boolean(optionalRepoUrl),
         ...(defaultBranch ? { defaultBranch } : {}),
+        ...(input.isMuted !== undefined ? { isMuted: input.isMuted } : {}),
       });
     },
 

@@ -228,14 +228,15 @@ export class WorkspaceNodeRepository {
     const nodeId = input.nodeId ?? 'local';
     const defaultDriver: WorkspaceDriverKind = input.defaultDriver ?? 'local_worktree';
     const deploymentTarget: ProjectDeploymentTarget = input.deploymentTarget ?? 'local';
+    const hasMuted = input.isMuted !== undefined;
     this.db
       .prepare(
         `INSERT INTO wn_projects(
            id, workspace_id, name, source_kind, node_id, root_path, repo_url, git_provider_id,
            default_driver, preferred_mode, default_workflow_slug, deployment_target,
-           is_git, default_branch, created_at_ms, updated_at_ms
+           is_git, default_branch, is_muted, created_at_ms, updated_at_ms
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id, root_path) DO UPDATE SET
            name = excluded.name,
            source_kind = excluded.source_kind,
@@ -248,6 +249,7 @@ export class WorkspaceNodeRepository {
            deployment_target = excluded.deployment_target,
            is_git = excluded.is_git,
            default_branch = excluded.default_branch,
+           is_muted = CASE WHEN ? = 1 THEN excluded.is_muted ELSE wn_projects.is_muted END,
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(
@@ -265,8 +267,10 @@ export class WorkspaceNodeRepository {
         deploymentTarget,
         input.isGit ? 1 : 0,
         input.defaultBranch ?? null,
+        input.isMuted ? 1 : 0,
         now,
         now,
+        hasMuted ? 1 : 0,
       );
     return this.listProjects(input.workspaceId).find((p) => p.rootPath === input.rootPath)!;
   }
