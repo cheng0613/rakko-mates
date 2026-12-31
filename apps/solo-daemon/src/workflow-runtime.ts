@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { RakkoError, type ExternalWikiRef, type RuntimeKind } from '@rakko/contracts';
 import type { AppHostingService } from '@rakko/service-app-hosting';
+import type { CuaSandboxService } from '@rakko/service-cua-sandbox';
 import type { IdentityTeamService } from '@rakko/service-identity-team';
 import type { KnowledgeMemoryService } from '@rakko/service-knowledge-memory';
 import type { ModelGatewayService } from '@rakko/service-model-gateway';
@@ -17,6 +18,7 @@ export interface WorkflowRuntimeWiringDeps {
   sessionRuntime: SessionRuntimeService;
   orcaCoordinator: OrcaCoordinatorService;
   appHosting: AppHostingService;
+  cuaSandbox?: CuaSandboxService;
   getSandboxOrigin: () => string | undefined;
   getBaseUrl: () => string;
 }
@@ -36,6 +38,7 @@ export function createWorkflowRuntimeHooks(
     sessionRuntime,
     orcaCoordinator,
     appHosting,
+    cuaSandbox,
     getSandboxOrigin,
     getBaseUrl,
   } = deps;
@@ -472,5 +475,57 @@ export function createWorkflowRuntimeHooks(
         collectedAtMs: Date.now(),
       };
     },
+    ...(cuaSandbox
+      ? {
+          runCuaAction: async (ctx, input) => {
+            const targetUrl = input.url ?? getSandboxOrigin() ?? getBaseUrl();
+            const res = await cuaSandbox.runAcceptanceCheck(ctx, {
+              url: targetUrl,
+              runId: input.runId,
+              nodeId: input.nodeId,
+              prompt: input.prompt,
+              ...(input.steps ? { steps: input.steps } : {}),
+              ...(input.checks ? { checks: input.checks } : {}),
+              ...(input.captureScreenshot !== undefined ? { includeScreenshot: input.captureScreenshot } : {}),
+            });
+            const previewAssetUris: string[] = [];
+            const screenshots: string[] = [];
+            for (let i = 0; i < res.screenshots.length; i++) {
+              const shot = res.screenshots[i]!;
+              const ext = shot.mimeType === 'image/jpeg' ? 'jpg' : 'png';
+              if (input.projectId) {
+                try {
+                  const stored = await knowledgeMemory.assetPut(ctx, {
+                    projectId: input.projectId,
+                    name: `cua-${input.nodeId}-${i + 1}.${ext}`,
+                    kind: 'image',
+                    mimeType: shot.mimeType,
+                    dataBase64: shot.dataBase64,
+                    sourceRunId: input.runId,
+                    sourceNodeId: input.nodeId,
+                    tags: ['cua', 'acceptance-screenshot'],
+                  });
+                  previewAssetUris.push(stored.uri);
+                  screenshots.push(stored.uri);
+                  continue;
+                } catch {
+                  // Fallback to data URL below
+                }
+              }
+              screenshots.push(`data:${shot.mimeType};base64,${shot.dataBase64}`);
+            }
+            return {
+              status: res.passed ? 'passed' : 'failed',
+              passed: res.passed,
+              checks: res.checks,
+              failedChecks: res.failedChecks,
+              screenshots,
+              previewAssetUris,
+              report: res.report,
+              extractedData: res.extractedData,
+            };
+          },
+        }
+      : {}),
   };
 }

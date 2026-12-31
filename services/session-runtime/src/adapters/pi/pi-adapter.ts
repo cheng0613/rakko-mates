@@ -36,6 +36,7 @@ export default function (pi: ExtensionAPI) {
   const orcaUrl = process.env.RAKKO_ORCA_URL;
   const orcaRole = process.env.RAKKO_ORCA_ROLE ?? "";
   const copilotUrl = process.env.RAKKO_COPILOT_URL;
+  const cuaUrl = process.env.RAKKO_CUA_URL;
   const appendixPath = process.env.RAKKO_SYSTEM_APPENDIX_PATH;
 
   if (proxyUrl) {
@@ -1186,6 +1187,178 @@ export default function (pi: ExtensionAPI) {
       "/workflow/test-run",
     );
   }
+
+  // Stage B3-01: Lightweight browser_cdp CUA verification tools (Host Authority binds cuaSessionId by session token)
+  if (cuaUrl && typeof (pi as any).registerTool === "function") {
+    const callCua = async (toolName: string, body: Record<string, unknown>) => {
+      const resp = await fetch(cuaUrl + "/" + toolName, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-rakko-session-token": sessionToken,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as { ok: boolean; result?: unknown; error?: { code?: string; message?: string } };
+      if (!resp.ok || !json.ok) {
+        const code = json.error && json.error.code ? "[" + json.error.code + "] " : "";
+        throw new Error(code + ((json.error && json.error.message) || ("CUA error HTTP " + resp.status)));
+      }
+      return json.result;
+    };
+
+    const registerCuaTool = (name: string, description: string, parameters: Record<string, unknown>) => {
+      (pi as any).registerTool({
+        name,
+        label: name,
+        description,
+        promptSnippet: name + ": DOM-first browser_cdp verification — call cua_observe first to obtain fresh snapshotId and #eN elementRef.",
+        parameters,
+        async execute(_id: string, params: Record<string, unknown>) {
+          const result = await callCua(name, params ?? {});
+          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+        },
+      });
+    };
+
+    registerCuaTool(
+      "cua_observe",
+      "Observe the current browser_cdp page (DOM elements with #eN refs, logical bounds, fresh snapshotId, and optional screenshot). Pass url on first call to open a page.",
+      {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          includeDomTree: { type: "boolean" },
+          includeScreenshot: { type: "boolean" },
+          screenshotFormat: { type: "string", enum: ["png", "jpeg"] },
+        },
+      },
+    );
+    registerCuaTool(
+      "cua_click",
+      "Click an element by #eN elementRef (preferred) or logical (x,y) coordinates using a fresh snapshotId.",
+      {
+        type: "object",
+        properties: {
+          snapshotId: { type: "string" },
+          elementRef: { type: "string" },
+          x: { type: "number" },
+          y: { type: "number" },
+          button: { type: "string", enum: ["left", "right", "middle"] },
+          count: { type: "number" },
+        },
+        required: ["snapshotId"],
+      },
+    );
+    registerCuaTool(
+      "cua_type",
+      "Type text (or host secretRef) into the focused or elementRef input using a fresh snapshotId.",
+      {
+        type: "object",
+        properties: {
+          snapshotId: { type: "string" },
+          elementRef: { type: "string" },
+          text: { type: "string" },
+          secretRef: { type: "string" },
+          clearFirst: { type: "boolean" },
+          pressEnter: { type: "boolean" },
+        },
+        required: ["snapshotId"],
+      },
+    );
+    registerCuaTool(
+      "cua_hotkey",
+      "Press a keyboard shortcut chord (e.g. [\\"Control\\", \\"a\\"]) using a fresh snapshotId.",
+      {
+        type: "object",
+        properties: {
+          snapshotId: { type: "string" },
+          keys: { type: "array", items: { type: "string" } },
+        },
+        required: ["snapshotId", "keys"],
+      },
+    );
+    registerCuaTool(
+      "cua_scroll",
+      "Scroll the browser viewport by deltaX/deltaY at an optional logical (x,y) point.",
+      {
+        type: "object",
+        properties: {
+          snapshotId: { type: "string" },
+          x: { type: "number" },
+          y: { type: "number" },
+          deltaX: { type: "number" },
+          deltaY: { type: "number" },
+        },
+        required: ["snapshotId", "deltaX", "deltaY"],
+      },
+    );
+    registerCuaTool(
+      "cua_drag",
+      "Drag from logical point {x,y} to logical point {x,y} using a fresh snapshotId.",
+      {
+        type: "object",
+        properties: {
+          snapshotId: { type: "string" },
+          from: { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"] },
+          to: { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"] },
+        },
+        required: ["snapshotId", "from", "to"],
+      },
+    );
+    registerCuaTool(
+      "cua_open_url",
+      "Navigate the browser_cdp page to an allowed http/https URL.",
+      {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          waitUntil: { type: "string", enum: ["load", "networkidle"] },
+        },
+        required: ["url"],
+      },
+    );
+    registerCuaTool(
+      "cua_wait",
+      "Wait up to 10000ms for page transitions (never increments stuck-loop counter).",
+      {
+        type: "object",
+        properties: { ms: { type: "number" } },
+        required: ["ms"],
+      },
+    );
+    registerCuaTool(
+      "cua_assert",
+      "Run deterministic DOM/page acceptance checks (element_exists, element_visible, text_contains, url_matches, title_contains, element_value) on the current or target URL.",
+      {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          steps: { type: "array", items: { type: "object" } },
+          checks: { type: "array", items: { type: "object" } },
+          includeScreenshot: { type: "boolean" },
+        },
+        required: ["checks"],
+      },
+    );
+    registerCuaTool(
+      "cua_request_human_takeover",
+      "Pause automation and hand control to a human operator (captcha | login | sensitive_action | stalled).",
+      {
+        type: "object",
+        properties: {
+          category: { type: "string", enum: ["captcha", "login", "sensitive_action", "stalled"] },
+          reason: { type: "string" },
+        },
+        required: ["category", "reason"],
+      },
+    );
+    registerCuaTool(
+      "cua_close",
+      "Close and release the active browser_cdp session.",
+      { type: "object", properties: {} },
+    );
+  }
 }
 `;
 }
@@ -1287,6 +1460,7 @@ export class PiAdapter implements AgentAdapter {
       if (input.orcaEndpointUrl) dockerArgs.push('-e', `RAKKO_ORCA_URL=${input.orcaEndpointUrl}`);
       if (input.orcaRole) dockerArgs.push('-e', `RAKKO_ORCA_ROLE=${input.orcaRole}`);
       if (input.copilotEndpointUrl) dockerArgs.push('-e', `RAKKO_COPILOT_URL=${input.copilotEndpointUrl}`);
+      if (input.cuaEndpointUrl) dockerArgs.push('-e', `RAKKO_CUA_URL=${input.cuaEndpointUrl}`);
       if (cAppendixPath) dockerArgs.push('-e', `RAKKO_SYSTEM_APPENDIX_PATH=${cAppendixPath}`);
       if (input.reasoningEffort) dockerArgs.push('-e', `RAKKO_REASONING_EFFORT=${input.reasoningEffort}`);
 
@@ -1346,6 +1520,9 @@ export class PiAdapter implements AgentAdapter {
       }
       if (input.copilotEndpointUrl) {
         childEnv.RAKKO_COPILOT_URL = input.copilotEndpointUrl;
+      }
+      if (input.cuaEndpointUrl) {
+        childEnv.RAKKO_CUA_URL = input.cuaEndpointUrl;
       }
       if (hostAppendixPath) {
         childEnv.RAKKO_SYSTEM_APPENDIX_PATH = hostAppendixPath;

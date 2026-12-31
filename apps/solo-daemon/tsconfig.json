@@ -11,6 +11,7 @@
     { "path": "../../packages/service-kit" },
     { "path": "../../packages/ui-host-sdk" },
     { "path": "../../services/app-hosting" },
+    { "path": "../../services/cua-sandbox" },
     { "path": "../../services/identity-team" },
     { "path": "../../services/knowledge-memory" },
     { "path": "../../services/model-gateway" },

@@ -154,6 +154,7 @@ export interface RuntimeSessionBindings {
   orcaEndpointUrl?: string;
   orcaRole?: 'lead' | 'worker';
   copilotEndpointUrl?: string;
+  cuaEndpointUrl?: string;
   dockerSandbox?: DockerSandboxExecConfig;
 }
 
@@ -553,6 +554,7 @@ export function createSessionRuntimeService(deps: SessionRuntimeServiceDeps): Se
       ...(bindings.orcaEndpointUrl ? { orcaEndpointUrl: bindings.orcaEndpointUrl } : {}),
       ...(bindings.orcaRole ? { orcaRole: bindings.orcaRole } : {}),
       ...(bindings.copilotEndpointUrl ? { copilotEndpointUrl: bindings.copilotEndpointUrl } : {}),
+      ...(bindings.cuaEndpointUrl ? { cuaEndpointUrl: bindings.cuaEndpointUrl } : {}),
       ...(bindings.dockerSandbox ? { dockerSandbox: bindings.dockerSandbox } : {}),
     });
     activeHandles.set(session.id, {

@@ -114,7 +114,9 @@ export function isContainerCallbackRequest(
     req.method === 'POST' &&
     typeof req.headers['x-rakko-session-token'] === 'string' &&
     req.headers['x-rakko-session-token'].length > 0 &&
-    (CONTAINER_CALLBACK_PATHS.has(pathnameOnly) || pathnameOnly.startsWith('/api/orca/'))
+    (CONTAINER_CALLBACK_PATHS.has(pathnameOnly) ||
+      pathnameOnly.startsWith('/api/orca/') ||
+      pathnameOnly.startsWith('/api/cua/'))
   );
 }
 

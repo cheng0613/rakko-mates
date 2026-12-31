@@ -11,6 +11,7 @@ import {
   type StreamChannel,
 } from '@rakko/contracts';
 import type { InProcessTransport, StructuredLogger } from '@rakko/service-kit';
+import type { CuaSandboxService } from '@rakko/service-cua-sandbox';
 import type { OrcaCoordinatorService } from '@rakko/service-orca-coordinator';
 import type { WorkflowOrchestratorService } from '@rakko/service-workflow-orchestrator';
 import type { WorkspaceNodeService } from '@rakko/service-workspace-node';
@@ -29,6 +30,7 @@ export interface WsAttachDeps {
   workspaceNode: WorkspaceNodeService;
   orcaCoordinator: OrcaCoordinatorService;
   workflowOrchestrator: WorkflowOrchestratorService;
+  cuaSandbox?: CuaSandboxService;
   logger: StructuredLogger;
   localAccessToken: string;
   allowedOrigins?: string[];
@@ -40,6 +42,7 @@ export interface WsHub {
   emitEphemeralSessionDelta(sessionId: string, data: unknown): void;
   emitOrcaTeamEvent(teamId: string, topic: string, data: unknown): void;
   emitWorkflowRunEvent(runId: string, topic: string, data: unknown): void;
+  emitCuaSessionEvent(cuaSessionId: string, topic: string, data: unknown): void;
   attach(server: http.Server, deps: WsAttachDeps): void;
   close(): Promise<void>;
 }
@@ -119,6 +122,21 @@ export function createWsHub(): WsHub {
     }
   };
 
+  const emitCuaSessionEvent = (cuaSessionId: string, topic: string, data: unknown) => {
+    for (const [ws, subs] of clientSubs) {
+      for (const [subscriptionId, channel] of subs) {
+        if (channel.kind === 'cua_session' && channel.cuaSessionId === cuaSessionId) {
+          sendFrame(ws, {
+            type: 'stream.event',
+            subscriptionId,
+            topic,
+            data,
+          });
+        }
+      }
+    }
+  };
+
   const attach = (server: http.Server, deps: WsAttachDeps) => {
     const {
       db,
@@ -126,6 +144,7 @@ export function createWsHub(): WsHub {
       workspaceNode,
       orcaCoordinator,
       workflowOrchestrator,
+      cuaSandbox,
       logger,
       localAccessToken,
       allowedOrigins,
@@ -241,6 +260,20 @@ export function createWsHub(): WsHub {
                 type: 'stream.event',
                 subscriptionId: frame.subscriptionId,
                 topic: 'workflow.run.updated',
+                data: snap,
+              });
+            }
+          } else if (frame.channel.kind === 'cua_session' && cuaSandbox) {
+            const snap = await cuaSandbox
+              .getSession(db.createRequestContext(`tr_sub_${Date.now()}`), {
+                cuaSessionId: frame.channel.cuaSessionId,
+              })
+              .catch(() => null);
+            if (snap) {
+              sendFrame(ws, {
+                type: 'stream.event',
+                subscriptionId: frame.subscriptionId,
+                topic: 'cua.session.snapshot',
                 data: snap,
               });
             }
@@ -368,6 +401,7 @@ export function createWsHub(): WsHub {
     emitEphemeralSessionDelta,
     emitOrcaTeamEvent,
     emitWorkflowRunEvent,
+    emitCuaSessionEvent,
     attach,
     close,
   };
