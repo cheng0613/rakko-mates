@@ -1,6 +1,6 @@
 # AGENTS.md — `rakko-mates` 工程协作宪法
 
-> **文档版本**：`v1.4` · **更新日期**：`2026-12-31` · **架构基线**：[docs/architecture.md](docs/architecture.md)（`v4.3`）· [ADR-0002](docs/adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) · [ADR-0004](docs/adr/0004-electron-thin-desktop-shell-and-bridge.md)  
+> **文档版本**：`v1.5` · **更新日期**：`2026-12-31` · **架构基线**：[docs/architecture.md](docs/architecture.md)（`v4.4`）· [ADR-0002](docs/adr/0002-dual-mode-workspace-desktop-and-loopforge-roadmap.md) · [ADR-0004](docs/adr/0004-electron-thin-desktop-shell-and-bridge.md)  
 > 本文件是所有开发者与 AI 编码会话在 `rakko-mates` 仓库内工作的**强制前置约束**。动手改代码或写方案前，先对照本文件守住架构红线与执行规矩，再按第 6 节路由表按需读取对应 `docs/specs/xx.md`。
 
 ---
@@ -11,10 +11,10 @@
 - **架构形态**：**全栈垂直可拆解模块化单体（Full-Stack Extractable Modular Monolith）**——合起来是单机零配置全功能平台（`apps/solo-daemon` + `apps/web` + `apps/desktop` Electron 薄壳），拆开来每个核心域既是可独立部署的微服务（9 个 `services/*`），也能配极薄壳（`apps/standalone-shell`）独立打包成单品应用（7 个 `packages/ui-*`）。
 - **四阶段发布路线（对齐 ADR-0002 ~ ADR-0004）**：
   - **Stage A（已完成 · 企业级 Pi 内核 + 双模工作区 + Module 2 收口 + 轻量生态核）**：P0 断点（真多模态、`ask_user_question_async`、Pi 路径与 `AGENTS.md` 自动注入、审批持久化与重启对账、聊天内嵌应用预览卡、`rakko.ai.stream`/BYOK）+ 双模工作区骨架（`local_dir`/`git_repo` × `local_worktree`/`docker_sandbox` + 沙箱内外分层审批）+ Pi 深度控制力（Auto-Compaction/台账、Turn Queue/Steer、Checkpoint、运维 CLI）+ 轻量 `knowledge-memory`（External MCP + Skills + User/Project 记忆）。
-  - **Stage B（B0–B2.10 + Wave 1–2 已完成 · 当前推进 B3）**：项目资产中枢与 3 层 LLM Wiki / 原生图谱 / 多空间总书房（`packages/ui-knowledge`）+ `orca-coordinator` + `ui-orca` + `workflow-orchestrator`（含子流程/Overlay/Flow Copilot）+ Wave 1 安全加固 + Wave 2 架构瘦身（`packages/ui-settings-team`、拆解 `knowledge-memory`/`solo-daemon`、Biome 门禁）已落地；待完成 **B3（轻量 `browser_cdp` + `apps/standalone-shell` 首次真拆单品验真 `UX-08`）**。
+  - **Stage B（已完成 · 含 Wave 1–2 与 B3）**：项目资产中枢与 3 层 LLM Wiki / 原生图谱 / 多空间总书房（`packages/ui-knowledge`）+ `orca-coordinator` + `ui-orca` + `workflow-orchestrator`（含子流程/Overlay/Flow Copilot）+ Wave 1 安全加固 + Wave 2 架构瘦身（`packages/ui-settings-team`、拆解 `knowledge-memory`/`solo-daemon`、Biome 门禁）+ **B3（第 9 自治服务 `services/cua-sandbox` 轻量 `browser_cdp` + `apps/standalone-shell` 三单品真拆隔离壳 `UX-08`）**全部落地。
   - **Stage C（已完成 · 正式原生桌面客户端）**：`apps/desktop`（Electron 薄壳 + `DesktopBridge`，内置受管 Node+Pi、托盘/原生选目录/通知/DPAPI·Keychain 免 Token 鉴权、存储空间与项目内 `.rakko-worktrees/`、本机 Solo ↔ 云端团队一键切换）。
-  - **Stage D（待启动 · 云端团队分布式与重型扩展）**：Better Auth 5 级 RBAC + PostgreSQL（Schema-per-Service）+ NATS JetStream + `api-gateway` + `node-agent`（`lan_direct` / `member_shared` / Outbound WSS / SSH）+ 企业 IM 渠道 + 按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter`（`dify_app`）与重型桌面 CUA（noVNC）。
-  - 详见 [docs/TODO.md](docs/TODO.md)（`v3.3`）与 [docs/specs/12-mvp-cutline-and-testing.md](docs/specs/12-mvp-cutline-and-testing.md)（`v2.2`）。
+  - **Stage D（下一阶段 · 云端团队分布式与重型扩展）**：Better Auth 5 级 RBAC + PostgreSQL（Schema-per-Service）+ NATS JetStream + `api-gateway` + `node-agent`（`lan_direct` / `member_shared` / Outbound WSS / SSH）+ 企业 IM 渠道 + 按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter`（`dify_app`）与重型桌面 CUA（noVNC）。
+  - 详见 [docs/TODO.md](docs/TODO.md)（`v3.4`）与 [docs/specs/12-mvp-cutline-and-testing.md](docs/specs/12-mvp-cutline-and-testing.md)（`v2.2`）。
 
 ---
 
@@ -58,7 +58,7 @@
 | --- | --- | --- | --- |
 | **已完成基线** | **M0 + M1 + M3-03 + M4-03** | Monorepo 底座、`identity-team(Solo)`、`model-gateway`、`workspace-node`、`session-runtime`（Pi + 多 Harness/Handover）、`ui-session`、`app-hosting` + `app-sdk` + `ui-app-hosting`（含 Space/Git 同步）与 Cindy 双主题 UI 刷新 | `pnpm check:arch` / `check:licenses` / `tsc -b` / `vitest` 全绿 |
 | **Stage A · 企业级 Pi 内核与双模工作区** *(已完成)* | **A1 ~ A4** | ① **A1（双模工作区底座）**：`local_dir`/`git_repo` × `local_worktree`/`docker_sandbox` + 沙箱内外分层审批；<br>② **A2（P0 断点收口）**：真多模态、`ask_user_question_async`、Pi 路径/`AGENTS.md`、审批持久化、Module 2 预览卡/`ai.stream`/BYOK；<br>③ **A3（Pi 深度控制力）**：Auto-Compaction + 工作台账、Turn Queue + Steer、Checkpoint 回滚、FTS5 搜索与 `backup/restore/doctor` CLI；<br>④ **A4（轻量生态核）**：`knowledge-memory`（External MCP + Skills + User/Project 长期记忆） | `RT-01 ~ RT-09`、`WN-03 ~ WN-07`、`APP-01 ~ APP-11`、`KM-01 / KM-02 / KM-04 / KM-05`、`SEC-03 / SEC-05` 全绿 |
-| **Stage B · 项目资产/Wiki + Orca + LoopForge SOP + Wave 2** *(当前推进：B3)* | **B0 ~ B2.10 + Wave 2 *(已完成)* + B3** | ① **B0–B2.10 + Wave 1–2（已完成）**：项目资产与 3 层 LLM Wiki / 原生图谱 / 多空间总书房（`ui-knowledge`）+ `ui-settings-team` + Cindy 对齐版 Pi Orca（`ui-orca`）+ LoopForge SOP 引擎（`ui-workflow`、子流程、Overlay、Flow Copilot、Scheduler）+ Wave 1 安全加固 + Wave 2 架构瘦身与 Biome 静态门禁；<br>② **B3（待做）**：轻量 `browser_cdp` 验收驱动 + **`apps/standalone-shell` 首次真拆单品验真** | `WT-01 ~ WT-05`、`CT-01 ~ CT-10`、`KM-03/06/07`、`SVC-05 ~ SVC-08`、**`UX-08`（单品独立打包）**、`UX-02`（4 Worker ≥ 55 FPS）全绿 |
+| **Stage B · 项目资产/Wiki + Orca + LoopForge SOP + Wave 2 + B3** *(已完成)* | **B0 ~ B3 + Wave 1–2** | ① **B0–B2.10 + Wave 1–2**：项目资产与 3 层 LLM Wiki / 原生图谱 / 多空间总书房（`ui-knowledge`）+ `ui-settings-team` + Cindy 对齐版 Pi Orca（`ui-orca`）+ LoopForge SOP 引擎（`ui-workflow`、子流程、Overlay、Flow Copilot、Scheduler）+ Wave 1 安全加固 + Wave 2 架构瘦身与 Biome 静态门禁；<br>② **B3**：第 9 自治服务 `services/cua-sandbox` 轻量 `browser_cdp`（11 项 Pi `cua_*` 工具 + Workflow `cua_action`）+ `apps/standalone-shell` 三单品隔离打包验真 | `WT-01 ~ WT-05`、`CT-01 ~ CT-10`、`CUA-01 ~ CUA-08`、`KM-03/06/07`、`SVC-05 ~ SVC-08`、**`UX-08`（单品独立打包）**、`UX-02` 全绿 |
 | **Stage C · 正式原生桌面客户端** *(已完成)* | **C1 ~ C2** | 已落地 `apps/desktop`（Electron 薄壳 + `DesktopBridge`，内置受管 Node+Pi）：托盘、原生选目录、OS 通知、DPAPI/Keychain 免 Token 鉴权、全局快捷键、存储空间管理、项目内 `.rakko-worktrees/` 与**本机 Solo ↔ 云端团队双模切换** | Windows 11 / macOS 安装包配置就绪、零明文密钥泄露、本地/云端切换无感 |
 | **Stage D · 云端团队分布式与重型扩展** | **D1 ~ D6** *(原 M5+)* | 仅替换基础设施与装配壳：`SQLite → PG Schema-per-Service`、`InProcess → HttpRpc`、`InMemory → NATS JetStream`、`api-gateway + node-agent`、Better Auth 5 级 RBAC、`lan_direct / member_shared / SSH`、企业 IM 渠道；按需补齐重型文档知识库（`pgvector`）、可选 `DifyWorkflowAdapter` 与重型桌面 CUA（noVNC） | 零业务域代码重写完成独立微服务部署；`WN-01 ~ WN-09`、`WT-06 ~ WT-11`、`CUA-01 ~ CUA-08`、`SEC-01 ~ SEC-09` 与双库集成测试全绿 |
 
@@ -137,6 +137,7 @@
 
 | 版本 | 日期 | 变更摘要 |
 | --- | --- | --- |
+| `v1.5` | `2026-12-31` | 同步 Stage B3 已完成（全部 9/9 自治服务含 `cua-sandbox` + `apps/standalone-shell` 三单品真拆验真），对齐 `architecture.md v4.4` 与 `TODO.md v3.4` |
 | `v1.4` | `2026-12-31` | 同步 Stage A / B0–B2.10 / C 与 Wave 1–2 已完成状态，更新当前聚焦为 Stage B3，对齐 `architecture.md v4.3` 与 `TODO.md v3.3` |
 | `v1.3` | `2026-12-31` | 升级第 4.3 节为 Ponytail + pstack 分级编排纪律（A/B/C 三通道、优先级与 2 次失败熔断） |
 | `v1.2` | `2026-12-29` | 对齐 ADR-0002：升级为 Stage A–D 四阶段路线、纳入 `apps/desktop` 双模壳与双模工作区、增加文档版本化纪律 |

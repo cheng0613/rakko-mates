@@ -1,6 +1,6 @@
 # 方案 11：统一协议、服务端口与分服务 Schema 目录（L2 Engineering Catalog）
 
-> **文档版本**：`v1.8` · **更新日期**：`2026-12-31` · **状态**：`Active` · **v1.8 修订**：对齐 B2.6–B2.10 已落地的 ID 前缀（`cus_/ctk_/wrv_/csn_/kvl_`）、`WorkflowOrchestratorPort`（子流程/版本回滚/项目绑定/单节点调试/审批证据）与 `wf_project_bindings` 表归属  
+> **文档版本**：`v1.9` · **更新日期**：`2026-12-31` · **状态**：`Active` · **v1.9 修订**：对齐 Stage B3 落地的 `services/cua-sandbox`（23 个标准错误码补齐 `STALE_SNAPSHOT` 409 / `HUMAN_TAKEOVER_REQUIRED` 428，分服务表补齐 `cua_takeovers`）  
 > **对应实现包**：`packages/contracts` + `packages/service-kit` + 各 `services/*/src/db`  
 > **定位**：M0 编码落地的**唯一工程契约目录**，汇集全系统 ID 规范、错误码、WS 帧、9 大服务 Port、领域事件主题表与分服务数据库归属清单。
 
@@ -71,6 +71,8 @@ export interface RequestContext {
 | `PERMISSION_REAPPROVAL_REQUIRED` | 412 | ❌ | 插件升级扩大权限，需用户/Admin 二次确认 |
 | `MEMORY_WRITE_FORBIDDEN_FOR_WORKER` | 403 | ❌ | Orca Worker 尝试修改长期记忆被硬拦截 |
 | `MCP_SCHEMA_DRIFTED` | 412 | ❌ | 外部 MCP 工具描述指纹变更，冻结待复审防投毒 |
+| `STALE_SNAPSHOT` | 409 | ✅ | CUA 画面已变动或人工接管后携带过时 `snapshot_id`，需重新 `cua_observe` |
+| `HUMAN_TAKEOVER_REQUIRED` | 428 | ✅ | CUA 触发人工接管（CAPTCHA/2FA/敏感确认）或连续卡死 7 步挂起，待人工交还 |
 | `NODE_OFFLINE` | 503 | ✅ | 目标 Execution Node 离线或 SSH 不可达 |
 | `RATE_LIMITED` | 429 | ✅ | 触发 RPM/TPM 限频，附 `retryAfterMs` |
 | `INTERNAL_ERROR` | 500 | 条件 | 内部未预期错误（已自动脱敏，附 `traceId`） |
@@ -170,7 +172,7 @@ type ServerWsFrame =
 | **`model-gateway`** | `mg_providers`（加密凭据）, `mg_model_groups`, `mg_provider_shares`（成员间模型定向共享与限额）, `mg_session_tokens`, `mg_budget_counters`, `mg_usage_ledger`, `mg_outbox_events` | `mg_budget_counters(scope_kind, scope_id, period_key)` 唯一（原子预留锁点）；`mg_usage_ledger(workspace_id, created_at)`、`mg_usage_ledger(root_run_id)` |
 | **`knowledge-memory`** | `km_memory_entries`（+ 懒创建 `km_memory_entries_fts`）, `km_project_assets`, `km_project_context_entries`, `km_knowledge_bases`, `km_kb_documents`, `km_kb_chunks`（+ 懒创建 `km_kb_chunks_fts`）, `km_wiki_vaults`, `km_wiki_pages`（+ 懒创建 `km_wiki_pages_fts`）, `km_wiki_revisions`, `km_wiki_logs`, `km_context_snapshots`, `km_skills`, `km_project_trusts`, `km_mcp_servers`, `km_mcp_tool_fingerprints`, `km_schedules`, `km_schedule_runs`, `km_channel_bindings`, `km_outbox_events`, `km_idempotency_keys` | `km_memory_entries(scope, scope_key, name)` 唯一；`km_wiki_vaults(workspace_id, scope, owner_user_id)`；`km_project_assets(workspace_id, project_id, updated_at_ms)`；`km_kb_documents(kb_id, source_name)` 唯一；`km_wiki_pages(workspace_id, project_id, path)` 唯一；`km_project_trusts(workspace_id, canonical_repo_root)` 主键；`km_mcp_tool_fingerprints(server_id, tool_name)` 主键；`km_schedule_runs(fire_key)` 唯一 |
 | **`workspace-node`** | `wn_nodes`, `wn_node_pairings`, `wn_share_grants`（成员间 Harness 共享与客座隔离策略）, `wn_projects`, `wn_worktrees`, `wn_pty_sessions`, `wn_outbox_events`, `wn_idempotency_keys` | `wn_worktrees(node_id, path)` 唯一；`wn_nodes(workspace_id, status)` |
-| **`cua-sandbox`** | `cua_sessions`, `cua_timeline_steps`, `cua_browser_profiles`, `cua_profile_locks`, `cua_outbox_events` | `cua_profile_locks(profile_id PK)`（读写独占锁）；`cua_timeline_steps(cua_session_id, step_index)` 唯一 |
+| **`cua-sandbox`** | `cua_sessions`, `cua_timeline_steps`, `cua_takeovers`, `cua_browser_profiles` *(Stage D)*, `cua_profile_locks` *(Stage D)*, `cua_outbox_events` | `cua_sessions(owner_session_id, status)`；`cua_timeline_steps(cua_session_id, step_index)` 唯一；`cua_takeovers(cua_session_id, status)` |
 | **`session-runtime`** | `sr_sessions`, `sr_session_events`, `sr_session_events_fts`, `sr_session_handovers`, `sr_work_ledgers`, `sr_turn_queue`, `sr_checkpoints`, `sr_approvals`, `sr_session_allowed_tools`, `sr_async_questions`, `sr_outbox_events`, `sr_idempotency_keys` | **`sr_session_events(session_id, seq)` 唯一递增索引**（WS `afterSeq` 核心）；`sr_sessions(workspace_id, updated_at)`；`sr_turn_queue(session_id, status, position)`；`sr_checkpoints(session_id, seq)` |
 | **`orca-coordinator`** | `orca_teams`, `orca_workers`, `orca_dispatches`, `orca_task_nodes`, `orca_task_edges`, `orca_message_queue`, `orca_queue_versions`, `orca_reports`, `orca_human_interventions`, `orca_saved_teams`, `orca_sagas`, `orca_outbox_events`, `orca_idempotency_keys` | `orca_dispatches(worker_id, epoch)` 唯一；`orca_task_edges(task_id, depends_on_task_id)` 主键；`orca_message_queue(target_session_id, direction, status, position)`；`orca_queue_versions(target_session_id, direction)` 主键；`orca_reports(team_id, created_at_ms)` |
 | **`workflow-orchestrator`** | `wf_dify_apps`（加密 Dify App Key）, `wf_definitions`, `wf_project_bindings`, `wf_runs`, `wf_step_runs`, `wf_external_usage_executions`, `wf_outbox_events`, `wf_idempotency_keys` | `wf_definitions(workspace_id, slug, version)` 唯一；`wf_project_bindings(workspace_id, project_id, workflow_id)` 唯一；`wf_dify_apps(workspace_id, slug)` 唯一；`wf_step_runs(run_id, node_id, attempt)` 唯一 |
